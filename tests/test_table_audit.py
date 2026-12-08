@@ -235,5 +235,52 @@ class TableAuditTests(unittest.TestCase):
         self.assertEqual(sub["post_write_audit"]["added_count"], 1)
         self.assertIn("张伟(市场部)", sub["post_write_audit"]["added_names"])
 
+    def test_v1026_multi_round_conflict_closure_delta_balances(self) -> None:
+        # Reproduce exact user scenario: v2 has 74 rows -> Round 1 adds 20 (94) with conflict -> Round 2 removes 1 (93)
+        master = self.ws / "主表平账测试.xlsx"
+        base_rows = [["姓名", "部门"]] + [[f"人员{i}", "技术部"] for i in range(1, 75)]
+        _write_minimal_xlsx(master, base_rows)
+
+        t = self.storage.create_task(title="平账项目", workspace_dir=str(self.ws))
+        tid = t["id"]
+        self.storage.update_task_meta(tid, master_file=str(master))
+
+        # Before Round 1: backup 74-row v2 master
+        self.storage.backup_master_file(tid)
+
+        # Round 1: add 20 people -> 94 rows, with 1 pending conflict
+        r1_rows = base_rows + [[f"新增{i}", "市场部"] for i in range(1, 21)]
+        _write_minimal_xlsx(master, r1_rows)
+        sub1 = self.storage.submit_task_for_review(
+            tid,
+            summary="首轮合并新增20人，发现1人需核减",
+            artifact_paths=[str(master)],
+            stats_delta="+20 · 共94人",
+            conflicts=[{"id": "cf_rm", "desc": "人员1 需确认是否核减", "option_a": "核减", "option_b": "保留"}],
+        )
+        self.assertEqual(sub1["stats_delta"], "+20 · 共94人")
+        self.assertEqual(sub1["versions"][-1]["status"], "pending_conflict")
+
+        # User resolves conflict -> triggers backup_master_file again before Round 2
+        self.storage.resolve_conflicts(tid, [{"id": "cf_rm", "choice": "核减"}])
+        self.storage.backup_master_file(tid)
+
+        # Round 2: remove 人员1 -> 93 rows, model reports only incremental "-1 · 共93人"
+        r2_rows = [r for r in r1_rows if r[0] != "人员1"]
+        _write_minimal_xlsx(master, r2_rows)
+        sub2 = self.storage.submit_task_for_review(
+            tid,
+            summary="已按决议核减人员1",
+            artifact_paths=[str(master)],
+            stats_delta="-1 · 共93人",
+        )
+        # Must preserve full v2->v3 balanced delta: +20/-1 · 共93人 (74 + 20 - 1 = 93)!
+        self.assertEqual(sub2["stats_delta"], "+20/-1 · 共93人")
+        self.assertEqual(sub2["versions"][-1]["stats_delta"], "+20/-1 · 共93人")
+        self.assertEqual(sub2["post_write_audit"]["before_count"], 74)
+        self.assertEqual(sub2["post_write_audit"]["after_count"], 93)
+        self.assertEqual(sub2["post_write_audit"]["added_count"], 20)
+        self.assertEqual(sub2["post_write_audit"]["removed_count"], 1)
+
 if __name__ == "__main__":
     unittest.main()

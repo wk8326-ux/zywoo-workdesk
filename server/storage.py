@@ -2184,6 +2184,17 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
                 tot_v = int(m_tot.group(1)) if m_tot else None
                 return pos_v, neg_v, tot_v, (pos_v > 0 or neg_v > 0 or has_zero_marker)
 
+            def _format_delta(pos_v: int, neg_v: int, tot_v: int | None) -> str:
+                if pos_v == 0 and neg_v == 0:
+                    body = "±0"
+                elif pos_v > 0 and neg_v > 0:
+                    body = f"+{pos_v}/-{neg_v}"
+                elif pos_v > 0:
+                    body = f"+{pos_v}"
+                else:
+                    body = f"-{neg_v}"
+                return f"{body} · 共{tot_v}人" if tot_v is not None else body
+
             def _merge_closing_delta(existing_d: str, incoming_d: str) -> str:
                 inc = (incoming_d or "").strip()
                 ex = (existing_d or "").strip()
@@ -2195,20 +2206,25 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
                 if not inc:
                     return ex
                 in_pos, in_neg, in_tot, _ = _parse_delta_parts(inc)
-                if in_pos > 0 or in_neg > 0:
-                    return inc
-                # Incoming is ±0 (field-only conflict closure): keep initial round's net +/-
-                pos_out, neg_out = ex_pos, ex_neg
                 tot_out = in_tot if in_tot is not None else ex_tot
+
+                if in_pos > 0 or in_neg > 0:
+                    if ex_tot is not None and in_tot is not None:
+                        base_tot = ex_tot - (ex_pos - ex_neg)
+                        if base_tot + (in_pos - in_neg) == in_tot and (in_pos >= ex_pos and in_neg >= ex_neg):
+                            return _format_delta(in_pos, in_neg, in_tot)
+                        if ex_tot + (in_pos - in_neg) == in_tot:
+                            return _format_delta(ex_pos + in_pos, ex_neg + in_neg, in_tot)
+                    return _format_delta(ex_pos + in_pos, ex_neg + in_neg, tot_out)
+
+                pos_out, neg_out = ex_pos, ex_neg
                 if in_tot is not None and ex_tot is not None and in_tot != ex_tot:
                     diff = in_tot - ex_tot
                     if diff > 0:
                         pos_out += diff
                     else:
                         neg_out += -diff
-                if tot_out is not None:
-                    return f"+{pos_out}/-{neg_out} · 共{tot_out}人"
-                return f"+{pos_out}/-{neg_out}"
+                return _format_delta(pos_out, neg_out, tot_out)
 
             stage_code = normalize_project_stage(target.get("project_stage"))
             norm_conflicts, l2_passive, l1_auto = triage_interrupts(conflicts, stage=stage_code)
@@ -2216,7 +2232,10 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
             # Deterministic Post-Write Audit against pre-run backup snapshot
             audit_res: dict[str, Any] = {}
             after_master = artifacts[0]["path"] if artifacts else str(target.get("master_file") or "").strip()
-            before_snap = str(target.get("pending_backup_snapshot") or "").strip()
+            open_ver_snap = ""
+            if target.get("versions") and target["versions"][-1].get("status") == "pending_conflict":
+                open_ver_snap = str(target["versions"][-1].get("backup_snapshot") or "").strip()
+            before_snap = open_ver_snap or str(target.get("pending_backup_snapshot") or "").strip()
             if (
                 after_master
                 and before_snap
@@ -2322,6 +2341,12 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
                 final_delta = _merge_closing_delta(str(cur_ver.get("stats_delta") or ""), clean_delta)
                 cur_ver["updated_at"] = now_iso
                 cur_ver["summary"] = clean_summary
+                if audit_res.get("ok") and audit_res.get("computed_delta"):
+                    fd_pos, fd_neg, fd_tot, _ = _parse_delta_parts(final_delta)
+                    b_cnt = int(audit_res.get("before_count") or 0)
+                    a_cnt = int(audit_res.get("after_count") or 0)
+                    if fd_tot != a_cnt or (b_cnt + fd_pos - fd_neg) != a_cnt:
+                        final_delta = str(audit_res["computed_delta"])
                 cur_ver["stats_delta"] = final_delta
                 cur_ver["artifacts"] = artifacts
                 if not cur_ver.get("backup_snapshot") and pending_bak:
