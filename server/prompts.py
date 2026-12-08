@@ -104,6 +104,7 @@ class PromptsMixin:
         return "\n".join(parts).strip()
 
 
+    @staticmethod
     def _mask_api_key(key: str) -> str:
         k = (key or "").strip()
         if not k:
@@ -294,6 +295,7 @@ class PromptsMixin:
         )
         return {"original": raw, "optimized": optimized, "latency_ms": latency_ms}
 
+    @staticmethod
     def _build_discussion_prompt(task: dict[str, Any]) -> str:
         itype = str(task.get("item_type") or "todo").lower()
         title = str(task.get("title") or "").strip()

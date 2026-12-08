@@ -142,5 +142,16 @@ class WorkdeskCoreTests(unittest.TestCase):
             self.assertIn(f"并发任务_{i}", titles)
 
 
+    def test_get_snapshot_and_discussion_prompt_smoke(self) -> None:
+        proj = self.storage.create_task(title="红薯节名单", workspace_dir=str(self.tmp.name))
+        todo = self.storage.create_task(title="签字盖章", item_type="todo")
+        snap = self.storage.get_snapshot()
+        ids = {t["id"] for t in snap["tasks"]}
+        self.assertIn(proj["id"], ids)
+        self.assertIn(todo["id"], ids)
+        self.assertIn("prompt_optimizer", snap)
+        prompt = self.storage._build_discussion_prompt(todo)
+        self.assertIn("签字盖章", prompt)
+
 if __name__ == "__main__":
     unittest.main()
