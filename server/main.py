@@ -716,6 +716,40 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
         except Exception as exc:
             return _error_result(str(exc))
 
+
+    @mcp.tool(name="app_auto_assign_logistics", meta=APP_ONLY_META)
+    def app_auto_assign_logistics(
+        task_id: str,
+        kind: str,
+        hotel_name: str = "主酒店",
+        room_type: str = "标间",
+        meal_date: str = "",
+        meal_slot: str = "晚餐",
+        capacity: int = 0,
+    ) -> types.CallToolResult:
+        try:
+            res = storage.auto_assign_logistics(
+                task_id,
+                kind,
+                hotel_name=hotel_name,
+                room_type=room_type,
+                meal_date=meal_date,
+                meal_slot=meal_slot,
+                capacity=capacity,
+            )
+            board = storage.get_logistics_board(task_id)
+            return _ok_result("assigned", {"assign_result": res, "logistics_board": board})
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_export_logistics_excel", meta=APP_ONLY_META)
+    def app_export_logistics_excel(task_id: str, kind: str = "all") -> types.CallToolResult:
+        try:
+            res = storage.export_logistics_excel(task_id, kind=kind)
+            return _ok_result("exported", res)
+        except Exception as exc:
+            return _error_result(str(exc))
+
     @mcp.tool(name="app_human_update_logistics", meta=APP_ONLY_META)
     def app_human_update_logistics(task_id: str, kind: str, items: list[dict[str, Any]]) -> types.CallToolResult:
         try:

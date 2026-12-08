@@ -68,6 +68,11 @@ export const state = {
   conflictNotes: {},
   stageMenuOpenId: '',
   passiveGapsExpanded: {},
+  projectSubTab: {},
+  logisticsBoards: {},
+  logisticsFilter: {},
+  logisticsSearch: {},
+  logisticsColorOpen: false,
   deptDrafts: {},
   editingDeptNodeId: '',
 

@@ -121,7 +121,7 @@ async function refreshState(silent = true) {
     await callAppTool('app_get_state', {});
     const newSig = getSnapshotSig();
     if (!silent || newSig !== prevSig) {
-      const editingPersonal = Boolean(document.activeElement?.closest?.('.sb-card-editing, .suibi-composer, .cf-note-input, .drw-body input, .drw-body textarea, .drw-body select'));
+      const editingPersonal = Boolean(document.activeElement?.closest?.('.sb-card-editing, .suibi-composer, .cf-note-input, .lg-search-input, .drw-body input, .drw-body textarea, .drw-body select'));
       if (silent && (imeGuard.composing || editingPersonal)) {
         imeGuard.pendingRender = true;
       } else {
@@ -1485,6 +1485,129 @@ document.addEventListener('click', async (ev) => {
       break;
     }
 
+    case 'set-project-subtab': {
+      const tid = target.getAttribute('data-id');
+      const subtab = target.getAttribute('data-subtab') || 'overview';
+      if (!tid) return;
+      state.projectSubTab = state.projectSubTab || {};
+      state.projectSubTab[tid] = subtab;
+      state.logisticsColorOpen = false;
+      render();
+      if (subtab !== 'overview') {
+        try {
+          const res = await callAppTool('app_get_logistics_board', { task_id: tid, view: subtab });
+          if (res?.structuredContent?.logistics_board) {
+            state.logisticsBoards[tid] = res.structuredContent.logistics_board;
+            render();
+          }
+        } catch (err) {
+          showToast(err?.message || '读取保障台账失败', 'alert');
+        }
+      }
+      break;
+    }
+
+    case 'reload-logistics-board': {
+      const tid = target.getAttribute('data-id');
+      if (!tid) return;
+      try {
+        const res = await callAppTool('app_get_logistics_board', { task_id: tid });
+        if (res?.structuredContent?.logistics_board) {
+          state.logisticsBoards[tid] = res.structuredContent.logistics_board;
+          render();
+        }
+      } catch (err) {
+        showToast(err?.message || '刷新保障台账失败', 'alert');
+      }
+      break;
+    }
+
+    case 'sync-logistics-guests': {
+      const tid = target.getAttribute('data-id');
+      if (!tid) return;
+      try {
+        const res = await callAppTool('app_sync_logistics_guests', { task_id: tid });
+        const sc = res?.structuredContent;
+        if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
+        const sr = sc?.sync_result || {};
+        showToast(`已同步名单（新增 ${sr.added || 0}、更新 ${sr.updated || 0}、共 ${sr.total_guests || 0} 人）`, 'check');
+        render();
+      } catch (err) {
+        showToast(err?.message || '同步名单失败', 'alert');
+      }
+      break;
+    }
+
+    case 'approve-logistics-blue': {
+      const tid = target.getAttribute('data-id');
+      if (!tid) return;
+      try {
+        const res = await callAppTool('app_approve_logistics_blue', { task_id: tid });
+        const sc = res?.structuredContent;
+        if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
+        showToast(`已一键通过 ${sc?.approve_result?.approved || 0} 项 AGY 整理记录`, 'check');
+        render();
+      } catch (err) {
+        showToast(err?.message || '批量通过失败', 'alert');
+      }
+      break;
+    }
+
+    case 'auto-assign-logistics': {
+      const tid = target.getAttribute('data-id');
+      const kind = target.getAttribute('data-kind') || 'rooms';
+      if (!tid) return;
+      try {
+        const res = await callAppTool('app_auto_assign_logistics', { task_id: tid, kind });
+        const sc = res?.structuredContent;
+        if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
+        const ar = sc?.assign_result || {};
+        showToast(kind === 'rooms'
+          ? `规则已粗排 ${ar.assigned_guests || 0} 人至 ${ar.created_rooms || 0} 间（已保护人工锁定项）`
+          : `规则已粗排 ${ar.assigned_guests || 0} 人至 ${ar.created_tables || 0} 桌（已保护人工锁定项）`, 'check');
+        render();
+      } catch (err) {
+        showToast(err?.message || '规则粗排失败', 'alert');
+      }
+      break;
+    }
+
+    case 'export-logistics-excel': {
+      const tid = target.getAttribute('data-id');
+      const kind = target.getAttribute('data-kind') || 'all';
+      if (!tid) return;
+      try {
+        const res = await callAppTool('app_export_logistics_excel', { task_id: tid, kind });
+        const paths = res?.structuredContent?.exported_paths || [];
+        showToast(`已导出 ${paths.length} 份保障表格至「保障导出」目录`, 'check');
+      } catch (err) {
+        showToast(err?.message || '导出表格失败', 'alert');
+      }
+      break;
+    }
+
+    case 'set-logistics-filter': {
+      const tid = target.getAttribute('data-id');
+      const flt = target.getAttribute('data-filter') || 'all';
+      if (!tid) return;
+      state.logisticsFilter = state.logisticsFilter || {};
+      state.logisticsFilter[tid] = flt;
+      render();
+      break;
+    }
+
+    case 'toggle-logistics-colors': {
+      state.logisticsColorOpen = !state.logisticsColorOpen;
+      render();
+      break;
+    }
+
+    case 'copy-transfer-notice': {
+      const text = target.getAttribute('data-text') || '';
+      if (text) await copyText(text, '已复制接送通知文案，可直接发微信群');
+      break;
+    }
+
     case 'unlock-field': {
       const tid = target.getAttribute('data-task-id');
       const entity = target.getAttribute('data-entity');
@@ -2574,5 +2697,42 @@ window.addEventListener('focus', () => {
     if (ev.key === 'Escape' && state.stageMenuOpenId) {
       state.stageMenuOpenId = '';
       render();
+    }
+  });
+
+  document.addEventListener('change', async (ev) => {
+    const el = ev.target;
+    if (el && el.matches && el.matches('input[data-lg-color]')) {
+      const tid = el.getAttribute('data-id');
+      const key = el.getAttribute('data-lg-color');
+      const val = el.value;
+      if (!tid || !key || !val) return;
+      try {
+        const res = await callAppTool('app_set_logistics_colors', { task_id: tid, colors: { [key]: val } });
+        if (state.logisticsBoards[tid] && res?.structuredContent?.colors) {
+          state.logisticsBoards[tid].colors = res.structuredContent.colors;
+          render();
+        }
+      } catch (err) {
+        showToast(err?.message || '保存配色失败', 'alert');
+      }
+    }
+  });
+  document.addEventListener('input', (ev) => {
+    const el = ev.target;
+    if (el && el.matches && el.matches('.lg-search-input[data-lg-search-id]')) {
+      if (imeGuard.composing) return;
+      const tid = el.getAttribute('data-lg-search-id');
+      if (tid) {
+        state.logisticsSearch = state.logisticsSearch || {};
+        state.logisticsSearch[tid] = el.value;
+        render();
+        const refocused = document.querySelector(`.lg-search-input[data-lg-search-id="${tid}"]`);
+        if (refocused) {
+          refocused.focus();
+          const len = refocused.value.length;
+          refocused.setSelectionRange(len, len);
+        }
+      }
     }
   });

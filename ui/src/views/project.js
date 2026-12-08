@@ -1,3 +1,4 @@
+import { renderLogisticsSubView } from './logistics.js';
 
 const STAGE_INFO = {
   L1: { label: 'L1 汇总', desc: '前期 · 汇总查重与公共字段补齐' },
@@ -236,6 +237,8 @@ export function renderProjectView() {
   const stageMeta = STAGE_INFO[stageCode];
   const isStageMenuOpen = state.stageMenuOpenId === project.id;
   const isPassiveExpanded = Boolean(state.passiveGapsExpanded?.[project.id]);
+  const activeSubTab = state.projectSubTab?.[project.id] || 'overview';
+  const lgCounts = state.logisticsBoards?.[project.id]?.counts || null;
   const isDrawerOpenHere = state.drawerOpen && state.drawerTaskId === project.id;
 
   const mapInfo = buildTimelineVersionMap(project);
@@ -304,6 +307,14 @@ export function renderProjectView() {
         </div>
       </header>
 
+      <nav class="proj-subtabs" role="tablist">
+        <button type="button" class="proj-subtab ${activeSubTab === 'overview' ? 'is-active' : ''}" data-action="set-project-subtab" data-id="${esc(project.id)}" data-subtab="overview">总览与对话</button>
+        <button type="button" class="proj-subtab ${activeSubTab === 'trips' ? 'is-active' : ''}" data-action="set-project-subtab" data-id="${esc(project.id)}" data-subtab="trips">行程与接送${lgCounts && lgCounts.missing_trip > 0 ? `<span class="subtab-cnt tabular">${lgCounts.missing_trip}</span>` : ''}</button>
+        <button type="button" class="proj-subtab ${activeSubTab === 'rooms' ? 'is-active' : ''}" data-action="set-project-subtab" data-id="${esc(project.id)}" data-subtab="rooms">住宿分房${lgCounts && lgCounts.unassigned_room > 0 ? `<span class="subtab-cnt tabular">${lgCounts.unassigned_room}</span>` : ''}</button>
+        <button type="button" class="proj-subtab ${activeSubTab === 'meals' ? 'is-active' : ''}" data-action="set-project-subtab" data-id="${esc(project.id)}" data-subtab="meals">用餐排桌</button>
+      </nav>
+
+      ${activeSubTab !== 'overview' ? renderLogisticsSubView(project, activeSubTab) : `
       <!-- L2: Master Assets Bar + Hero Delivery Showcase -->
       <section class="hero-showcase">
         ${masterTables.length === 0 ? `
@@ -526,6 +537,7 @@ export function renderProjectView() {
           ` : ''}
         ` : `<div class="tl-empty">拖入分表后，系统会按投递批次归类展示。</div>`}
       </section>
+      `}
     </div>
   `;
 }
