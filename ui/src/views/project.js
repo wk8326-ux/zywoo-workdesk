@@ -219,7 +219,7 @@ export function renderProjectView() {
   const showAllMerged = Boolean(state.projTimelineExpanded?.[project.id]);
   const visibleMerged = showAllMerged ? mergedNodes : mergedNodes.slice(-5);
   const hiddenMergedCount = Math.max(0, mergedNodes.length - visibleMerged.length);
-  const visibleBatches = groupTimelineIntoBatches([...visibleMerged, ...pendingNodes]);
+  const visibleBatches = groupTimelineIntoBatches([...visibleMerged, ...pendingNodes]).reverse();
 
   const noteDraft = state.drafts.projectNoteDrafts[project.id] || '';
   const stagedFiles = state.drafts.projectStagedFiles[project.id] || [];
