@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -816,9 +817,21 @@ class ExcelDomainMixin:
                 ref_dir = m_path.parent / f".{m_path.stem}.ref"
                 bak_dir = ref_dir if ref_dir.exists() else (m_path.parent / ".history")
                 bak_dir.mkdir(parents=True, exist_ok=True)
-                bak_path = _unique_path(bak_dir, f"backup_zywoo_{ts}", m_path.suffix)
-                shutil.copy2(m_path, bak_path)
-                backups.append(str(bak_path))
+                try:
+                    cur_hash = hashlib.sha256(m_path.read_bytes()).hexdigest()
+                    existing_baks = sorted(
+                        bak_dir.glob(f"backup_zywoo_*{m_path.suffix}"),
+                        key=lambda x: x.stat().st_mtime,
+                        reverse=True,
+                    )
+                    if existing_baks and hashlib.sha256(existing_baks[0].read_bytes()).hexdigest() == cur_hash:
+                        bak_path = existing_baks[0]
+                    else:
+                        bak_path = _unique_path(bak_dir, f"backup_zywoo_{ts}", m_path.suffix)
+                        shutil.copy2(m_path, bak_path)
+                    backups.append(str(bak_path))
+                except OSError:
+                    continue
             if backups:
                 tasks = self._load_tasks()
                 t_ref = next((t for t in tasks if t["id"] == task_id), None)
@@ -968,7 +981,21 @@ class ExcelDomainMixin:
                 safety_bak = str(bak_file)
 
             tgt.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(snap, tgt)
+            try:
+                shutil.copy2(snap, tgt)
+            except PermissionError:
+                raise PermissionError(f"无法覆盖「{tgt.name}」，请先关闭正在占用该表格的 WPS / Excel 窗口。")
+            if os.path.normcase(str(tgt)) == os.path.normcase(str(Path(target_task.get("master_file") or "").resolve())):
+                try:
+                    from domains.table_audit import read_sheet_table
+                    _, rb_rows = read_sheet_table(tgt)
+                    target_task["stats_delta"] = f"已回滚 · 共{len(rb_rows)}人"
+                except Exception:
+                    target_task["stats_delta"] = "已回滚"
+                target_task["conflicts"] = []
+                target_task["pending_resolutions"] = []
+                target_task["post_write_audit"] = {}
+                target_task["latest_is_query"] = False
             self._append_run_log(
                 target_task,
                 f"已将「{tgt.name}」回滚至快照 {snap.name}"

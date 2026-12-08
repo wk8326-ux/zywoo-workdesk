@@ -1066,6 +1066,7 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
             "auto_resolved_notes": [dict(a) for a in (raw.get("auto_resolved_notes") or []) if isinstance(a, dict)],
             "stage_columns": normalize_stage_columns(raw.get("stage_columns")),
             "post_write_audit": dict(raw.get("post_write_audit") or {}) if isinstance(raw.get("post_write_audit"), dict) else {},
+            "latest_is_query": bool(raw.get("latest_is_query", False)),
             "conversation_id": raw.get("conversation_id"),
             "session_label": str(raw.get("session_label") or "").strip(),
             "gemini_session_id": str(raw.get("gemini_session_id") or "").strip(),
@@ -2071,6 +2072,19 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
             if len(remaining) == len(tasks):
                 return False
             self._save_tasks(remaining)
+            for p_clean in (
+                self.data_dir / "field_locks" / f"{task_id}.json",
+                self.doorbells_dir / f"{task_id}.json",
+                self.triggers_dir / f"{task_id}.stop",
+            ):
+                try:
+                    p_clean.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            try:
+                cancel_triggers_for_task(self.triggers_dir, task_id)
+            except Exception:
+                pass
             return True
 
     # ------------------------------------------------------------------
@@ -2154,6 +2168,7 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
                 artifacts
                 and (target.get("workspace_dir") or "").strip()
                 and not (target.get("playbook_id") or "").strip()
+                and not (target.get("master_file") or "").strip()
             ):
                 target["master_file"] = artifacts[0]["path"]
             elif not artifacts and target.get("master_file"):
@@ -2336,6 +2351,7 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
 
             final_delta = clean_delta
             if is_closing_pending:
+                target["latest_is_query"] = False
                 cur_ver = versions[-1]
                 ver_num = int(cur_ver.get("version") or len(versions))
                 final_delta = _merge_closing_delta(str(cur_ver.get("stats_delta") or ""), clean_delta)
@@ -2369,35 +2385,71 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
                     if artifacts:
                         cur_ver["output_snapshot"] = self._snapshot_output_artifact(artifacts[0]["path"], ver_num)
             else:
-                ver_num = (max([int(v.get("version") or 0) for v in versions], default=0)) + 1
-                ver_conflicts = []
-                for c in norm_conflicts:
-                    vc_row: dict[str, Any] = {"id": c["id"], "desc": c["desc"], "choice": "", "resolved_at": ""}
-                    for opt_k in ("action_tag", "target_name", "dept", "meta", "affected_count"):
-                        if c.get(opt_k):
-                            vc_row[opt_k] = c[opt_k]
-                    ver_conflicts.append(vc_row)
-                out_snap = ""
-                if not ver_conflicts and artifacts:
-                    out_snap = self._snapshot_output_artifact(artifacts[0]["path"], ver_num)
-                versions.append({
-                    "version": ver_num,
-                    "status": "pending_conflict" if ver_conflicts else "done",
-                    "created_at": now_iso,
-                    "updated_at": now_iso,
-                    "time_label": now_dt.strftime("%m-%d %H:%M"),
-                    "input_files": round_files,
-                    "prompt_note": round_prompt_note,
-                    "timeline_node_ids": round_node_ids,
-                    "conflicts": ver_conflicts,
-                    "summary": clean_summary,
-                    "stats_delta": clean_delta,
-                    "artifacts": artifacts,
-                    "backup_snapshot": pending_bak,
-                    "output_snapshot": out_snap,
-                })
-                if len(versions) > 200:
-                    target["versions"] = versions[-200:]
+                is_read_only_query = False
+                master_now = str(target.get("master_file") or "").strip()
+                has_unmerged_files = bool(round_files)
+                has_extra_artifacts = any(
+                    os.path.normcase(str(a.get("path") or "")) != os.path.normcase(master_now)
+                    for a in artifacts
+                ) if master_now else bool(artifacts)
+                if (
+                    bool(versions)
+                    and master_now
+                    and pending_bak
+                    and not has_unmerged_files
+                    and not has_extra_artifacts
+                    and not norm_conflicts
+                    and Path(master_now).exists()
+                    and Path(pending_bak).exists()
+                ):
+                    try:
+                        h_before = hashlib.sha256(Path(pending_bak).read_bytes()).hexdigest()
+                        h_after = hashlib.sha256(Path(master_now).read_bytes()).hexdigest()
+                        if h_before == h_after:
+                            is_read_only_query = True
+                    except OSError:
+                        pass
+
+                if is_read_only_query:
+                    ver_num = max([int(v.get("version") or 0) for v in versions], default=0)
+                    target["latest_is_query"] = True
+                    final_delta = str(target.get("stats_delta") or clean_delta).strip()
+                    self._append_run_log(
+                        target,
+                        f"只读查询完成（主表未变动，保持 v{ver_num}）：{clean_summary[:100]}",
+                        level="info",
+                    )
+                else:
+                    target["latest_is_query"] = False
+                    ver_num = (max([int(v.get("version") or 0) for v in versions], default=0)) + 1
+                    ver_conflicts = []
+                    for c in norm_conflicts:
+                        vc_row: dict[str, Any] = {"id": c["id"], "desc": c["desc"], "choice": "", "resolved_at": ""}
+                        for opt_k in ("action_tag", "target_name", "dept", "meta", "affected_count"):
+                            if c.get(opt_k):
+                                vc_row[opt_k] = c[opt_k]
+                        ver_conflicts.append(vc_row)
+                    out_snap = ""
+                    if not ver_conflicts and artifacts:
+                        out_snap = self._snapshot_output_artifact(artifacts[0]["path"], ver_num)
+                    versions.append({
+                        "version": ver_num,
+                        "status": "pending_conflict" if ver_conflicts else "done",
+                        "created_at": now_iso,
+                        "updated_at": now_iso,
+                        "time_label": now_dt.strftime("%m-%d %H:%M"),
+                        "input_files": round_files,
+                        "prompt_note": round_prompt_note,
+                        "timeline_node_ids": round_node_ids,
+                        "conflicts": ver_conflicts,
+                        "summary": clean_summary,
+                        "stats_delta": clean_delta,
+                        "artifacts": artifacts,
+                        "backup_snapshot": pending_bak,
+                        "output_snapshot": out_snap,
+                    })
+                    if len(versions) > 200:
+                        target["versions"] = versions[-200:]
 
             if not norm_conflicts:
                 target["pending_backup_snapshot"] = ""
@@ -2410,11 +2462,12 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
                         tbl["stats_delta"] = final_delta
                         break
 
-            self._append_run_log(
-                target,
-                f"v{ver_num} 处理完成" + (f"（{final_delta}）" if final_delta else "") + f"：{clean_summary[:120]}",
-                level="info",
-            )
+            if not target.get("latest_is_query"):
+                self._append_run_log(
+                    target,
+                    f"v{ver_num} 处理完成" + (f"（{final_delta}）" if final_delta else "") + f"：{clean_summary[:120]}",
+                    level="info",
+                )
 
             target["ai_summary"] = clean_summary
             target["stats_delta"] = final_delta

@@ -121,7 +121,7 @@ async function refreshState(silent = true) {
     await callAppTool('app_get_state', {});
     const newSig = getSnapshotSig();
     if (!silent || newSig !== prevSig) {
-      const editingPersonal = Boolean(document.activeElement?.closest?.('.sb-card-editing, .suibi-composer'));
+      const editingPersonal = Boolean(document.activeElement?.closest?.('.sb-card-editing, .suibi-composer, .cf-note-input, .drw-body input, .drw-body textarea, .drw-body select'));
       if (silent && (imeGuard.composing || editingPersonal)) {
         imeGuard.pendingRender = true;
       } else {
@@ -1150,6 +1150,10 @@ document.addEventListener('click', async (ev) => {
           ring_if_online: true,
         });
         const sc = res?.structuredContent;
+        for (const c of (t.conflicts || [])) {
+          delete state.conflictChoices[c.id];
+          if (state.conflictNotes) delete state.conflictNotes[c.id];
+        }
         if (sc?.rung_online) {
           showToast('已确认决议并唤醒专属会话处理', 'bell');
         } else if (sc?.dispatch_prompt) {
@@ -2549,5 +2553,18 @@ window.addEventListener('focus', () => {
       sc[targetBucket] = [...(sc[targetBucket] || []), colName];
       cfg.stage_columns = sc;
       cfg.dirty = true;
+    }
+  });
+
+  document.addEventListener('click', (ev) => {
+    if (state.stageMenuOpenId && !ev.target?.closest?.('.proj-stage-wrap')) {
+      state.stageMenuOpenId = '';
+      render();
+    }
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && state.stageMenuOpenId) {
+      state.stageMenuOpenId = '';
+      render();
     }
   });

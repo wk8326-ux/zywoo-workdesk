@@ -377,6 +377,14 @@ def main() -> None:
             # 2. Periodic heartbeat & takeover check (if a newer doorbell replaced us, exit quietly)
             now_mono = time.monotonic()
             if now_mono - last_hb >= 4.0:
+                stop_flag = triggers_dir / f"{task_id}.stop"
+                if stop_flag.exists():
+                    try:
+                        stop_flag.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    clear_own_heartbeat()
+                    return
                 cur = _read_json(hb_path)
                 if cur and cur.get("instance_id") not in (None, instance_id):
                     # Superseded by a newer doorbell in the same or updated session

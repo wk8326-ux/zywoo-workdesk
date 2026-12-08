@@ -282,5 +282,68 @@ class TableAuditTests(unittest.TestCase):
         self.assertEqual(sub2["post_write_audit"]["added_count"], 20)
         self.assertEqual(sub2["post_write_audit"]["removed_count"], 1)
 
+    def test_v1028_read_only_query_does_not_bump_version_and_artifact_does_not_hijack_master(self) -> None:
+        master = self.ws / "主表.xlsx"
+        _write_minimal_xlsx(master, [["姓名", "部门"], ["张三", "技术部"], ["李四", "市场部"]])
+        t = self.storage.create_task(title="版本与主表保护", workspace_dir=str(self.ws))
+        tid = t["id"]
+        self.storage.update_task_meta(tid, master_file=str(master))
+
+        # Round 1: real version v1
+        self.storage.backup_master_file(tid)
+        sub1 = self.storage.submit_task_for_review(tid, summary="v1 完成", artifact_paths=[str(master)], stats_delta="+2 · 共2人")
+        self.assertEqual(len(sub1["versions"]), 1)
+
+        # Pure read-only query: backup hash == master hash -> MUST stay v1 and keep stats_delta!
+        bak1 = self.storage.backup_master_file(tid)
+        # Backup dedup: second backup returns the exact same file path since content is unchanged
+        bak2 = self.storage.backup_master_file(tid)
+        self.assertEqual(bak1, bak2)
+
+        q_res = self.storage.submit_task_for_review(
+            tid,
+            summary="| 部门 | 人数 |\n|---|---|\n| 技术部 | 1 |",
+            artifact_paths=[str(master)],
+        )
+        self.assertEqual(len(q_res["versions"]), 1)
+        self.assertTrue(q_res["latest_is_query"])
+        self.assertEqual(q_res["stats_delta"], "+2 · 共2人")
+
+        # Exporting an extra temporary sheet MUST NOT overwrite task["master_file"]
+        export_tmp = self.ws / "临时催补名单.xlsx"
+        _write_minimal_xlsx(export_tmp, [["姓名", "缺项"], ["张三", "缺电话"]])
+        sub2 = self.storage.submit_task_for_review(tid, summary="已导出催补名单", artifact_paths=[str(export_tmp)])
+        self.assertEqual(sub2["master_file"], str(master))
+        self.assertEqual(len(sub2["versions"]), 2)
+        self.assertFalse(sub2["latest_is_query"])
+
+    def test_v1028_all_ignored_conflicts_close_pending_version_and_rollback_syncs_count(self) -> None:
+        master = self.ws / "回滚同步测试.xlsx"
+        _write_minimal_xlsx(master, [["姓名", "部门"], ["张三", "技术部"]])
+        t = self.storage.create_task(title="忽略与回滚", workspace_dir=str(self.ws))
+        tid = t["id"]
+        self.storage.update_task_meta(tid, master_file=str(master))
+
+        snap_before = self.storage.backup_master_file(tid)
+        _write_minimal_xlsx(master, [["姓名", "部门"], ["张三", "技术部"], ["李四", "市场部"]])
+        sub = self.storage.submit_task_for_review(
+            tid,
+            summary="新增李四",
+            artifact_paths=[str(master)],
+            stats_delta="+1 · 共2人",
+            conflicts=[{"id": "c_ign", "desc": "轻微格式差异"}],
+        )
+        self.assertEqual(sub["versions"][-1]["status"], "pending_conflict")
+
+        # Ignore all conflicts -> version status MUST close to "done"
+        res_t, _ = self.storage.resolve_conflicts(tid, [{"id": "c_ign", "action": "ignore"}])
+        self.assertEqual(res_t["versions"][-1]["status"], "done")
+
+        # Rollback to 1-person snapshot -> stats_delta updates to 已回滚 · 共1人
+        rb = self.storage.rollback_task_snapshot(tid, snap_before, str(master))
+        self.assertEqual(rb["restored_path"], str(master))
+        after_rb = self.storage.get_task(tid)
+        self.assertEqual(after_rb["stats_delta"], "已回滚 · 共1人")
+
 if __name__ == "__main__":
     unittest.main()

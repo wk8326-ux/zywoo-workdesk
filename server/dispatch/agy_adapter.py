@@ -647,6 +647,11 @@ class DispatchMixin:
             err_msg = "全局门铃当前离线，已为你生成交接指令"
 
         if ok and new_cid:
+            try:
+                _atomic_write_json(self.triggers_dir / f"{task_id}.stop", {"stopped_at": _now_iso(), "new_cid": new_cid})
+                (self.doorbells_dir / f"{task_id}.json").unlink(missing_ok=True)
+            except OSError:
+                pass
             with self._tasks_lock():
                 tasks = self._load_tasks()
                 t2 = next((t for t in tasks if t["id"] == task_id), None)

@@ -140,18 +140,42 @@ def read_sheet_table(file_path: str | Path, max_rows: int = 5000) -> tuple[list[
 
             wb = openpyxl.load_workbook(p, read_only=True, data_only=True)
             try:
-                ws = wb.active
-                for r_idx, row_vals in enumerate(ws.iter_rows(values_only=True)):
-                    if r_idx >= max_rows:
-                        break
-                    matrix.append([_cell_to_str(val) for val in row_vals])
+                best_ws = wb.active
+                best_score = -10**9
+                for ws_cand in wb.worksheets:
+                    preview: list[list[str]] = []
+                    for r_idx, row_vals in enumerate(ws_cand.iter_rows(values_only=True)):
+                        if r_idx >= 12:
+                            break
+                        preview.append([_cell_to_str(v) for v in row_vals])
+                    _, hdrs, _ = _detect_header_row(preview)
+                    score = len(hdrs)
+                    if any(any(k in h for k in ("姓名", "部门", "身份证", "手机", "性别")) for h in hdrs):
+                        score += 20
+                    sname = str(ws_cand.title or "")
+                    if any(k in sname for k in ("汇总", "统计", "说明", "模板", "配置")):
+                        score -= 12
+                    if score > best_score:
+                        best_score = score
+                        best_ws = ws_cand
+                if best_ws is not None:
+                    for r_idx, row_vals in enumerate(best_ws.iter_rows(values_only=True)):
+                        if r_idx >= max_rows:
+                            break
+                        matrix.append([_cell_to_str(val) for val in row_vals])
             finally:
                 wb.close()
+        except PermissionError:
+            raise PermissionError(f"表格「{p.name}」正被 WPS/Excel 占用锁定，请先关闭或保存后重试。")
         except Exception:
             matrix = []
 
     if not matrix:
-        matrix = _read_rows_matrix(p.read_bytes(), p.name, max_rows=max_rows)
+        try:
+            raw_b = p.read_bytes()
+        except PermissionError:
+            raise PermissionError(f"表格「{p.name}」正被 WPS/Excel 占用锁定，请先关闭或保存后重试。")
+        matrix = _read_rows_matrix(raw_b, p.name, max_rows=max_rows)
 
     if not matrix:
         return [], []

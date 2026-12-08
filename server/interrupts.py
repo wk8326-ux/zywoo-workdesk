@@ -276,6 +276,10 @@ class InterruptsMixin:
                                 new_vc[opt_k] = c[opt_k]
                         v_cfs.append(new_vc)
 
+            if not remaining and not pending_res and target_ver is not None and target_ver.get("status") == "pending_conflict":
+                target_ver["status"] = "done"
+                target_ver["updated_at"] = now_iso
+                target["pending_backup_snapshot"] = ""
             target["conflicts"] = remaining
             target["pending_resolutions"] = pending_res
             target["updated_at"] = now_iso

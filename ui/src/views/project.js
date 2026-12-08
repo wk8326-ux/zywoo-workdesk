@@ -384,8 +384,8 @@ export function renderProjectView() {
             <div class="hero-card-top">
               <div class="hero-title-group">
                 <span class="hero-title-rail ${activeSummary.isLatest ? '' : 'is-history'}"></span>
-                <span class="q-status-tag ${activeSummary.isLatest ? 'review' : 'todo'}">${activeSummary.isLatest ? '最新交付' : '历史批次'}</span>
-                ${activeSummary.versionNum > 0 ? `<span class="hero-ver-badge">v${activeSummary.versionNum}</span>` : ''}
+                <span class="q-status-tag ${activeSummary.isLatest ? 'review' : 'todo'}">${activeSummary.isLatest ? (project.latest_is_query ? '问答查询' : '最新交付') : '历史批次'}</span>
+                ${activeSummary.versionNum > 0 ? `<span class="hero-ver-badge">${project.latest_is_query && activeSummary.isLatest ? `基于 v${activeSummary.versionNum}` : `v${activeSummary.versionNum}`}</span>` : ''}
                 ${activeSummary.statsDelta ? `<span class="hero-delta-badge">${esc(activeSummary.statsDelta)}</span>` : ''}
                 ${!activeSummary.isLatest ? `<span class="meta-caption">${esc(activeSummary.metaLabel)}</span>` : ''}
               </div>
