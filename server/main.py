@@ -742,6 +742,57 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
         except Exception as exc:
             return _error_result(str(exc))
 
+
+    @mcp.tool(name="app_dispatch_logistics_note", meta=APP_ONLY_META)
+    def app_dispatch_logistics_note(
+        task_id: str,
+        focus_tab: str,
+        text: str = "",
+        staged_files: list[dict[str, Any]] | None = None,
+    ) -> types.CallToolResult:
+        try:
+            focus_map = {
+                "trips": (
+                    "【保障专属通路 · 行程与接送】请将用户发来的文字/截图/表格规范整理后，直接调用 "
+                    "`logistics_upsert(task_id, kind='trips'|'transfers', items=[...])` 入库"
+                    "（去程/返程均按 trip_date 日期、transport_no 航班号、trip_time 时间、route 出发-到达、remark 备注 5 项规范填写），"
+                    "写入后向用户简明汇报新增/更新了几条记录及是否有冲突。"
+                ),
+                "rooms": (
+                    "【保障专属通路 · 住宿分房】请将用户的住宿/合住/单住/房号要求规范整理后，调用 "
+                    "`logistics_upsert(task_id, kind='rooms', items=[...])` 入库（单住需求可配 placeholder 槽），并简明汇报。"
+                ),
+                "meals": (
+                    "【保障专属通路 · 用餐排桌】请将用户的用餐/排桌/忌口要求规范整理后，调用 "
+                    "`logistics_upsert(task_id, kind='meals', items=[...])` 入库（预留空位可配 placeholder 槽），并简明汇报。"
+                ),
+            }
+            hint = focus_map.get(str(focus_tab or "").strip(), focus_map["trips"])
+            clean_txt = (text or "").strip()
+            if clean_txt or staged_files:
+                storage.append_to_task(
+                    task_id=task_id,
+                    note=clean_txt,
+                    staged_files=staged_files,
+                )
+            rung_online = False
+            prompt_text = ""
+            if storage.get_doorbell_status(task_id)["online"]:
+                storage.ring_doorbell(task_id=task_id, extra_resolution_note=hint)
+                rung_online = True
+            else:
+                prompt_text = storage.build_dispatch_prompt(
+                    task_id,
+                    extra_resolution_note=hint,
+                    attach_doorbell_loop=True,
+                )
+            snap = storage.get_snapshot()
+            snap["rung_online"] = rung_online
+            snap["dispatch_prompt"] = prompt_text
+            return _ok_result("dispatched", snap)
+        except Exception as exc:
+            return _error_result(str(exc))
+
     @mcp.tool(name="app_export_logistics_excel", meta=APP_ONLY_META)
     def app_export_logistics_excel(task_id: str, kind: str = "all") -> types.CallToolResult:
         try:

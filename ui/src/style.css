@@ -5986,3 +5986,61 @@ html.theme-animating * {
   color: var(--text-3);
 }
 .lg-card-foot { display: flex; justify-content: flex-end; }
+
+/* === v1.1.2 Trips 5-Field Symmetric Table, 500-Row Pager & Domain Composer === */
+.lg-filter-left, .lg-filter-right { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.lg-dir-switch {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: var(--r-sm);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+}
+.lg-dir-btn {
+  height: 20px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.lg-dir-btn.is-active { background: var(--bg-card); color: var(--text-1); font-weight: 600; }
+.lg-select {
+  height: var(--sz-24);
+  padding: 0 6px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text-1);
+  font-size: 11.5px;
+}
+.lg-table-scroll { max-height: 460px; overflow: auto; }
+.lg-table.is-sticky thead th { position: sticky; top: 0; z-index: 5; background: var(--bg-input); }
+.lg-remark-cell { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
+.lg-pager { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); }
+.lg-pager-ctrl { display: inline-flex; align-items: center; gap: 6px; }
+.lg-composer {
+  margin-top: var(--sp-1);
+  padding: 6px;
+  border-radius: var(--r-md);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.lg-staged-row { display: flex; flex-wrap: wrap; gap: 4px; padding: 0 4px; }
+.lg-composer-row { display: flex; align-items: center; gap: 6px; }
+.lg-composer-input {
+  flex: 1;
+  height: var(--sz-32);
+  padding: 0 var(--sp-2);
+  border-radius: var(--r-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-1);
+  font-size: 12.5px;
+}
+.lg-composer-input:focus { outline: none; }

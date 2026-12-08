@@ -73,6 +73,12 @@ export const state = {
   logisticsFilter: {},
   logisticsSearch: {},
   logisticsColorOpen: false,
+  logisticsTripsDir: {},
+  logisticsDeptFilter: {},
+  logisticsDateFilter: {},
+  logisticsPage: {},
+  logisticsPageSize: {},
+  logisticsNoteDrafts: {},
   deptDrafts: {},
   editingDeptNodeId: '',
 

@@ -121,7 +121,7 @@ async function refreshState(silent = true) {
     await callAppTool('app_get_state', {});
     const newSig = getSnapshotSig();
     if (!silent || newSig !== prevSig) {
-      const editingPersonal = Boolean(document.activeElement?.closest?.('.sb-card-editing, .suibi-composer, .cf-note-input, .lg-search-input, .drw-body input, .drw-body textarea, .drw-body select'));
+      const editingPersonal = Boolean(document.activeElement?.closest?.('.sb-card-editing, .suibi-composer, .cf-note-input, .lg-search-input, .lg-composer-input, .drw-body input, .drw-body textarea, .drw-body select'));
       if (silent && (imeGuard.composing || editingPersonal)) {
         imeGuard.pendingRender = true;
       } else {
@@ -1586,12 +1586,66 @@ document.addEventListener('click', async (ev) => {
       break;
     }
 
+    case 'set-logistics-dir': {
+      const tid = target.getAttribute('data-id');
+      const dir = target.getAttribute('data-dir') || 'arrival';
+      if (!tid) return;
+      state.logisticsTripsDir[tid] = dir;
+      state.logisticsDateFilter[tid] = '';
+      state.logisticsPage[tid] = 1;
+      render();
+      break;
+    }
+
+    case 'set-logistics-page': {
+      const tid = target.getAttribute('data-id');
+      const pg = Math.max(1, Number(target.getAttribute('data-page') || 1));
+      if (!tid) return;
+      state.logisticsPage[tid] = pg;
+      render();
+      break;
+    }
+
+    case 'dispatch-logistics-note': {
+      const tid = target.getAttribute('data-id');
+      const tab = target.getAttribute('data-tab') || 'trips';
+      if (!tid) return;
+      const key = `${tid}:${tab}`;
+      const text = (state.logisticsNoteDrafts?.[key] || '').trim();
+      const staged = state.drafts.projectStagedFiles?.[tid] || [];
+      if (!text && staged.length === 0) {
+        showToast('请先输入说明或添加截图/表格', 'alert');
+        return;
+      }
+      try {
+        const res = await callAppTool('app_dispatch_logistics_note', {
+          task_id: tid,
+          focus_tab: tab,
+          text,
+          staged_files: staged,
+        });
+        state.logisticsNoteDrafts[key] = '';
+        state.drafts.projectStagedFiles[tid] = [];
+        const sc = res?.structuredContent;
+        if (sc?.rung_online) {
+          showToast('已发往专属会话整理入库', 'bell');
+        } else if (sc?.dispatch_prompt) {
+          await copyText(sc.dispatch_prompt, '专属会话离线，已复制整理指令');
+        }
+        render();
+      } catch (err) {
+        showToast(err?.message || '发送失败', 'alert');
+      }
+      break;
+    }
+
     case 'set-logistics-filter': {
       const tid = target.getAttribute('data-id');
       const flt = target.getAttribute('data-filter') || 'all';
       if (!tid) return;
       state.logisticsFilter = state.logisticsFilter || {};
       state.logisticsFilter[tid] = flt;
+      state.logisticsPage[tid] = 1;
       render();
       break;
     }
@@ -2734,5 +2788,33 @@ window.addEventListener('focus', () => {
           refocused.setSelectionRange(len, len);
         }
       }
+    }
+  });
+
+  document.addEventListener('change', (ev) => {
+    const el = ev.target;
+    if (!el || !el.matches) return;
+    if (el.matches('select[data-lg-dept-id]')) {
+      const tid = el.getAttribute('data-lg-dept-id');
+      state.logisticsDeptFilter[tid] = el.value;
+      state.logisticsPage[tid] = 1;
+      render();
+    } else if (el.matches('select[data-lg-date-id]')) {
+      const tid = el.getAttribute('data-lg-date-id');
+      state.logisticsDateFilter[tid] = el.value;
+      state.logisticsPage[tid] = 1;
+      render();
+    } else if (el.matches('select[data-lg-pagesize-id]')) {
+      const tid = el.getAttribute('data-lg-pagesize-id');
+      state.logisticsPageSize[tid] = Number(el.value);
+      state.logisticsPage[tid] = 1;
+      render();
+    }
+  });
+  document.addEventListener('input', (ev) => {
+    const el = ev.target;
+    if (el && el.matches && el.matches('.lg-composer-input[data-lg-note-key]')) {
+      const k = el.getAttribute('data-lg-note-key');
+      if (k) state.logisticsNoteDrafts[k] = el.value;
     }
   });

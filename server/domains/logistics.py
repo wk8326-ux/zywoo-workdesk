@@ -38,6 +38,35 @@ def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+
+def _normalize_trip_fields(item: dict[str, Any]) -> tuple[str, str, str, str, str]:
+    """Return (trip_date, trip_time, eta, route, remark) from either split or combined inputs."""
+    t_date = str(item.get("trip_date") or "").strip()
+    t_time = str(item.get("trip_time") or "").strip()
+    eta = str(item.get("eta") or "").strip()
+    if eta and (not t_date or not t_time):
+        parts = eta.split()
+        if len(parts) >= 2:
+            if not t_date:
+                t_date = parts[0]
+            if not t_time:
+                t_time = parts[1]
+        elif "-" in eta or "/" in eta:
+            if not t_date:
+                t_date = eta
+        elif ":" in eta:
+            if not t_time:
+                t_time = eta
+    if not eta and (t_date or t_time):
+        eta = f"{t_date} {t_time}".strip()
+    route = str(item.get("route") or "").strip()
+    term = str(item.get("terminal") or "").strip()
+    if not route and term:
+        route = term
+    remark = str(item.get("remark") or "").strip()
+    return t_date, t_time, eta, route, remark
+
+
 def _make_guest_id(name: str, dept: str = "") -> str:
     nm = str(name or "").strip()
     dp = str(dept or "").strip()
@@ -260,6 +289,11 @@ class LogisticsStore:
             );
             """
         )
+        # Idempotent schema migration for symmetric 5-field trips (date, no, time, route, remark)
+        existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(trips)").fetchall()}
+        for col_name in ("trip_date", "trip_time", "route", "remark"):
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE trips ADD COLUMN {col_name} TEXT DEFAULT ''")
 
     # ------------------------------------------------------------------
     # Customizable 3-color review palette
@@ -511,14 +545,23 @@ class LogisticsStore:
                     if cur and cur["review_state"] == "human_edited" and actor != "human":
                         skipped_locked.append(tid)
                         continue
+                    t_date, t_time, eta_val, route_val, remark_val = _normalize_trip_fields(item)
                     conn.execute(
                         """
-                        INSERT INTO trips(trip_id, guest_id, direction, transport_no, terminal, eta, status, review_state, source_note, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        INSERT INTO trips(
+                            trip_id, guest_id, direction, transport_no, terminal, eta,
+                            trip_date, trip_time, route, remark,
+                            status, review_state, source_note, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(trip_id) DO UPDATE SET
                             transport_no=COALESCE(NULLIF(excluded.transport_no,''), trips.transport_no),
                             terminal=COALESCE(NULLIF(excluded.terminal,''), trips.terminal),
                             eta=COALESCE(NULLIF(excluded.eta,''), trips.eta),
+                            trip_date=COALESCE(NULLIF(excluded.trip_date,''), trips.trip_date),
+                            trip_time=COALESCE(NULLIF(excluded.trip_time,''), trips.trip_time),
+                            route=COALESCE(NULLIF(excluded.route,''), trips.route),
+                            remark=COALESCE(NULLIF(excluded.remark,''), trips.remark),
                             status=excluded.status,
                             review_state=excluded.review_state,
                             source_note=excluded.source_note,
@@ -530,7 +573,11 @@ class LogisticsStore:
                             direction,
                             str(item.get("transport_no") or "").strip(),
                             str(item.get("terminal") or "").strip(),
-                            str(item.get("eta") or "").strip(),
+                            eta_val,
+                            t_date,
+                            t_time,
+                            route_val,
+                            remark_val,
                             str(item.get("status") or "ontime").strip(),
                             state_val,
                             str(item.get("source_note") or "").strip(),
@@ -911,7 +958,14 @@ class LogisticsStore:
         colors = self.get_colors(task_id)
         with self._connect(task_id) as conn:
             guests = [dict(r) for r in conn.execute("SELECT * FROM guests WHERE status = 'active' ORDER BY dept, name").fetchall()]
-            trips = [dict(r) for r in conn.execute("SELECT * FROM trips ORDER BY eta, guest_id").fetchall()]
+            trips = [dict(r) for r in conn.execute("SELECT * FROM trips ORDER BY trip_date, trip_time, eta, guest_id").fetchall()]
+            for tr in trips:
+                td, tt, ev, rt, rk = _normalize_trip_fields(tr)
+                tr["trip_date"] = td
+                tr["trip_time"] = tt
+                tr["eta"] = ev
+                tr["route"] = rt
+                tr["remark"] = rk
             transfers = [dict(r) for r in conn.execute("SELECT * FROM transfers ORDER BY depart_time, label").fetchall()]
             rooms = [dict(r) for r in conn.execute("SELECT * FROM rooms ORDER BY hotel_name, room_no, room_id").fetchall()]
             meals = [dict(r) for r in conn.execute("SELECT * FROM meals ORDER BY meal_date, meal_slot, table_no").fetchall()]
