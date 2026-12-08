@@ -343,7 +343,44 @@ class TableAuditTests(unittest.TestCase):
         rb = self.storage.rollback_task_snapshot(tid, snap_before, str(master))
         self.assertEqual(rb["restored_path"], str(master))
         after_rb = self.storage.get_task(tid)
-        self.assertEqual(after_rb["stats_delta"], "已回滚 · 共1人")
+        self.assertEqual(after_rb["stats_delta"], "共1人")
+        self.assertEqual(after_rb["versions"], [])
+
+    def test_v1029_time_travel_rollback_restores_file_version_summary_and_timeline(self) -> None:
+        master = self.ws / "时光倒流主表.xlsx"
+        _write_minimal_xlsx(master, [["姓名", "部门"], ["张三", "技术部"], ["李四", "市场部"]])
+        t = self.storage.create_task(title="时光回滚测试", workspace_dir=str(self.ws))
+        tid = t["id"]
+        self.storage.update_task_meta(tid, master_file=str(master))
+
+        # v1 with note1
+        self.storage.add_note_node(tid, "第一批汇总")
+        self.storage.backup_master_file(tid)
+        sub1 = self.storage.submit_task_for_review(tid, summary="v1 完成：共2人", artifact_paths=[str(master)], stats_delta="+2 · 共2人")
+        self.assertEqual(len(sub1["versions"]), 1)
+
+        # v2 with note2 and 3 people
+        self.storage.add_note_node(tid, "第二批新增王五")
+        v2_bak = self.storage.backup_master_file(tid)
+        _write_minimal_xlsx(master, [["姓名", "部门"], ["张三", "技术部"], ["李四", "市场部"], ["王五", "财务部"]])
+        sub2 = self.storage.submit_task_for_review(tid, summary="v2 完成：新增王五", artifact_paths=[str(master)], stats_delta="+1 · 共3人")
+        self.assertEqual(len(sub2["versions"]), 2)
+        self.assertEqual(sub2["ai_summary"], "v2 完成：新增王五")
+
+        # Time-travel rollback v2 using v2's backup_snapshot -> everything returns to v1!
+        rb = self.storage.rollback_task_snapshot(tid, v2_bak, str(master))
+        self.assertEqual(rb["restored_version"], 1)
+        self.assertEqual(rb["undone_count"], 1)
+
+        after = self.storage.get_task(tid)
+        self.assertEqual(len(after["versions"]), 1)
+        self.assertEqual(after["versions"][-1]["version"], 1)
+        self.assertEqual(after["ai_summary"], "v1 完成：共2人")
+        self.assertEqual(after["stats_delta"], "+2 · 共2人")
+        # Note1 stays merged=True, Note2 flips back to merged=False!
+        notes_by_text = {n.get("text"): n for n in after["timeline"] if n.get("kind") == "note"}
+        self.assertTrue(notes_by_text["第一批汇总"]["merged"])
+        self.assertFalse(notes_by_text["第二批新增王五"]["merged"])
 
 if __name__ == "__main__":
     unittest.main()

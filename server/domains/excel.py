@@ -985,20 +985,87 @@ class ExcelDomainMixin:
                 shutil.copy2(snap, tgt)
             except PermissionError:
                 raise PermissionError(f"无法覆盖「{tgt.name}」，请先关闭正在占用该表格的 WPS / Excel 窗口。")
-            if os.path.normcase(str(tgt)) == os.path.normcase(str(Path(target_task.get("master_file") or "").resolve())):
+            restored_version: int | None = None
+            undone_count = 0
+            is_master_tgt = bool(target_task.get("master_file")) and (
+                os.path.normcase(str(tgt)) == os.path.normcase(str(Path(target_task["master_file"]).resolve()))
+            )
+            if is_master_tgt:
+                snap_norm = os.path.normcase(str(snap))
+                versions = list(target_task.get("versions") or [])
+                cut_idx: int | None = None
+                for idx in range(len(versions) - 1, -1, -1):
+                    v = versions[idx]
+                    b_s = str(v.get("backup_snapshot") or "").strip()
+                    o_s = str(v.get("output_snapshot") or "").strip()
+                    if b_s and os.path.normcase(str(Path(b_s).resolve())) == snap_norm:
+                        cut_idx = idx
+                        break
+                    if o_s and os.path.normcase(str(Path(o_s).resolve())) == snap_norm:
+                        cut_idx = idx + 1
+                        break
+
+                rb_row_count: int | None = None
                 try:
                     from domains.table_audit import read_sheet_table
                     _, rb_rows = read_sheet_table(tgt)
-                    target_task["stats_delta"] = f"已回滚 · 共{len(rb_rows)}人"
+                    rb_row_count = len(rb_rows)
                 except Exception:
-                    target_task["stats_delta"] = "已回滚"
+                    rb_row_count = None
+
+                if cut_idx is not None:
+                    kept = versions[:cut_idx]
+                    undone = versions[cut_idx:]
+                    undone_count = len(undone)
+                    # Re-open timeline nodes belonging to undone versions so user inputs return to "待汇总"
+                    undone_node_ids: set[str] = set()
+                    for uv in undone:
+                        for nid in uv.get("timeline_node_ids") or []:
+                            if nid:
+                                undone_node_ids.add(str(nid))
+                    if undone_node_ids:
+                        for node in target_task.get("timeline") or []:
+                            if str(node.get("id") or "") in undone_node_ids:
+                                node["merged"] = False
+
+                    target_task["versions"] = kept
+                    if kept:
+                        prev_v = kept[-1]
+                        restored_version = int(prev_v.get("version") or len(kept))
+                        target_task["ai_summary"] = str(prev_v.get("summary") or "")
+                        target_task["stats_delta"] = str(prev_v.get("stats_delta") or (f"共{rb_row_count}人" if rb_row_count is not None else ""))
+                        target_task["artifacts"] = list(prev_v.get("artifacts") or [])
+                        target_task["status"] = "review"
+                    else:
+                        restored_version = 0
+                        target_task["ai_summary"] = ""
+                        target_task["stats_delta"] = f"共{rb_row_count}人" if rb_row_count is not None else ""
+                        target_task["artifacts"] = [{"name": tgt.name, "path": str(tgt)}]
+                        target_task["status"] = "todo"
+                else:
+                    target_task["stats_delta"] = f"已回滚 · 共{rb_row_count}人" if rb_row_count is not None else "已回滚"
+                    target_task["ai_summary"] = f"已回滚至历史快照「{snap.name}」" + (f"（当前共 {rb_row_count} 人）" if rb_row_count is not None else "")
+
+                # Sync linked_tables master stats_delta
+                for tbl in target_task.get("linked_tables") or []:
+                    if tbl.get("role") == "master" and os.path.normcase(str(Path(tbl.get("path") or "").resolve())) == os.path.normcase(str(tgt)):
+                        tbl["stats_delta"] = target_task["stats_delta"]
+                        break
+
                 target_task["conflicts"] = []
                 target_task["pending_resolutions"] = []
                 target_task["post_write_audit"] = {}
+                target_task["pending_backup_snapshot"] = ""
                 target_task["latest_is_query"] = False
+
+            ver_hint = (
+                f"（时光回滚至 v{restored_version}，撤销 {undone_count} 个版本）"
+                if restored_version is not None and restored_version > 0
+                else ("（已回滚至初始状态）" if restored_version == 0 else "")
+            )
             self._append_run_log(
                 target_task,
-                f"已将「{tgt.name}」回滚至快照 {snap.name}"
+                f"已将「{tgt.name}」回滚至快照 {snap.name}{ver_hint}"
                 + (f"（回滚前当前版本已自动备份至 {Path(safety_bak).name}）" if safety_bak else ""),
                 level="info",
             )
@@ -1008,4 +1075,6 @@ class ExcelDomainMixin:
                 "restored_path": str(tgt),
                 "snapshot_used": str(snap),
                 "safety_backup": safety_bak,
+                "restored_version": restored_version,
+                "undone_count": undone_count,
             }

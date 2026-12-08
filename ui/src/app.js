@@ -1368,8 +1368,16 @@ document.addEventListener('click', async (ev) => {
           target_path: targetPath,
         });
         state.confirmRollbackKey = '';
-        const bak = res?.structuredContent?.rollback_result?.safety_backup;
-        showToast(bak ? '已回滚并自动备份当前版本' : '已回滚主表', 'rotateCcw');
+        if (state.projSelectedBatchKey) delete state.projSelectedBatchKey[tid];
+        const rbRes = res?.structuredContent?.rollback_result || {};
+        const rv = rbRes.restored_version;
+        let msg = rbRes.safety_backup ? '已回滚并自动备份当前版本' : '已回滚主表';
+        if (typeof rv === 'number') {
+          msg = rv > 0
+            ? `已时光回滚至 v${rv}（相关输入已恢复待汇总）`
+            : '已回滚至初始状态（相关输入已恢复待汇总）';
+        }
+        showToast(msg, 'rotateCcw');
         render();
       } catch (err) {
         showToast(err?.message || '回滚失败', 'alert');
