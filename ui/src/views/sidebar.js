@@ -1,0 +1,341 @@
+import { icon } from '../icons.js';
+import { calcCycleProgress, esc, getArchivedProjects, getArchivedQuickTasks, getPendingReviewCount, getProjects, getQuickTasks, getTodoTasks, state } from '../state.js';
+
+export const THEME_PRESETS = [
+  { id: 'obsidian', scheme: 'dark', name: '黑曜石 · 战术琥珀', sub: 'Matte Obsidian', bg: '#0e0f11', accent: '#f59e0b' },
+  { id: 'cobalt', scheme: 'dark', name: '冷石深灰 · 电钴蓝', sub: 'Deep Slate', bg: '#0b0d11', accent: '#3b82f6' },
+  { id: 'sage', scheme: 'dark', name: '北欧玄武 · 鼠尾草绿', sub: 'Nordic Basalt', bg: '#0e1111', accent: '#10b981' },
+  { id: 'caramel', scheme: 'dark', name: '钛度纸墨 · 焦糖铜橙', sub: 'Titanium Paper', bg: '#11100f', accent: '#f97316' },
+  { id: 'paper-amber', scheme: 'light', name: '暖纸墨 · 战术黄褐', sub: 'Warm Paper', bg: '#f6f6f4', accent: '#b45309' },
+  { id: 'slate-blue', scheme: 'light', name: '冷晶石 · 极客电蓝', sub: 'Cool Slate', bg: '#f8fafc', accent: '#2563eb' },
+  { id: 'birch-emerald', scheme: 'light', name: '北欧白桦 · 浅苔翡翠', sub: 'Nordic Birch', bg: '#f7f8f7', accent: '#059669' },
+  { id: 'parchment-ochre', scheme: 'light', name: '羊皮稿纸 · 焦糖赭石', sub: 'Parchment Ochre', bg: '#f8f6f0', accent: '#c2410c' },
+];
+
+export function renderCycleRingSvg(prog, { isRunning = false, hasConflicts = false } = {}) {
+  const r = 5.5;
+  const c = 2 * Math.PI * r;
+  const pct = prog ? Math.max(8, Math.min(100, 100 - prog.pct)) : 0;
+  const dashOffset = prog ? (c * (1 - pct / 100)).toFixed(2) : c.toFixed(2);
+  const strokeCls = prog?.overdue
+    ? 'is-overdue'
+    : hasConflicts
+      ? 'is-alert'
+      : isRunning
+        ? 'is-running'
+        : prog && prog.pct >= 80
+          ? 'is-soon'
+          : 'is-normal';
+
+  return `
+    <span class="proj-ring-ico ${strokeCls}">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <circle cx="8" cy="8" r="${r}" class="ring-track" stroke-width="1.6" />
+        ${prog ? `
+          <circle
+            cx="8"
+            cy="8"
+            r="${r}"
+            class="ring-arc"
+            stroke-width="1.6"
+            stroke-linecap="round"
+            stroke-dasharray="${c.toFixed(2)}"
+            stroke-dashoffset="${dashOffset}"
+            transform="rotate(-90 8 8)"
+          />
+        ` : ''}
+        ${isRunning ? '<circle cx="8" cy="8" r="2" class="ring-core-pulse" />' : ''}
+        ${!isRunning && hasConflicts ? '<circle cx="8" cy="8" r="2" class="ring-core-alert" />' : ''}
+      </svg>
+    </span>
+  `;
+}
+export function renderSidebar() {
+  const projects = getProjects();
+  const quickCount = getQuickTasks().length;
+  const reviewCount = getPendingReviewCount();
+  const todoCount = getTodoTasks(false).length;
+  const dueRemindCount = (state.dueReminders || []).length;
+  const archivedCount = getArchivedQuickTasks().length + getArchivedProjects().length;
+  const tplCount = (state.templates || []).length;
+  const pbCount = (state.playbooks || []).length;
+  const onlineProjCount = projects.filter((p) => p.doorbell_online).length;
+  const collapsed = Boolean(state.sidebarCollapsed);
+  const curTheme = THEME_PRESETS.find((x) => x.id === state.theme) || THEME_PRESETS[0];
+
+  const projectRows = projects
+    .map((p) => {
+      const isActive = state.activeView === 'project' && state.activeProjectId === p.id;
+      const pendingNodes = (p.timeline || []).filter((n) => !n.merged).length;
+      const isRunning = p.status === 'running';
+      const hasConflicts = (p.conflicts || []).length > 0;
+      const prog = calcCycleProgress(p.start_at, p.due_at);
+      const statusHint = isRunning
+        ? 'AI 处理中'
+        : hasConflicts
+          ? '存在冲突待裁决'
+          : prog
+            ? `${prog.rangeText} · ${prog.label}`
+            : (p.doorbell_online ? '专属会话在线' : '专属会话离线');
+      const tipText = `${p.title}（${statusHint}）`;
+
+      return `
+        <div class="nav-proj-wrap ${isActive ? 'active' : ''}">
+          <button
+            type="button"
+            class="nav-item nav-proj-row ${isActive ? 'active' : ''}"
+            data-action="select-project"
+            data-id="${esc(p.id)}"
+            data-expanded-tip="${esc(statusHint)}"
+            data-collapsed-tip="${esc(tipText)}"
+            data-tip="${esc(collapsed ? tipText : statusHint)}"
+          >
+            <span class="nav-ico">${renderCycleRingSvg(prog, { isRunning, hasConflicts: hasConflicts || (p.timeline || []).some((n) => n.needs_dept) })}</span>
+            <span class="nav-label">${esc(p.title)}</span>
+            <span class="nav-trail">
+              ${pendingNodes > 0
+                ? `<span class="nav-count-quiet ${hasConflicts ? 'is-alert' : ''} tabular">${pendingNodes}</span>`
+                : (hasConflicts ? `<span class="nav-dot-tiny is-alert"></span>` : '')}
+            </span>
+          </button>
+          <button
+            type="button"
+            class="icon-btn-sm nav-proj-archive"
+            data-action="archive-project"
+            data-id="${esc(p.id)}"
+            data-tip="归档此项目（可在归档库恢复）"
+          >
+            ${icon('archive')}
+          </button>
+        </div>
+      `;
+    })
+    .join('');
+
+  const quickCollapsedTip = `快捷处理${reviewCount > 0 ? `（${reviewCount} 项待验收）` : ''}`;
+  const suibiCollapsedTip = `载物随笔（${todoCount} 条）`;
+  const telemetryTip = state.quickRunnerOnline
+    ? `快办守护在线（本班 ${state.quickRunnerBatch.count}/${state.quickRunnerBatch.max}），长期项目专席在线 ${onlineProjCount}/${projects.length}`
+    : '快办会话当前离线 · 点击复制静默守护接入指令';
+
+  return `
+    ${state.mobileNavOpen ? `<div class="sb-mobile-backdrop" data-action="close-mobile-nav"></div>` : ''}
+    <aside class="sidebar ${collapsed ? 'is-collapsed' : ''} ${state.mobileNavOpen ? 'mobile-open' : ''}">
+      <div class="sb-header">
+        <div class="sb-brand" data-tip="zywoo工作节点">
+          <span class="brand-dot">${icon('nodeLogo')}</span>
+          <span class="brand-text">zywoo工作节点</span>
+        </div>
+        <button
+          type="button"
+          class="icon-btn sb-collapse-btn"
+          id="sbCollapseBtn"
+          data-action="toggle-sidebar"
+          data-tip="${collapsed ? '展开左侧导航' : '收起左侧导航'}"
+        >
+          ${collapsed ? icon('panelLeftOpen') : icon('panelLeftClose')}
+        </button>
+      </div>
+
+      <div class="sb-scroll">
+        <div class="sb-section-head first">
+          <span>AI 工作台</span>
+        </div>
+
+        <button
+          type="button"
+          class="nav-item nav-quick ${state.activeView === 'quick' ? 'active' : ''}"
+          data-action="switch-view"
+          data-view="quick"
+          data-expanded-tip=""
+          data-collapsed-tip="${esc(quickCollapsedTip)}"
+          data-tip="${collapsed ? esc(quickCollapsedTip) : ''}"
+        >
+          <span class="nav-ico">${icon('zap')}${reviewCount > 0 ? '<span class="nav-ico-dot is-ready"></span>' : ''}</span>
+          <span class="nav-label">快捷处理</span>
+          <span class="nav-trail">
+            ${reviewCount > 0
+              ? `<span class="nav-count-quiet is-ready tabular" data-tip="${reviewCount} 项待验收">${reviewCount}</span>`
+              : (quickCount > 0 ? `<span class="nav-count-quiet tabular">${quickCount}</span>` : '')}
+          </span>
+        </button>
+
+        <div class="sb-rail-sep" aria-hidden="true"></div>
+
+        <div class="sb-section-head sb-proj-head">
+          <span>长期项目</span>
+          <button type="button" class="icon-btn-sm sb-add-proj" data-action="open-new-project" data-tip="新建长期项目">
+            ${icon('plus')}
+          </button>
+        </div>
+
+        <div class="sb-proj-list">
+          ${projectRows || '<div class="sb-empty-hint">暂无活跃项目</div>'}
+        </div>
+
+        <div class="sb-group-sep" aria-hidden="true"></div>
+
+        <div class="sb-personal">
+          <div class="sb-section-head personal-head">
+            <span>个人随记</span>
+          </div>
+          <button
+            type="button"
+            class="nav-item nav-suibi ${state.activeView === 'todo' ? 'active' : ''}"
+            data-action="switch-view"
+            data-view="todo"
+            data-expanded-tip=""
+            data-collapsed-tip="${esc(suibiCollapsedTip)}"
+            data-tip="${collapsed ? esc(suibiCollapsedTip) : ''}"
+          >
+            <span class="nav-ico">${icon('feather')}${dueRemindCount > 0 ? '<span class="nav-ico-dot"></span>' : ''}</span>
+            <span class="nav-label">载物随笔</span>
+            <span class="nav-trail">
+              ${dueRemindCount > 0
+                ? `<span class="nav-count-quiet is-alert tabular" data-tip="${dueRemindCount} 条提醒已到点">${dueRemindCount}</span>`
+                : (todoCount > 0 ? `<span class="nav-count-quiet tabular">${todoCount}</span>` : '')}
+            </span>
+          </button>
+        </div>
+
+        <div class="sb-group-sep" aria-hidden="true"></div>
+
+        <div class="sb-resources">
+          <div class="sb-section-head personal-head">
+            <span>资源库</span>
+          </div>
+          <button
+            type="button"
+            class="nav-item nav-res-item"
+            data-action="open-modal"
+            data-modal="archive"
+            data-expanded-tip=""
+            data-collapsed-tip="历史归档（${archivedCount}）"
+            data-tip="${collapsed ? `历史归档（${archivedCount}）` : ''}"
+          >
+            <span class="nav-ico">${icon('archive')}</span>
+            <span class="nav-label">历史归档</span>
+            <span class="nav-trail">
+              ${archivedCount > 0 ? `<span class="nav-count-quiet tabular">${archivedCount}</span>` : ''}
+            </span>
+          </button>
+          <button
+            type="button"
+            class="nav-item nav-res-item"
+            data-action="open-modal"
+            data-modal="templates"
+            data-expanded-tip=""
+            data-collapsed-tip="短词模板（${tplCount}）"
+            data-tip="${collapsed ? `短词模板（${tplCount}）` : ''}"
+          >
+            <span class="nav-ico">${icon('sliders')}</span>
+            <span class="nav-label">短词模板</span>
+            <span class="nav-trail">
+              ${tplCount > 0 ? `<span class="nav-count-quiet tabular">${tplCount}</span>` : ''}
+            </span>
+          </button>
+          <button
+            type="button"
+            class="nav-item nav-res-item"
+            data-action="open-modal"
+            data-modal="playbooks"
+            data-expanded-tip=""
+            data-collapsed-tip="经验规范（${pbCount}）"
+            data-tip="${collapsed ? `经验规范（${pbCount}）` : ''}"
+          >
+            <span class="nav-ico">${icon('layers')}</span>
+            <span class="nav-label">经验规范</span>
+            <span class="nav-trail">
+              ${pbCount > 0 ? `<span class="nav-count-quiet tabular">${pbCount}</span>` : ''}
+            </span>
+          </button>
+        </div>
+      </div>
+
+      <div class="sb-telemetry-wrap">
+        <button
+          type="button"
+          class="sb-telemetry ${state.quickRunnerOnline ? 'is-online' : 'is-offline'}"
+          data-action="${state.quickRunnerOnline ? 'switch-view' : 'copy-connect-quick'}"
+          data-view="quick"
+          data-tip="${esc(telemetryTip)}"
+        >
+          <span class="telemetry-dot ${state.quickRunnerOnline ? 'is-online' : ''}"></span>
+          <span class="telemetry-label">${state.quickRunnerOnline ? `守护在线 · ${state.quickRunnerBatch.count}/${state.quickRunnerBatch.max}` : '守护离线 · 点击接入'}</span>
+          <span class="telemetry-meta tabular">${onlineProjCount}/${projects.length}</span>
+        </button>
+      </div>
+
+      <div class="sb-footer">
+        <div class="theme-menu-anchor">
+          <button
+            type="button"
+            class="theme-swatch-btn ${state.themeMenuOpen ? 'is-open' : ''}"
+            id="themeToggleBtn"
+            data-action="toggle-theme-menu"
+            data-tip="配色方案：${esc(curTheme.name)}"
+          >
+            <span class="swatch-dot" style="background:${curTheme.bg};">
+              <span class="swatch-dot-core" style="background:${curTheme.accent};"></span>
+            </span>
+          </button>
+          ${state.themeMenuOpen ? `
+            <div class="theme-popover" role="menu" aria-label="配色方案">
+              <div class="theme-pop-group">深色模式</div>
+              ${THEME_PRESETS.filter((tp) => tp.scheme === 'dark').map((tp) => `
+                <button
+                  type="button"
+                  class="theme-opt ${curTheme.id === tp.id ? 'active' : ''}"
+                  data-action="select-theme"
+                  data-theme-id="${tp.id}"
+                >
+                  <span class="swatch-dot" style="background:${tp.bg};">
+                    <span class="swatch-dot-core" style="background:${tp.accent};"></span>
+                  </span>
+                  <span class="theme-opt-info">
+                    <span class="theme-opt-name">${esc(tp.name)}</span>
+                    <span class="theme-opt-sub">${esc(tp.sub)}</span>
+                  </span>
+                  ${curTheme.id === tp.id ? `<span class="theme-opt-chk">${icon('checkSm')}</span>` : ''}
+                </button>
+              `).join('')}
+              <div class="theme-pop-group has-sep">浅色模式</div>
+              ${THEME_PRESETS.filter((tp) => tp.scheme === 'light').map((tp) => `
+                <button
+                  type="button"
+                  class="theme-opt ${curTheme.id === tp.id ? 'active' : ''}"
+                  data-action="select-theme"
+                  data-theme-id="${tp.id}"
+                >
+                  <span class="swatch-dot" style="background:${tp.bg};">
+                    <span class="swatch-dot-core" style="background:${tp.accent};"></span>
+                  </span>
+                  <span class="theme-opt-info">
+                    <span class="theme-opt-name">${esc(tp.name)}</span>
+                    <span class="theme-opt-sub">${esc(tp.sub)}</span>
+                  </span>
+                  ${curTheme.id === tp.id ? `<span class="theme-opt-chk">${icon('checkSm')}</span>` : ''}
+                </button>
+              `).join('')}
+            </div>
+          ` : ''}
+        </div>
+        <button type="button" class="icon-btn" data-action="open-modal" data-modal="settings" data-tip="工作台设置">
+          ${icon('settings')}
+        </button>
+      </div>
+    </aside>
+
+    <header class="mobile-topbar">
+      <button type="button" class="icon-btn" data-action="toggle-mobile-nav">${icon('menu')}</button>
+      <div class="mobile-tabs">
+        <button type="button" class="m-tab ${state.activeView === 'quick' ? 'active' : ''}" data-action="switch-view" data-view="quick">快捷${reviewCount > 0 ? ` (${reviewCount})` : ''}</button>
+        ${projects.length > 0 ? `<button type="button" class="m-tab ${state.activeView === 'project' ? 'active' : ''}" data-action="select-project" data-id="${esc(state.activeProjectId || projects[0].id)}">项目</button>` : ''}
+        <button type="button" class="m-tab ${state.activeView === 'todo' ? 'active' : ''}" data-action="switch-view" data-view="todo">随笔</button>
+      </div>
+      <div class="mobile-actions">
+        <button type="button" class="icon-btn" data-action="open-modal" data-modal="settings">${icon('settings')}</button>
+      </div>
+    </header>
+  `;
+}

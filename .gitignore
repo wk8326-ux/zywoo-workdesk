@@ -1,0 +1,17 @@
+# Local runtime data, personal tasks & credentials (never commit)
+data/
+logs/
+tmp/
+.tmp/
+scratch/
+
+# Dependencies & caches
+ui/node_modules/
+server/__pycache__/
+*.pyc
+*.pyo
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db

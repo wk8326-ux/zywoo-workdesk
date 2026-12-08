@@ -1,0 +1,916 @@
+﻿"""FastMCP server for zywoo工作节点 (v0.5)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+import webbrowser
+
+import mcp.types as types
+from mcp.server.fastmcp import FastMCP
+
+SERVER_DIR = Path(__file__).resolve().parent
+if str(SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVER_DIR))
+
+from gemini_runner import GeminiCliRunner  # noqa: E402
+from storage import (  # noqa: E402
+    DEFAULT_DISCUSSION_MODEL,
+    WorkdeskStorage,
+    render_rename_template,
+    send_windows_toast,
+)
+
+APP_URI = "ui://workdesk/app-v1.0.19.html"
+PANE_META = {
+    "ui": {"resourceUri": APP_URI},
+    "com.google.antigravity/ui": {
+        "entrypoints": [
+            {"type": "aux_pane", "title": "zywoo工作节点"},
+            {"type": "global", "title": "zywoo工作节点"},
+        ]
+    },
+}
+APP_ONLY_META = {"ui": {"visibility": ["app"]}}
+
+
+def _ok_result(summary: str, payload: dict[str, Any]) -> types.CallToolResult:
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=summary)],
+        structuredContent=payload,
+    )
+
+
+def _error_result(message: str) -> types.CallToolResult:
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=message)],
+        isError=True,
+    )
+
+
+def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskStorage]:
+    storage = WorkdeskStorage(data_dir)
+    runner = GeminiCliRunner(storage)
+    mcp = FastMCP("workdesk")
+
+    @mcp.resource(
+        APP_URI,
+        name="zywoo工作节点",
+        title="zywoo工作节点",
+        mime_type="text/html;profile=mcp-app",
+        meta={"ui": {"prefersBorder": False}},
+    )
+    def workdesk_app_html() -> str:
+        if not html_path.exists():
+            return "<!doctype html><html><body>zywoo工作节点 UI 未构建</body></html>"
+        return html_path.read_text(encoding="utf-8")
+
+    # ------------------------------------------------------------------
+    # UI Entrypoint Tool
+    # ------------------------------------------------------------------
+    @mcp.tool(
+        name="open_workdesk",
+        title="打开 zywoo工作节点",
+        description="打开 zywoo工作节点（极简待办流、微信表格自动识别部门重命名归档、原位增量汇总与经验池）。",
+        meta=PANE_META,
+    )
+    def open_workdesk(view: str | None = None, task_id: str | None = None) -> types.CallToolResult:
+        snap = storage.get_snapshot()
+        snap["requested_view"] = view
+        snap["requested_task_id"] = task_id
+        active = sum(1 for t in snap["tasks"] if t.get("status") != "done")
+        return _ok_result(
+            f"zywoo工作节点已打开：进行中 {active} 项，经验池 {len(snap['playbooks'])} 项。",
+            snap,
+        )
+
+    # ------------------------------------------------------------------
+    # Model-Facing Tools
+    # ------------------------------------------------------------------
+    @mcp.tool(
+        name="list_tasks",
+        title="列出工作节点任务",
+        description="读取 zywoo工作节点中的任务列表，可按 status 过滤（todo/running/review/done）。",
+    )
+    def list_tasks(status: str | None = None) -> str:
+        tasks = storage.list_tasks(status)
+        rows = [
+            {
+                "id": t["id"],
+                "title": t["title"],
+                "status": t["status"],
+                "due_at": t.get("due_at", ""),
+                "playbook_id": t.get("playbook_id", ""),
+                "workspace_dir": t.get("workspace_dir", ""),
+                "master_file": t.get("master_file", ""),
+                "pending_nodes": sum(1 for n in t.get("timeline", []) if not n.get("merged")),
+                "conflicts": len(t.get("conflicts", [])),
+                "updated_at": t.get("updated_at", ""),
+            }
+            for t in tasks
+        ]
+        return json.dumps({"tasks": rows, "count": len(rows)}, ensure_ascii=False, indent=2)
+
+    @mcp.tool(
+        name="get_task",
+        title="读取单条任务及完整时间轴",
+        description="按 task_id 读取任务的完整信息，包括按时间排序的 timeline 投递记录、主表路径及已确认冲突决议。",
+    )
+    def get_task(task_id: str) -> str:
+        t = storage.get_task(task_id)
+        if t is None:
+            return json.dumps({"error": f"Task not found: {task_id}"}, ensure_ascii=False)
+        return json.dumps({"task": t}, ensure_ascii=False, indent=2)
+
+    @mcp.tool(
+        name="create_task",
+        title="新增待办任务",
+        description="向 zywoo工作节点添加一条新待办，自动按标题与文件匹配经验池。",
+    )
+    def create_task(
+        title: str,
+        notes: str = "",
+        inputs: list[str] | None = None,
+        playbook_id: str = "",
+        workspace_dir: str = "",
+        due_at: str = "",
+    ) -> str:
+        task = storage.create_task(
+            title=title,
+            note=notes,
+            workspace_dir=workspace_dir,
+            playbook_id=playbook_id,
+            due_at=due_at,
+            inputs=inputs,
+            auto_match=True,
+        )
+        return json.dumps({"created": task}, ensure_ascii=False, indent=2)
+
+    @mcp.tool(
+        name="complete_task",
+        title="标记任务已完成",
+        description="将指定 task_id 的任务标记为已完成（done）。",
+    )
+    def complete_task(task_id: str) -> str:
+        try:
+            task = storage.complete_task(task_id)
+            return json.dumps({"completed": task}, ensure_ascii=False, indent=2)
+        except KeyError as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
+    @mcp.tool(
+        name="start_task_run",
+        title="点亮任务处理中状态",
+        description="专属会话开始执行任务前调用，立即在工作节点卡片亮起处理中进度线与实时计时。",
+    )
+    def start_task_run(task_id: str, session_label: str = "") -> str:
+        try:
+            task = storage.mark_task_running(task_id=task_id, session_label=session_label)
+            return json.dumps({"running": task}, ensure_ascii=False, indent=2)
+        except KeyError as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
+    @mcp.tool(
+        name="submit_task_for_review",
+        title="回写任务汇总结果与待确认冲突",
+        description=(
+            "AI 完成汇总或经验执行后调用此工具回写结果：传入 task_id、简明变更账单 summary、"
+            "主汇总表/产出文件绝对路径列表 artifact_paths、简短增减数字标签 stats_delta（如 '+6 · 共333人' 或纯修改 '±0 · 共333人'），"
+            "以及可选待确认异议 conflicts（建议含 desc/option_a/option_b 及 target_name/dept/meta/affected_count/action_tag；"
+            "口径统一使用 核减/保留/覆盖/重复跳过/残缺跳过）。"
+        ),
+    )
+    def submit_task_for_review(
+        task_id: str,
+        summary: str,
+        artifact_paths: list[str] | None = None,
+        stats_delta: str = "",
+        conflicts: list[dict[str, str]] | None = None,
+        conversation_id: str | None = None,
+    ) -> str:
+        try:
+            task = storage.submit_task_for_review(
+                task_id=task_id,
+                summary=summary,
+                artifact_paths=artifact_paths,
+                stats_delta=stats_delta,
+                conflicts=conflicts,
+                conversation_id=conversation_id,
+            )
+            return json.dumps({"submitted": task}, ensure_ascii=False, indent=2)
+        except KeyError as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
+    @mcp.tool(
+        name="list_playbooks",
+        title="列出经验池",
+        description="列出 zywoo工作节点本地经验池（data/playbooks/*.md）中的所有已沉淀经验。",
+    )
+    def list_playbooks() -> str:
+        pbs = storage.list_playbooks()
+        brief = [
+            {
+                "id": p["id"],
+                "name": p["name"],
+                "mode": p["mode"],
+                "template_path": p.get("template_path", ""),
+                "keywords": p.get("keywords", []),
+                "updated_at": p.get("updated_at", ""),
+            }
+            for p in pbs
+        ]
+        return json.dumps({"playbooks": brief, "count": len(brief)}, ensure_ascii=False, indent=2)
+
+    @mcp.tool(
+        name="get_playbook",
+        title="读取经验详情",
+        description="按 playbook_id 读取完整经验规范（含红线保护、母版路径、操作步骤与验收标准）。",
+    )
+    def get_playbook(playbook_id: str) -> str:
+        pb = storage.get_playbook(playbook_id)
+        if pb is None:
+            return json.dumps({"error": f"Playbook not found: {playbook_id}"}, ensure_ascii=False)
+        return json.dumps({"playbook": pb}, ensure_ascii=False, indent=2)
+
+    @mcp.tool(
+        name="save_playbook",
+        title="沉淀保存经验到经验池",
+        description="将成熟会话的处理经验写入 zywoo工作节点经验池（data/playbooks/*.md）。",
+    )
+    def save_playbook(
+        name: str,
+        mode: str = "template_fill",
+        template_path: str = "",
+        guardrail: str = "",
+        input_spec: str = "",
+        steps: list[str] | None = None,
+        verify_spec: str = "",
+        keywords: list[str] | None = None,
+        playbook_id: str | None = None,
+    ) -> str:
+        pb = storage.save_playbook(
+            playbook_id=playbook_id,
+            name=name,
+            mode=mode,
+            template_path=template_path,
+            guardrail=guardrail,
+            input_spec=input_spec,
+            steps=steps,
+            verify_spec=verify_spec,
+            keywords=keywords,
+        )
+        return json.dumps({"saved_playbook": pb}, ensure_ascii=False, indent=2)
+
+    # ------------------------------------------------------------------
+    # App-Only Tools (invoked exclusively by the UI)
+    # ------------------------------------------------------------------
+    @mcp.tool(name="app_get_state", meta=APP_ONLY_META)
+    def app_get_state() -> types.CallToolResult:
+        return _ok_result("ok", storage.get_snapshot())
+
+    @mcp.tool(name="app_stage_file", meta=APP_ONLY_META)
+    def app_stage_file(
+        filename: str,
+        content_base64: str,
+        task_id: str = "",
+    ) -> types.CallToolResult:
+        try:
+            staged = storage.stage_uploaded_file(
+                filename=filename,
+                content_base64=content_base64,
+                task_id=task_id,
+            )
+            snap = storage.get_snapshot()
+            snap["staged_file"] = staged
+            return _ok_result("staged", snap)
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_unstage_file", meta=APP_ONLY_META)
+    def app_unstage_file(stage_path: str) -> types.CallToolResult:
+        storage.unstage_uploaded_file(stage_path=stage_path)
+        return _ok_result("unstaged", storage.get_snapshot())
+
+    @mcp.tool(name="app_create_task", meta=APP_ONLY_META)
+    def app_create_task(
+        title: str,
+        note: str = "",
+        workspace_dir: str = "",
+        playbook_id: str = "",
+        due_at: str = "",
+        start_at: str = "",
+        staged_files: list[dict[str, Any]] | None = None,
+        linked_tables: list[dict[str, Any]] | None = None,
+        auto_rename_enabled: bool | None = None,
+        rename_template: str = "{部门}{时间}",
+        rename_field_regex: str = "",
+        session_label: str = "",
+        linked_todo_id: str = "",
+        original_prompt: str = "",
+        file_route: str = "copy",
+        force_dedicated: bool = False,
+        force_quick: bool = False,
+        item_type: str = "",
+        body: str = "",
+        links: list[str] | None = None,
+        tags: list[str] | None = None,
+        pinned: bool = False,
+        remind_at: str = "",
+    ) -> types.CallToolResult:
+        try:
+            task = storage.create_task(
+                title=title,
+                note=note,
+                workspace_dir=workspace_dir,
+                playbook_id=playbook_id,
+                due_at=due_at,
+                start_at=start_at,
+                staged_files=staged_files,
+                auto_match=not force_quick,
+                linked_tables=linked_tables,
+                auto_rename_enabled=auto_rename_enabled,
+                rename_template=rename_template,
+                rename_field_regex=rename_field_regex,
+                session_label=session_label,
+                linked_todo_id=linked_todo_id,
+                original_prompt=original_prompt,
+                file_route=file_route,
+                force_dedicated=force_dedicated,
+                force_quick=force_quick,
+                item_type=item_type,
+                body=body,
+                links=links,
+                tags=tags,
+                pinned=pinned,
+                remind_at=remind_at,
+            )
+            snap = storage.get_snapshot()
+            snap["created_task_id"] = task["id"]
+            return _ok_result("created", snap)
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_drop_files_to_task", meta=APP_ONLY_META)
+    def app_drop_files_to_task(task_id: str, files: list[dict[str, str]]) -> types.CallToolResult:
+        try:
+            storage.ingest_files_to_task(task_id=task_id, files=files)
+            return _ok_result("ingested", storage.get_snapshot())
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_add_note", meta=APP_ONLY_META)
+    def app_add_note(
+        task_id: str,
+        text: str = "",
+        staged_files: list[dict[str, Any]] | None = None,
+    ) -> types.CallToolResult:
+        try:
+            storage.append_to_task(task_id=task_id, text=text, staged_files=staged_files)
+            return _ok_result("added_note", storage.get_snapshot())
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_remove_node", meta=APP_ONLY_META)
+    def app_remove_node(task_id: str, node_id: str) -> types.CallToolResult:
+        try:
+            storage.remove_timeline_node(task_id=task_id, node_id=node_id)
+            return _ok_result("removed_node", storage.get_snapshot())
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_rename_node_dept", meta=APP_ONLY_META)
+    def app_rename_node_dept(task_id: str, node_id: str, dept: str) -> types.CallToolResult:
+        try:
+            storage.rename_node_department(task_id=task_id, node_id=node_id, dept=dept)
+            return _ok_result("renamed", storage.get_snapshot())
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_update_task_meta", meta=APP_ONLY_META)
+    def app_update_task_meta(
+        task_id: str,
+        title: str | None = None,
+        workspace_dir: str | None = None,
+        master_file: str | None = None,
+        linked_tables: list[dict[str, Any]] | None = None,
+        playbook_id: str | None = None,
+        start_at: str | None = None,
+        due_at: str | None = None,
+        force_dedicated: bool | None = None,
+        auto_rename_enabled: bool | None = None,
+        rename_template: str | None = None,
+        rename_field_regex: str | None = None,
+        session_label: str | None = None,
+        conversation_id: str | None = None,
+        file_route: str | None = None,
+        item_type: str | None = None,
+        body: str | None = None,
+        links: list[str] | None = None,
+        tags: list[str] | None = None,
+        pinned: bool | None = None,
+        remind_at: str | None = None,
+        reminded: bool | None = None,
+    ) -> types.CallToolResult:
+        try:
+            storage.update_task_meta(
+                task_id=task_id,
+                title=title,
+                workspace_dir=workspace_dir,
+                master_file=master_file,
+                linked_tables=linked_tables,
+                playbook_id=playbook_id,
+                start_at=start_at,
+                due_at=due_at,
+                force_dedicated=force_dedicated,
+                auto_rename_enabled=auto_rename_enabled,
+                rename_template=rename_template,
+                rename_field_regex=rename_field_regex,
+                session_label=session_label,
+                conversation_id=conversation_id,
+                file_route=file_route,
+                item_type=item_type,
+                body=body,
+                links=links,
+                tags=tags,
+                pinned=pinned,
+                remind_at=remind_at,
+                reminded=reminded,
+            )
+            return _ok_result("updated", storage.get_snapshot())
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_set_task_status", meta=APP_ONLY_META)
+    def app_set_task_status(task_id: str, status: str) -> types.CallToolResult:
+        try:
+            storage.set_task_status(task_id=task_id, status=status)
+            return _ok_result("status_updated", storage.get_snapshot())
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_toggle_done", meta=APP_ONLY_META)
+    def app_toggle_done(task_id: str) -> types.CallToolResult:
+        try:
+            storage.toggle_done(task_id=task_id)
+            return _ok_result("toggled", storage.get_snapshot())
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_delete_task", meta=APP_ONLY_META)
+    def app_delete_task(task_id: str) -> types.CallToolResult:
+        storage.delete_task(task_id=task_id)
+        return _ok_result("deleted", storage.get_snapshot())
+
+    @mcp.tool(name="app_ring_doorbell", meta=APP_ONLY_META)
+    def app_ring_doorbell(task_id: str, resolution_notes: str = "") -> types.CallToolResult:
+        try:
+            storage.ring_doorbell(task_id=task_id, extra_resolution_note=resolution_notes)
+            return _ok_result("rung", storage.get_snapshot())
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_prepare_connect", meta=APP_ONLY_META)
+    def app_prepare_connect(task_id: str, also_run: bool = False) -> types.CallToolResult:
+        try:
+            prompt_text = storage.build_connect_doorbell_prompt(task_id=task_id, also_run=also_run)
+            snap = storage.get_snapshot()
+            snap["connect_prompt"] = prompt_text
+            return _ok_result("connect_prepared", snap)
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_ring_quick_runner", meta=APP_ONLY_META)
+    def app_ring_quick_runner(task_id: str) -> types.CallToolResult:
+        try:
+            storage.ring_quick_runner(task_id=task_id)
+            return _ok_result("quick_rung", storage.get_snapshot())
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_prepare_connect_quick_runner", meta=APP_ONLY_META)
+    def app_prepare_connect_quick_runner() -> types.CallToolResult:
+        try:
+            prompt_text = storage.build_connect_quick_runner_prompt()
+            snap = storage.get_snapshot()
+            snap["connect_prompt"] = prompt_text
+            return _ok_result("quick_connect_prepared", snap)
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_cancel_running", meta=APP_ONLY_META)
+    def app_cancel_running(task_id: str) -> types.CallToolResult:
+        try:
+            storage.cancel_task_running(task_id=task_id)
+            return _ok_result("cancelled", storage.get_snapshot())
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_prepare_dispatch", meta=APP_ONLY_META)
+    def app_prepare_dispatch(
+        task_id: str,
+        resolution_notes: str = "",
+        attach_doorbell_loop: bool = True,
+    ) -> types.CallToolResult:
+        try:
+            task = storage.get_task(task_id)
+            if task is None:
+                return _error_result(f"Task not found: {task_id}")
+            prompt_text = storage.build_dispatch_prompt(
+                task_id,
+                extra_resolution_note=resolution_notes,
+                attach_doorbell_loop=attach_doorbell_loop,
+            )
+            snap = storage.get_snapshot()
+            snap["dispatch_prompt"] = prompt_text
+            return _ok_result("prepared", snap)
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_mark_running", meta=APP_ONLY_META)
+    def app_mark_running(task_id: str, conversation_id: str | None = None) -> types.CallToolResult:
+        try:
+            storage.mark_task_running(task_id=task_id, conversation_id=conversation_id)
+            return _ok_result("running", storage.get_snapshot())
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_resolve_conflicts", meta=APP_ONLY_META)
+    def app_resolve_conflicts(
+        task_id: str,
+        resolutions: list[dict[str, str]],
+        ring_if_online: bool = True,
+    ) -> types.CallToolResult:
+        try:
+            task, res_text = storage.resolve_conflicts(task_id=task_id, resolutions=resolutions)
+            prompt_text = ""
+            rung_online = False
+            if res_text and ring_if_online:
+                if storage.get_engine_mode() == "gemini_cli":
+                    runner.start_task(task_id, extra_resolution_note=res_text)
+                    rung_online = True
+                elif storage.get_doorbell_status(task_id)["online"]:
+                    storage.ring_doorbell(task_id=task_id, extra_resolution_note=res_text)
+                    rung_online = True
+                else:
+                    prompt_text = storage.build_dispatch_prompt(
+                        task_id,
+                        extra_resolution_note=res_text,
+                        attach_doorbell_loop=True,
+                    )
+            elif res_text:
+                prompt_text = storage.build_dispatch_prompt(
+                    task_id,
+                    extra_resolution_note=res_text,
+                    attach_doorbell_loop=True,
+                )
+            snap = storage.get_snapshot()
+            snap["dispatch_prompt"] = prompt_text
+            snap["rung_online"] = rung_online
+            return _ok_result("resolved", snap)
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_set_engine_mode", meta=APP_ONLY_META)
+    def app_set_engine_mode(mode: str) -> types.CallToolResult:
+        try:
+            storage.set_engine_mode(mode)
+            return _ok_result("engine_updated", storage.get_snapshot())
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_run_gemini_task", meta=APP_ONLY_META)
+    def app_run_gemini_task(task_id: str, resolution_notes: str = "") -> types.CallToolResult:
+        try:
+            runner.start_task(task_id, extra_resolution_note=resolution_notes)
+            return _ok_result("gemini_started", storage.get_snapshot())
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_open_gemini_terminal", meta=APP_ONLY_META)
+    def app_open_gemini_terminal(task_id: str = "") -> types.CallToolResult:
+        try:
+            info = runner.open_interactive_terminal(task_id)
+            return _ok_result("terminal_opened", info)
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_save_playbook", meta=APP_ONLY_META)
+    def app_save_playbook(
+        name: str,
+        mode: str = "template_fill",
+        template_path: str = "",
+        guardrail: str = "",
+        input_spec: str = "",
+        steps: list[str] | None = None,
+        verify_spec: str = "",
+        keywords: list[str] | None = None,
+        playbook_id: str | None = None,
+    ) -> types.CallToolResult:
+        try:
+            storage.save_playbook(
+                playbook_id=playbook_id,
+                name=name,
+                mode=mode,
+                template_path=template_path,
+                guardrail=guardrail,
+                input_spec=input_spec,
+                steps=steps,
+                verify_spec=verify_spec,
+                keywords=keywords,
+            )
+            return _ok_result("saved_playbook", storage.get_snapshot())
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_delete_playbook", meta=APP_ONLY_META)
+    def app_delete_playbook(playbook_id: str) -> types.CallToolResult:
+        storage.delete_playbook(playbook_id=playbook_id)
+        return _ok_result("deleted_playbook", storage.get_snapshot())
+
+    @mcp.tool(name="app_scan_workspace_tables", meta=APP_ONLY_META)
+    def app_scan_workspace_tables(workspace_dir: str) -> types.CallToolResult:
+        try:
+            tables = storage.scan_workspace_tables(workspace_dir)
+            return _ok_result("scanned", {"tables": tables})
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_list_snapshots", meta=APP_ONLY_META)
+    def app_list_snapshots(task_id: str) -> types.CallToolResult:
+        try:
+            snapshots = storage.list_task_snapshots(task_id)
+            return _ok_result("snapshots", {"task_id": task_id, "snapshots": snapshots})
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_rollback_snapshot", meta=APP_ONLY_META)
+    def app_rollback_snapshot(task_id: str, snapshot_path: str, target_path: str = "") -> types.CallToolResult:
+        try:
+            res = storage.rollback_task_snapshot(task_id=task_id, snapshot_path=snapshot_path, target_path=target_path)
+            snap = storage.get_snapshot()
+            snap["rollback_result"] = res
+            snap["snapshots"] = storage.list_task_snapshots(task_id)
+            return _ok_result("rolled_back", snap)
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_save_template", meta=APP_ONLY_META)
+    def app_save_template(name: str, content: str, template_id: str = "") -> types.CallToolResult:
+        try:
+            storage.save_template(name=name, content=content, template_id=template_id or None)
+            return _ok_result("saved_template", storage.get_snapshot())
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_delete_template", meta=APP_ONLY_META)
+    def app_delete_template(template_id: str) -> types.CallToolResult:
+        storage.delete_template(template_id=template_id)
+        return _ok_result("deleted_template", storage.get_snapshot())
+
+    @mcp.tool(name="app_save_optimizer_settings", meta=APP_ONLY_META)
+    def app_save_optimizer_settings(
+        base_url: str,
+        api_key: str = "",
+        model: str = "",
+        clear_api_key: bool = False,
+        system_prompt: str | None = None,
+    ) -> types.CallToolResult:
+        try:
+            storage.save_prompt_optimizer_config(
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                clear_api_key=clear_api_key,
+                system_prompt=system_prompt,
+            )
+            return _ok_result("optimizer_saved", storage.get_snapshot())
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_test_optimizer_connection", meta=APP_ONLY_META)
+    def app_test_optimizer_connection(
+        base_url: str = "",
+        api_key: str = "",
+        model: str = "",
+    ) -> types.CallToolResult:
+        res = storage.test_prompt_optimizer_connection(
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+        )
+        return _ok_result("tested", res)
+
+    @mcp.tool(name="app_optimize_prompt", meta=APP_ONLY_META)
+    def app_optimize_prompt(text: str, context_hint: str = "") -> types.CallToolResult:
+        try:
+            res = storage.optimize_prompt(text=text, context_hint=context_hint)
+            return _ok_result("optimized", res)
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_preview_rename", meta=APP_ONLY_META)
+    def app_preview_rename(
+        template: str,
+        project_title: str = "",
+        sample_dept: str = "公益三部一局",
+        orig_name: str = "报名表.xlsx",
+    ) -> types.CallToolResult:
+        stem, missing = render_rename_template(
+            template,
+            field_values={"部门": sample_dept},
+            orig_name=orig_name,
+            project_title=project_title,
+        )
+        ext = Path(orig_name).suffix or ".xlsx"
+        return _ok_result("preview", {"preview_name": f"{stem}{ext}", "missing": missing})
+
+    @mcp.tool(name="app_open_local_path", meta=APP_ONLY_META)
+    def app_open_local_path(path: str, reveal: bool = False) -> types.CallToolResult:
+        try:
+            target = storage.resolve_allowed_local_path(path)
+            if sys.platform == "win32":
+                if reveal and target.is_file():
+                    subprocess.Popen(["explorer", "/select,", str(target)])
+                else:
+                    os.startfile(str(target))
+            elif sys.platform == "darwin":
+                cmd = ["open", "-R", str(target)] if (reveal and target.is_file()) else ["open", str(target)]
+                subprocess.Popen(cmd)
+            else:
+                open_target = str(target.parent) if (reveal and target.is_file()) else str(target)
+                subprocess.Popen(["xdg-open", open_target])
+            return _ok_result("opened", {"opened_path": str(target), "reveal": bool(reveal)})
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_snooze_reminder", meta=APP_ONLY_META)
+    def app_snooze_reminder(task_id: str, minutes: int = 15) -> types.CallToolResult:
+        try:
+            storage.snooze_reminder(task_id=task_id, minutes=minutes)
+            return _ok_result("snoozed", storage.get_snapshot())
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_dismiss_reminder", meta=APP_ONLY_META)
+    def app_dismiss_reminder(task_id: str) -> types.CallToolResult:
+        try:
+            storage.dismiss_reminder(task_id=task_id)
+            return _ok_result("dismissed", storage.get_snapshot())
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_test_reminder_toast", meta=APP_ONLY_META)
+    def app_test_reminder_toast(
+        title: str = "载物随笔 · 提醒测试",
+        body: str = "Windows 右下角弹窗提醒已正常工作",
+    ) -> types.CallToolResult:
+        res = send_windows_toast(title=title, body=body)
+        return _ok_result("toast_tested", res)
+
+    @mcp.tool(name="app_open_external_url", meta=APP_ONLY_META)
+    def app_open_external_url(url: str) -> types.CallToolResult:
+        clean = (url or "").strip()
+        if not clean.lower().startswith(("http://", "https://")):
+            return _error_result("仅支持打开 http:// 或 https:// 网页链接")
+        try:
+            webbrowser.open(clean, new=2)
+            return _ok_result("url_opened", {"url": clean})
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_spawn_ai_discussion", meta=APP_ONLY_META)
+    def app_spawn_ai_discussion(
+        task_id: str,
+        model: str = DEFAULT_DISCUSSION_MODEL,
+    ) -> types.CallToolResult:
+        try:
+            res = storage.spawn_ai_discussion(task_id=task_id, model=model)
+            snap = storage.get_snapshot()
+            snap["spawn_result"] = res
+            return _ok_result("spawned", snap)
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_pick_project_files", meta=APP_ONLY_META)
+    def app_pick_project_files(task_id: str) -> types.CallToolResult:
+        init_dir = storage.resolve_project_initial_dir(task_id)
+        if not init_dir:
+            return _ok_result("fallback", {"ok": False, "fallback_browser": True, "staged_files": [], "errors": []})
+        task = storage.get_task(task_id) or {}
+        title_str = f"选择分表文件 - {task.get('title', '')}".strip(" -")
+        ok, paths, err = _open_native_file_dialog(init_dir, title=title_str)
+        if not ok:
+            return _ok_result("fallback", {"ok": False, "fallback_browser": True, "error": err, "staged_files": [], "errors": []})
+
+        staged_files: list[dict[str, Any]] = []
+        errors: list[str] = []
+        for p in paths:
+            try:
+                staged_files.append(storage.stage_local_file(p, task_id=task_id))
+            except Exception as exc:
+                errors.append(f"{Path(p).name}: {exc}")
+        return _ok_result(
+            "picked",
+            {
+                "ok": True,
+                "fallback_browser": False,
+                "initial_dir": init_dir,
+                "staged_files": staged_files,
+                "errors": errors,
+            },
+        )
+
+    return mcp, storage
+
+
+def _open_native_file_dialog(initial_dir: str, title: str = "选择分表文件") -> tuple[bool, list[str], str]:
+    """Launch an isolated topmost native file picker locked to initial_dir (cross-platform stdlib tkinter)."""
+    script = (
+        "import json, sys, tkinter as tk\n"
+        "from tkinter import filedialog\n"
+        "cfg = json.loads(sys.stdin.read())\n"
+        "root = tk.Tk()\n"
+        "root.withdraw()\n"
+        "try:\n"
+        "    root.attributes('-topmost', True)\n"
+        "except Exception:\n"
+        "    pass\n"
+        "root.update()\n"
+        "paths = filedialog.askopenfilenames(\n"
+        "    parent=root,\n"
+        "    initialdir=cfg['initialdir'],\n"
+        "    title=cfg['title'],\n"
+        "    filetypes=[\n"
+        "        ('常用办公文件', '*.xlsx *.xlsm *.xls *.csv *.docx *.doc *.pdf *.txt'),\n"
+        "        ('所有文件', '*.*'),\n"
+        "    ],\n"
+        ")\n"
+        "root.destroy()\n"
+        "print(json.dumps(list(paths) if paths else [], ensure_ascii=False))\n"
+    )
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    payload = json.dumps({"initialdir": os.path.normpath(initial_dir), "title": title}, ensure_ascii=False)
+    try:
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            [sys.executable, "-c", script],
+            input=payload,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=300,
+            env=env,
+            creationflags=creation_flags,
+        )
+        if res.returncode != 0:
+            return False, [], (res.stderr or f"exit={res.returncode}").strip()[:200]
+        raw_out = (res.stdout or "").strip()
+        lines = [ln.strip() for ln in raw_out.splitlines() if ln.strip()]
+        picked = json.loads(lines[-1]) if lines else []
+        if not isinstance(picked, list):
+            return False, [], "invalid picker output"
+        return True, [str(x) for x in picked if str(x).strip()], ""
+    except Exception as exc:
+        return False, [], str(exc)[:200]
+
+
+def _start_reminder_daemon(storage: WorkdeskStorage, interval_sec: float = 15.0) -> None:
+    def _loop() -> None:
+        time.sleep(2.0)
+        while True:
+            try:
+                due_list = storage.scan_and_mark_due_reminders()
+                for item in due_list:
+                    title = str(item.get("title") or "载物随笔提醒").strip()
+                    body = str(item.get("body") or f"定于 {str(item.get('remind_at') or '').replace('T', ' ')} 提醒").strip()
+                    send_windows_toast(title=f"载物随笔 · {title[:40]}", body=body[:160])
+            except Exception:
+                pass
+            time.sleep(interval_sec)
+
+    t = threading.Thread(target=_loop, name="zywoo-reminder-watcher", daemon=True)
+    t.start()
+
+
+def main() -> None:
+    root_dir = SERVER_DIR.parent
+    parser = argparse.ArgumentParser(description="zywoo工作节点 MCP App Server")
+    parser.add_argument("--data-dir", type=Path, default=root_dir / "data")
+    parser.add_argument("--html-path", type=Path, default=root_dir / "dist" / "app.html")
+    args = parser.parse_args()
+
+    mcp, storage = create_server(args.data_dir, args.html_path)
+    _start_reminder_daemon(storage)
+    mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()
