@@ -12,7 +12,7 @@ const CAT_LABEL_MAP = {
 };
 
 import { icon } from '../icons.js';
-import { baseName, calcCycleProgress, esc, formatElapsed, getMasterTables, getPlaybook, getTask, state } from '../state.js';
+import { baseName, calcCycleProgress, esc, renderMarkdownLite, formatElapsed, getMasterTables, getPlaybook, getTask, state } from '../state.js';
 
 export function buildTimelineVersionMap(project) {
   const nodeIdToVersion = new Map();
@@ -401,7 +401,7 @@ export function renderProjectView() {
               class="hero-summary ${isSummaryExpanded ? 'is-expanded' : ''}"
               data-action="toggle-proj-summary"
               data-id="${esc(project.id)}"
-            >${esc(activeSummary.text)}</div>
+            >${renderMarkdownLite(activeSummary.text)}</div>
 
             ${primaryMaster ? `
               <div class="hero-cta-row">

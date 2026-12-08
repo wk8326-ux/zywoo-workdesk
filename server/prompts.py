@@ -55,6 +55,7 @@ class PromptsMixin:
                 lines.append(f"【本阶段披露列（{stage_code}）】重点关注：{', '.join(v_cols)}；优先调用 `inspect_master_table(task_id=\"{tid_val}\")` 读取本阶段视图与 Excel 校验公式结果。")
             if v_checks:
                 lines.append(f"【本阶段校验公式列】{', '.join(v_checks)}（直接采信结构化校验结果，不必肉眼逐行复算）。")
+        lines.append("【交付展示规范（Markdown 结构化输出）】看板 `summary` 原生支持 Markdown 排版（表格、列表、加粗）：1) 首句用 1 句话交代结论与结果；2) 凡涉及多部门/多分类/多人员的统计、核对或明细（≥3 项），必须直接输出紧凑 Markdown 表格（如 `| 部门 | 客户 | 工作人员 | 合计 |`），严禁把统计数据挤成一整段纯文字；3) 面向业务阅读，不要把大段 Excel 公式源码或单元格坐标（如 `COUNTIFS(...)`、`R2~R9`）贴进正文，除非用户明确追问公式写法。")
         if locks_cnt > 0:
             lines.append(f"当前已沉淀 {locks_cnt} 条字段级保护锁（`human_verified` 等高优记录严禁被旧分表静默覆盖）。")
         return lines

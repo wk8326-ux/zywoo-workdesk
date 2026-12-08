@@ -599,3 +599,123 @@ export async function copyText(text, toastMsg = '已复制') {
     showToast(toastMsg, 'copy');
   }
 }
+
+function _mdInline(raw) {
+  let s = esc(raw);
+  s = s.replace(/`([^`]+)`/g, '<code class="md-code">$1</code>');
+  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  return s;
+}
+
+function _splitTableRow(line) {
+  let t = line.trim();
+  if (t.startsWith('|')) t = t.slice(1);
+  if (t.endsWith('|')) t = t.slice(0, -1);
+  return t.split('|').map((c) => c.trim());
+}
+
+function _isTableSep(line) {
+  const t = line.trim();
+  if (!t.includes('|') || !t.includes('-')) return false;
+  const cells = _splitTableRow(t);
+  return cells.length >= 2 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
+export function renderMarkdownLite(rawText) {
+  const src = String(rawText || '').replace(/\r\n?/g, '\n').trim();
+  if (!src) return '';
+  const lines = src.split('\n');
+  const out = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    // Markdown table: header row + separator row
+    if (trimmed.includes('|') && i + 1 < lines.length && _isTableSep(lines[i + 1])) {
+      const headers = _splitTableRow(trimmed);
+      const aligns = _splitTableRow(lines[i + 1]).map((c) => {
+        if (c.startsWith(':') && c.endsWith(':')) return 'center';
+        if (c.endsWith(':')) return 'right';
+        return 'left';
+      });
+      i += 2;
+      const bodyRows = [];
+      while (i < lines.length && lines[i].trim().includes('|') && !lines[i].trim().startsWith('```')) {
+        bodyRows.push(_splitTableRow(lines[i]));
+        i += 1;
+      }
+      const thead = headers
+        .map((h, idx) => `<th style="text-align:${aligns[idx] || 'left'}">${_mdInline(h)}</th>`)
+        .join('');
+      const tbody = bodyRows
+        .map((r) => {
+          const first = String(r[0] || '');
+          const isTotal = /^(合计|总计|小计|汇总)/.test(first);
+          const tds = headers
+            .map((_, idx) => {
+              const cellVal = r[idx] !== undefined ? r[idx] : '';
+              const isNum = /^[+\-±]?\d+(?:[.,/]\d+)*(?:人|条|个|%)?$/.test(cellVal);
+              const al = aligns[idx] || (isNum ? 'right' : 'left');
+              return `<td class="${isNum ? 'tabular' : ''}" style="text-align:${al}">${_mdInline(cellVal)}</td>`;
+            })
+            .join('');
+          return `<tr class="${isTotal ? 'is-total' : ''}">${tds}</tr>`;
+        })
+        .join('');
+      out.push(`<div class="md-table-wrap"><table class="md-table"><thead><tr>${thead}</tr></thead><tbody>${tbody}</tbody></table></div>`);
+      continue;
+    }
+
+    // Compact heading
+    const hm = trimmed.match(/^#{1,4}\s+(.+)$/);
+    if (hm) {
+      out.push(`<div class="md-heading">${_mdInline(hm[1])}</div>`);
+      i += 1;
+      continue;
+    }
+
+    // Unordered list
+    if (/^[-*•]\s+/.test(trimmed)) {
+      const items = [];
+      while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
+        items.push(`<li>${_mdInline(lines[i].trim().replace(/^[-*•]\s+/, ''))}</li>`);
+        i += 1;
+      }
+      out.push(`<ul class="md-list">${items.join('')}</ul>`);
+      continue;
+    }
+
+    // Ordered list
+    if (/^\d+[.)、]\s+/.test(trimmed)) {
+      const items = [];
+      while (i < lines.length && /^\d+[.)、]\s+/.test(lines[i].trim())) {
+        items.push(`<li>${_mdInline(lines[i].trim().replace(/^\d+[.)、]\s+/, ''))}</li>`);
+        i += 1;
+      }
+      out.push(`<ol class="md-list is-ordered">${items.join('')}</ol>`);
+      continue;
+    }
+
+    // Normal paragraph (merge consecutive plain lines)
+    const para = [];
+    while (i < lines.length) {
+      const cur = lines[i].trim();
+      if (!cur) break;
+      if (/^#{1,4}\s+/.test(cur) || /^[-*•]\s+/.test(cur) || /^\d+[.)、]\s+/.test(cur)) break;
+      if (cur.includes('|') && i + 1 < lines.length && _isTableSep(lines[i + 1])) break;
+      para.push(_mdInline(cur));
+      i += 1;
+    }
+    if (para.length) {
+      out.push(`<p class="md-p">${para.join('<br/>')}</p>`);
+    }
+  }
+
+  return `<div class="md-body">${out.join('')}</div>`;
+}

@@ -181,7 +181,7 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
         name="submit_task_for_review",
         title="回写任务汇总结果与待确认冲突",
         description=(
-            "AI 完成汇总或经验执行后调用此工具回写结果：传入 task_id、简明变更账单 summary、"
+            "AI 完成汇总或经验执行后调用此工具回写结果：传入 task_id、结构化 Markdown 摘要 summary（多部门/多分类统计请用紧凑 Markdown 表格呈现，首句给结论，不堆公式源码）、"
             "主汇总表/产出文件绝对路径列表 artifact_paths、简短增减数字标签 stats_delta（如 '+6 · 共333人' 或纯修改 '±0 · 共333人'），"
             "以及可选待确认异议 conflicts（建议含 desc/option_a/option_b 及 target_name/dept/meta/affected_count/action_tag；"
             "口径统一使用 核减/保留/覆盖/重复跳过/残缺跳过）。"

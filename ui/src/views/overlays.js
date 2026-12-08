@@ -1,5 +1,5 @@
 import { icon } from '../icons.js';
-import { baseName, esc, formatBytes, getArchivedProjects, getArchivedQuickTasks, getProjects, getQuickTasks, getTask, getTaskMode, renderRenamePreviewLocal, state } from '../state.js';
+import { baseName, esc, renderMarkdownLite, formatBytes, getArchivedProjects, getArchivedQuickTasks, getProjects, getQuickTasks, getTask, getTaskMode, renderRenamePreviewLocal, state } from '../state.js';
 
 export function ensureProjectConfigDraft(project) {
   if (!project) return null;
@@ -71,7 +71,7 @@ export function renderQuickDrawer(task) {
       <section class="drw-sec">
         <div class="drw-sec-title">完整 AI 执行报告</div>
         ${task.ai_summary
-          ? `<div class="drw-report-box">${esc(task.ai_summary)}</div>`
+          ? `<div class="drw-report-box">${renderMarkdownLite(task.ai_summary)}</div>`
           : `<div class="drw-empty">尚无执行报告</div>`}
       </section>
 
@@ -769,7 +769,7 @@ export function renderProjectDrawerReportTab(task) {
                         `).join('')}
                       </div>
                     ` : ''}
-                    ${v.summary ? `<div class="audit-art-sum">${esc(v.summary)}</div>` : ''}
+                    ${v.summary ? `<div class="audit-art-sum">${renderMarkdownLite(v.summary)}</div>` : ''}
                   </div>
                 </div>
               ` : ''}
