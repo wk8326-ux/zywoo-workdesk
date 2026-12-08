@@ -237,6 +237,29 @@ def _handle_spawn_chat_request(triggers_dir: Path) -> None:
     _atomic_write_json(res_path, {"ok": False, "error": last_err or "请求失败"})
 
 
+
+def _pop_next_trigger(triggers_dir: Path, task_id: str) -> dict | None:
+    """Pop the earliest trigger from legacy single file or Outbox FIFO queue dir."""
+    candidates: list[Path] = []
+    legacy = triggers_dir / f"{task_id}.json"
+    if legacy.exists():
+        candidates.append(legacy)
+    qdir = triggers_dir / task_id
+    if qdir.is_dir():
+        for item in sorted(qdir.glob("*.json")):
+            if not item.name.startswith("."):
+                candidates.append(item)
+    for cand in candidates:
+        data = _read_json(cand)
+        if data is not None:
+            try:
+                cand.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return data
+    return None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="zywoo工作节点 专属会话本地门铃")
     parser.add_argument("--task-id", required=True, help="绑定的任务 ID")
@@ -298,45 +321,40 @@ def main() -> None:
                 except Exception:
                     pass
 
-            # 1. Check if a trigger signal arrived
-            if trig_path.exists():
-                data = _read_json(trig_path)
-                if data is not None:
-                    try:
-                        trig_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    clear_own_heartbeat()
-                    prompt = str(data.get("prompt") or "").strip()
-                    rotate_session = bool(data.get("rotate_session"))
-                    target_tid = str(data.get("target_task_id") or "").strip()
-                    session_title = str(data.get("session_title") or "AI一次性任务专用会话").strip()
-                    max_tasks = int(data.get("max_tasks_per_session") or 5)
+            # 1. Check if a trigger signal arrived (legacy single file or Outbox FIFO queue)
+            data = _pop_next_trigger(triggers_dir, task_id)
+            if data is not None:
+                clear_own_heartbeat()
+                prompt = str(data.get("prompt") or "").strip()
+                rotate_session = bool(data.get("rotate_session"))
+                target_tid = str(data.get("target_task_id") or "").strip()
+                session_title = str(data.get("session_title") or "AI一次性任务专用会话").strip()
+                max_tasks = int(data.get("max_tasks_per_session") or 5)
 
-                    if task_id == "__quick_runner__" and rotate_session and prompt:
-                        rotated, info = _try_rotate_quick_session(
-                            data_dir=data_dir,
-                            prompt=prompt,
-                            target_task_id=target_tid,
-                            session_title=session_title,
-                            max_tasks=max_tasks,
-                        )
-                        if rotated:
-                            print(f"[ZYWOO_DOORBELL_HANDOFF_DONE] task_id={task_id} new_conversation_id={info}")
-                            print("=" * 60)
-                            print(f"本快办会话已满 {max_tasks} 个独立任务，系统已自动将新任务交接至全新 0-Token 快办会话（{info}）并归档本会话。")
-                            print("请勿执行新任务、请勿重新启动门铃，只需简短回复“已交接归档”并结束本回合即可。")
-                            print("=" * 60)
-                            sys.stdout.flush()
-                            return
-                        _record_fallback_task(data_dir, target_tid, max_tasks)
+                if task_id == "__quick_runner__" and rotate_session and prompt:
+                    rotated, info = _try_rotate_quick_session(
+                        data_dir=data_dir,
+                        prompt=prompt,
+                        target_task_id=target_tid,
+                        session_title=session_title,
+                        max_tasks=max_tasks,
+                    )
+                    if rotated:
+                        print(f"[ZYWOO_DOORBELL_HANDOFF_DONE] task_id={task_id} new_conversation_id={info}")
+                        print("=" * 60)
+                        print(f"本快办会话已满 {max_tasks} 个独立任务，系统已自动将新任务交接至全新 0-Token 快办会话（{info}）并归档本会话。")
+                        print("请勿执行新任务、请勿重新启动门铃，只需简短回复“已交接归档”并结束本回合即可。")
+                        print("=" * 60)
+                        sys.stdout.flush()
+                        return
+                    _record_fallback_task(data_dir, target_tid, max_tasks)
 
-                    print(f"[ZYWOO_DOORBELL_WAKE] task_id={task_id} triggered_at={data.get('created_at', _now_iso())}")
-                    print("=" * 60)
-                    print(prompt or f"请立即处理任务 {task_id} 的最新待汇总变更。")
-                    print("=" * 60)
-                    sys.stdout.flush()
-                    return
+                print(f"[ZYWOO_DOORBELL_WAKE] task_id={task_id} triggered_at={data.get('created_at', _now_iso())}")
+                print("=" * 60)
+                print(prompt or f"请立即处理任务 {task_id} 的最新待汇总变更。")
+                print("=" * 60)
+                sys.stdout.flush()
+                return
 
             # 2. Periodic heartbeat & takeover check (if a newer doorbell replaced us, exit quietly)
             now_mono = time.monotonic()

@@ -1,12 +1,10 @@
-"""Local-first atomic storage & Excel department auto-renaming engine for zywoo工作节点 (v0.3)."""
+"""Local-first atomic storage & facade for zywoo工作节点 (v0.4)."""
 
 from __future__ import annotations
 
 import base64
 import binascii
-from collections import Counter
 from datetime import date, datetime, timedelta
-import io
 import json
 import os
 from pathlib import Path
@@ -16,13 +14,58 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 import uuid
-import xml.etree.ElementTree as ET
-from xml.sax.saxutils import escape as _xml_escape
-import zipfile
 from typing import Any
+
+from dispatch.agy_adapter import (
+    DEFAULT_DISCUSSION_MODEL,
+    DispatchMixin,
+    QUICK_RUNNER_ID,
+    QUICK_RUNNER_MAX_TASKS_PER_SESSION,
+    cancel_triggers_for_task,
+    enqueue_trigger,
+    list_queued_triggers,
+)
+from domains.excel import (
+    EXACT_DEPT_HEADERS,
+    GENERIC_FILENAME_WORDS,
+    ExcelDomainMixin,
+    SPREADSHEET_EXTS,
+    _col_ref_to_idx,
+    _detect_header_row,
+    _detect_master_file,
+    _extract_dept_from_filename,
+    _extract_field_value,
+    _fast_read_xlsx_rows,
+    _norm_header_token,
+    _parse_col_placeholder,
+    _read_file_headers,
+    _read_rows_matrix,
+    _scan_rows_for_dept,
+    _strip_punct_token,
+    _warmup_spreadsheet_libs,
+    inspect_spreadsheet_bytes,
+    inspect_spreadsheet_details,
+    render_rename_template,
+)
+from interrupts import (
+    InterruptsMixin,
+    _infer_affected_count,
+    _infer_conflict_action_tag,
+)
+from prompts import (
+    DEFAULT_OPTIMIZER_SYSTEM_PROMPT,
+    INTERNAL_DISTILL_INSTRUCTION,
+    PromptsMixin,
+)
+from store.file_lock import (
+    InterProcessFileLock,
+    _atomic_write_bytes,
+    _atomic_write_json,
+    _atomic_write_text,
+    locked_operation,
+)
+
 
 VALID_STATUSES = {"todo", "running", "review", "done"}
 VALID_MODES = {"template_fill", "rule_clean", "archive"}
@@ -41,19 +84,6 @@ DEFAULT_SHORT_TEMPLATES = [
     {"id": "tpl_clean", "name": "清洗", "content": "请清洗表格中的空行、前后空格、异常格式与重复条目，不要改动已有公式与核心数值。"},
 ]
 
-DEFAULT_OPTIMIZER_SYSTEM_PROMPT = (
-    "你是个人办公 AI 工作台的意图理解与提示词润色专家。你的任务不是把短句机械扩写成冗长规则，"
-    "而是读懂用户的真实使用场景和交付对象，用极简自然的中文补齐“怎样才算好用”的核心引导。\n"
-    "请严格遵守：\n"
-    "1. 先判别意图场景，再按场景给恰如其分的交付引导（绝不套用固定八股模板）：\n"
-    "   - 微信通知/群发摘要/沟通文案类：立足手机微信快速阅读与一键转发场景，引导提炼最核心的行动要素（时间/地点/核心要求/截止与联系人），"
-    "短句分行或极简排版、一屏扫完，主动砍掉公文套话与冗长职级罗列，严禁要求“无遗漏”；\n"
-    "   - 表格/数据统计/清洗类：引导保护既有公式与格式、对齐字段、核对关键指标并汇报增减变动；\n"
-    "   - 文档分析/汇报/通用整理类：明确受众、结论先行与交付形式即可。\n"
-    "2. 克制篇幅、反过度细化：简单需求改写为 2~4 句自然中文即可，严禁把十几字吹成几百字检查清单，不加“目标：/处理规则：”等生硬前缀。\n"
-    "3. 忠于原意，绝不编造不存在的文件路径或数据；直接输出优化后的指令正文，不加解释。"
-)
-
 SEED_BOILERPLATE_PROMPTS = {
     "先到 11 月考勤旧会话右侧点「蒸馏器」，把真实母版路径和步骤沉淀进来后即可直接派发。",
     "日常无需 AI 介入的事务（如签字、盖章、电话沟通）直接记在这里，点左侧复选框即可完成。",
@@ -64,7 +94,6 @@ EXACT_DEPT_HEADERS = {"部门", "所属部门", "部局", "部门名称", "申�
 GENERIC_FILENAME_WORDS = (
     "2026年度", "2026年", "2026", "红薯节", "报名汇总表", "报名表", "邀请名单", "名单", "统计表", "汇总表", "新", "修改版", "更新版"
 )
-
 
 def _now() -> datetime:
     return datetime.now().astimezone()
@@ -371,561 +400,6 @@ def _unique_path(directory: Path, stem: str, ext: str) -> Path:
             return candidate
         idx += 1
 
-
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        tmp_path.write_bytes(data)
-        os.replace(tmp_path, path)
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-
-
-def _atomic_write_text(path: Path, content: str) -> None:
-    _atomic_write_bytes(path, content.encode("utf-8"))
-
-
-def _atomic_write_json(path: Path, data: Any) -> None:
-    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-
-
-def _extract_dept_from_filename(orig_name: str) -> str:
-    stem = Path(orig_name).stem
-    for w in GENERIC_FILENAME_WORDS:
-        stem = stem.replace(w, " ")
-    stem = re.sub(r"\(\d+\)|（\d+）", " ", stem)
-    m = re.search(
-        r"(公益[一二三四五六七八九十\d]+部(?:[一二三四五六七八九十\d]+局)?|[一二三四五六七八九十\d]+部[一二三四五六七八九十\d]+局|[\u4e00-\u9fa5]{2,10}(?:部|局|中心|院|室|办))",
-        stem,
-    )
-    if m:
-        return _sanitize_token(m.group(1))
-    return ""
-
-
-def _scan_rows_for_dept(rows: list[list[Any]]) -> tuple[str, int]:
-    """Locate department header in first 5 rows and count non-empty data rows + dominant department."""
-    if not rows:
-        return "", 0
-
-    header_row_idx: int | None = None
-    dept_col_idx: int | None = None
-
-    for r_idx in range(min(12, len(rows))):
-        row = rows[r_idx]
-        norm_cells = [re.sub(r"\s+", "", str(c or "")) for c in row]
-        for c_idx, val in enumerate(norm_cells):
-            if val in EXACT_DEPT_HEADERS:
-                header_row_idx = r_idx
-                dept_col_idx = c_idx
-                break
-        if dept_col_idx is not None:
-            break
-
-    if dept_col_idx is None:
-        for r_idx in range(min(12, len(rows))):
-            row = rows[r_idx]
-            norm_cells = [re.sub(r"\s+", "", str(c or "")) for c in row]
-            for c_idx, val in enumerate(norm_cells):
-                if "部门" in val and "汇总" not in val:
-                    header_row_idx = r_idx
-                    dept_col_idx = c_idx
-                    break
-            if dept_col_idx is not None:
-                break
-
-    start_idx = (header_row_idx + 1) if header_row_idx is not None else 2
-    row_count = 0
-    dept_counter: Counter[str] = Counter()
-
-    for r_idx in range(start_idx, len(rows)):
-        row = rows[r_idx]
-        non_empty = [c for c in row if c is not None and str(c).strip() != ""]
-        if len(non_empty) < 2:
-            continue
-        first_str = str(non_empty[0]).strip()
-        if first_str in {"合计", "总计", "说明", "备注"}:
-            continue
-        row_count += 1
-        if dept_col_idx is not None and dept_col_idx < len(row):
-            raw_dept = str(row[dept_col_idx] or "").strip()
-            clean_dept = _sanitize_token(raw_dept)
-            if clean_dept and clean_dept not in {"无", "否", "是", "-", "/"}:
-                dept_counter[clean_dept] += 1
-
-    dominant_dept = dept_counter.most_common(1)[0][0] if dept_counter else ""
-    return dominant_dept, row_count
-
-
-def _col_ref_to_idx(cell_ref: str) -> int:
-    idx = 0
-    for ch in cell_ref:
-        if "A" <= ch <= "Z":
-            idx = idx * 26 + (ord(ch) - 64)
-        elif "a" <= ch <= "z":
-            idx = idx * 26 + (ord(ch) - 96)
-        else:
-            break
-    return max(0, idx - 1)
-
-
-def _fast_read_xlsx_rows(raw_bytes: bytes, max_rows: int = 2000, max_cols: int = 60) -> list[list[Any]]:
-    """Zero-dependency stdlib XML parser for .xlsx/.xlsm (~1-3ms vs ~610ms cold openpyxl import)."""
-    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
-        namelist = set(zf.namelist())
-
-        shared_strings: list[str] = []
-        if "xl/sharedStrings.xml" in namelist:
-            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
-            for si in ss_root.iter("{http://schemas.openxmlformats.org/spreadsheetml/2006/main}si"):
-                parts = [
-                    t.text or ""
-                    for t in si.iter("{http://schemas.openxmlformats.org/spreadsheetml/2006/main}t")
-                ]
-                shared_strings.append("".join(parts))
-
-        target_sheet_path = "xl/worksheets/sheet1.xml"
-        if "xl/workbook.xml" in namelist and "xl/_rels/workbook.xml.rels" in namelist:
-            rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
-            rid_to_target: dict[str, str] = {}
-            for rel in rels_root:
-                rid = rel.attrib.get("Id", "")
-                tgt = rel.attrib.get("Target", "").lstrip("/")
-                if rid and tgt:
-                    if not tgt.startswith("xl/"):
-                        tgt = f"xl/{tgt}"
-                    rid_to_target[rid] = tgt
-
-            wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
-            sheet_entries: list[tuple[str, str]] = []
-            for sh in wb_root.iter("{http://schemas.openxmlformats.org/spreadsheetml/2006/main}sheet"):
-                sname = sh.attrib.get("name", "")
-                rid = sh.attrib.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id", "")
-                sp = rid_to_target.get(rid, "")
-                if sp in namelist:
-                    sheet_entries.append((sname, sp))
-
-            if sheet_entries:
-                target_sheet_path = sheet_entries[0][1]
-                for sname, sp in sheet_entries:
-                    if any(k in sname for k in ("报名", "明细", "名单")) and "部门汇总" not in sname:
-                        target_sheet_path = sp
-                        break
-
-        if target_sheet_path not in namelist:
-            ws_files = sorted(n for n in namelist if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
-            if not ws_files:
-                return []
-            target_sheet_path = ws_files[0]
-
-        ns_main = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
-        ws_root = ET.fromstring(zf.read(target_sheet_path))
-        rows_out: list[list[Any]] = []
-
-        for r_count, row_el in enumerate(ws_root.iter(f"{ns_main}row")):
-            if r_count >= max_rows:
-                break
-            row_vals: list[Any] = [""] * max_cols
-            has_any = False
-            for c_el in row_el:
-                if c_el.tag != f"{ns_main}c":
-                    continue
-                ref = c_el.attrib.get("r", "")
-                col_idx = _col_ref_to_idx(ref) if ref else 0
-                if col_idx >= max_cols:
-                    continue
-                ctype = c_el.attrib.get("t", "")
-                val_str = ""
-                if ctype == "inlineStr":
-                    val_str = "".join(t.text or "" for t in c_el.iter(f"{ns_main}t"))
-                else:
-                    v_el = c_el.find(f"{ns_main}v")
-                    if v_el is not None and v_el.text is not None:
-                        if ctype == "s":
-                            try:
-                                s_idx = int(v_el.text)
-                                val_str = shared_strings[s_idx] if 0 <= s_idx < len(shared_strings) else ""
-                            except ValueError:
-                                val_str = v_el.text
-                        else:
-                            val_str = v_el.text
-                if val_str != "":
-                    row_vals[col_idx] = val_str
-                    has_any = True
-            rows_out.append(row_vals if has_any else [])
-        return rows_out
-
-
-def _warmup_spreadsheet_libs() -> None:
-    try:
-        import openpyxl  # noqa: F401
-    except Exception:
-        pass
-
-
-threading.Thread(target=_warmup_spreadsheet_libs, daemon=True).start()
-
-
-def _read_rows_matrix(raw_bytes: bytes, orig_filename: str, max_rows: int = 2000) -> tuple[list[list[Any]], bool]:
-    ext = Path(orig_filename).suffix.lower()
-    if ext not in SPREADSHEET_EXTS:
-        return [], False
-
-    rows_matrix: list[list[Any]] = []
-    if ext in {".xlsx", ".xlsm"}:
-        try:
-            rows_matrix = _fast_read_xlsx_rows(raw_bytes, max_rows=max_rows)
-        except Exception:
-            rows_matrix = []
-
-        if not rows_matrix:
-            try:
-                import openpyxl  # type: ignore
-
-                wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
-                try:
-                    target_name = wb.sheetnames[0]
-                    for sname in wb.sheetnames:
-                        if any(k in sname for k in ("报名", "明细", "名单")) and "部门汇总" not in sname:
-                            target_name = sname
-                            break
-                    ws = wb[target_name]
-                    for idx, row in enumerate(ws.iter_rows(values_only=True)):
-                        if idx >= max_rows:
-                            break
-                        rows_matrix.append(list(row[:60]))
-                finally:
-                    wb.close()
-            except Exception:
-                rows_matrix = []
-    elif ext == ".xls":
-        try:
-            import xlrd  # type: ignore
-
-            book = xlrd.open_workbook(file_contents=raw_bytes)
-            sheet = book.sheet_by_index(0)
-            for s_idx in range(book.nsheets):
-                cand = book.sheet_by_index(s_idx)
-                if any(k in cand.name for k in ("报名", "明细", "名单")) and "部门汇总" not in cand.name:
-                    sheet = cand
-                    break
-            for r_idx in range(min(max_rows, sheet.nrows)):
-                rows_matrix.append(sheet.row_values(r_idx, 0, min(60, sheet.ncols)))
-        except Exception:
-            rows_matrix = []
-
-    return rows_matrix, True
-
-
-def _detect_header_row(rows: list[list[Any]]) -> tuple[int, list[str], dict[int, str]]:
-    """Locate the primary header row in first 12 rows. Returns (header_idx, ordered_headers, col_idx_to_name)."""
-    if not rows:
-        return 0, [], {}
-    best_idx = 0
-    best_score = -1
-    best_cols: dict[int, str] = {}
-
-    for r_idx in range(min(12, len(rows))):
-        row = rows[r_idx]
-        cols: dict[int, str] = {}
-        for c_idx, cell in enumerate(row):
-            val = re.sub(r"\s+", " ", str(cell or "")).strip()
-            if val and not val.startswith("="):
-                cols[c_idx] = val
-        if not cols:
-            continue
-        score = len(cols)
-        # Prefer rows with short label-like headers or common table header keywords
-        if any(any(k in h for k in ("姓名", "部门", "序号", "日期", "手机", "电话", "工号", "单位", "金额")) for h in cols.values()):
-            score += 4
-        if score > best_score:
-            best_score = score
-            best_idx = r_idx
-            best_cols = cols
-
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for c_idx in sorted(best_cols):
-        name = best_cols[c_idx]
-        if name not in seen:
-            seen.add(name)
-            ordered.append(name)
-    return best_idx, ordered, best_cols
-
-
-_HEADER_TRANS = str.maketrans({
-    "（": "(",
-    "）": ")",
-    "【": "[",
-    "】": "]",
-    "：": ":",
-    "／": "/",
-    "－": "-",
-    "—": "-",
-    "　": "",
-})
-
-
-def _norm_header_token(text: str) -> str:
-    return re.sub(r"\s+", "", str(text or "").translate(_HEADER_TRANS))
-
-
-def _strip_punct_token(text: str) -> str:
-    norm = _norm_header_token(text)
-    return re.sub(r"[()\[\]:：/\\\-_、,，.。]+", "", norm)
-
-
-def _parse_col_placeholder(field_name: str) -> int | None:
-    clean = _norm_header_token(field_name)
-    m = re.match(r"^(?:第)?([A-Za-z]{1,2})列$", clean)
-    if not m:
-        m = re.match(r"^列([A-Za-z]{1,2})$", clean)
-    if not m:
-        return None
-    col_letters = m.group(1).upper()
-    if len(col_letters) == 2 and col_letters > "CH":
-        return None
-    return _col_ref_to_idx(col_letters)
-
-
-def _extract_field_value(
-    rows_matrix: list[list[Any]],
-    header_idx: int,
-    col_map: dict[int, str],
-    field_name: str,
-    field_regex: str = "",
-) -> str:
-    """Extract dominant non-empty token for `{field_name}` (column header or `{Q列}` letter) from table rows."""
-    if not rows_matrix:
-        return ""
-    clean_field = _norm_header_token(field_name or "")
-    stripped_field = _strip_punct_token(clean_field)
-    target_col: int | None = _parse_col_placeholder(clean_field)
-    is_col_ref = target_col is not None
-
-    compiled_re: re.Pattern[str] | None = None
-    if (field_regex or "").strip():
-        try:
-            compiled_re = re.compile(field_regex.strip())
-        except re.error:
-            compiled_re = None
-
-    # Build enriched header map combining upper grouped header row if present (e.g. row1="邀请人", row2="部门")
-    enriched_headers: dict[int, str] = {}
-    prev_group = ""
-    prev_row = rows_matrix[header_idx - 1] if header_idx > 0 and header_idx - 1 < len(rows_matrix) else []
-    for c_idx, h_name in col_map.items():
-        if prev_row and c_idx < len(prev_row):
-            pv = re.sub(r"\s+", "", str(prev_row[c_idx] or ""))
-            if pv and len(pv) <= 12:
-                prev_group = pv
-        enriched_headers[c_idx] = f"{prev_group}{h_name}" if prev_group and prev_group not in h_name else h_name
-
-    # 1. Try matching header name via exact, punctuation-insensitive, root tokens, or regex
-    if target_col is None and clean_field == "部门":
-        for c_idx, h_name in col_map.items():
-            h_norm = _norm_header_token(h_name)
-            if h_norm in EXACT_DEPT_HEADERS:
-                target_col = c_idx
-                break
-        if target_col is None:
-            for c_idx, h_name in col_map.items():
-                h_norm = _norm_header_token(h_name)
-                if "部门" in h_norm and "汇总" not in h_norm:
-                    target_col = c_idx
-                    break
-    if target_col is None and clean_field:
-        for c_idx, h_name in col_map.items():
-            if _norm_header_token(h_name) == clean_field:
-                target_col = c_idx
-                break
-    if target_col is None and stripped_field:
-        for src_map in (col_map, enriched_headers):
-            for c_idx, h_name in src_map.items():
-                if _strip_punct_token(h_name) == stripped_field:
-                    target_col = c_idx
-                    break
-            if target_col is not None:
-                break
-    if target_col is None and clean_field:
-        for src_map in (col_map, enriched_headers):
-            for c_idx, h_name in src_map.items():
-                if clean_field in _norm_header_token(h_name) or (
-                    stripped_field and stripped_field in _strip_punct_token(h_name)
-                ):
-                    target_col = c_idx
-                    break
-            if target_col is not None:
-                break
-    if target_col is None and clean_field:
-        parts = [p for p in re.split(r"[()\[\]:：/\\\-_、,，]+", clean_field) if p]
-        if len(parts) >= 2:
-            for src_map in (col_map, enriched_headers):
-                for c_idx, h_name in src_map.items():
-                    h_stripped = _strip_punct_token(h_name)
-                    if all(part in h_stripped for part in parts):
-                        target_col = c_idx
-                        break
-                if target_col is not None:
-                    break
-    if target_col is None and compiled_re is not None:
-        for c_idx, h_name in col_map.items():
-            if compiled_re.search(h_name):
-                target_col = c_idx
-                break
-    if target_col is None and "部门" in clean_field:
-        for c_idx, h_name in col_map.items():
-            h_norm = _norm_header_token(h_name)
-            if "部门" in h_norm and "汇总" not in h_norm:
-                target_col = c_idx
-                break
-
-    if target_col is None:
-        return ""
-
-    header_cell_norm = _norm_header_token(col_map.get(target_col, ""))
-    counter: Counter[str] = Counter()
-    start_row = min(len(rows_matrix), header_idx + 1)
-    if is_col_ref and start_row >= len(rows_matrix):
-        start_row = 0
-    for r_idx in range(start_row, len(rows_matrix)):
-        row = rows_matrix[r_idx]
-        if target_col >= len(row):
-            continue
-        raw_val = str(row[target_col] or "").strip()
-        if not raw_val or raw_val in {"无", "否", "是", "-", "/", "合计", "总计"}:
-            continue
-        if is_col_ref and header_cell_norm and _norm_header_token(raw_val) == header_cell_norm:
-            continue
-        token = raw_val
-        if compiled_re is not None and not compiled_re.search(col_map.get(target_col, "")):
-            m = compiled_re.search(raw_val)
-            if m:
-                token = m.group(1) if m.groups() else m.group(0)
-        clean_tok = _sanitize_token(token)
-        if clean_tok:
-            counter[clean_tok] += 1
-
-    return counter.most_common(1)[0][0] if counter else ""
-
-
-def _read_file_headers(file_path: str) -> list[str]:
-    """Read header column names from an existing spreadsheet on disk for anti-mismatch verification."""
-    p = Path(str(file_path or "").strip())
-    if not p.exists() or not p.is_file() or p.suffix.lower() not in SPREADSHEET_EXTS:
-        return []
-    try:
-        raw_bytes = p.read_bytes()
-        rows_matrix, ok = _read_rows_matrix(raw_bytes, p.name, max_rows=12)
-        if not ok or not rows_matrix:
-            return []
-        _, headers, _ = _detect_header_row(rows_matrix)
-        return headers
-    except Exception:
-        return []
-
-
-def inspect_spreadsheet_details(raw_bytes: bytes, orig_filename: str) -> dict[str, Any]:
-    """Return full structural probe: dept, row_count, is_spreadsheet, headers, header_idx, col_map, rows_matrix."""
-    rows_matrix, is_sheet = _read_rows_matrix(raw_bytes, orig_filename, max_rows=2000)
-    if not is_sheet:
-        return {
-            "dept": "",
-            "row_count": 0,
-            "is_spreadsheet": False,
-            "headers": [],
-            "header_idx": 0,
-            "col_map": {},
-            "rows_matrix": [],
-        }
-    dept, row_count = _scan_rows_for_dept(rows_matrix)
-    if not dept:
-        dept = _extract_dept_from_filename(orig_filename)
-    header_idx, headers, col_map = _detect_header_row(rows_matrix)
-    return {
-        "dept": dept,
-        "row_count": row_count,
-        "is_spreadsheet": True,
-        "headers": headers,
-        "header_idx": header_idx,
-        "col_map": col_map,
-        "rows_matrix": rows_matrix,
-    }
-
-
-def render_rename_template(
-    template: str,
-    *,
-    field_values: dict[str, str],
-    orig_name: str,
-    project_title: str = "",
-    dt: datetime | None = None,
-) -> tuple[str, list[str]]:
-    """Render rename pattern like `红薯节2026-{部门}{时间}` into clean file stem and missing fields list."""
-    now_dt = dt or _now()
-    tpl = (template or "").strip() or "{部门}{时间}"
-    orig_stem = _sanitize_token(Path(orig_name or "").stem) or "表格"
-    proj_tok = _sanitize_token(project_title)
-    builtins = {
-        "时间": _stamp_10(now_dt),
-        "日期": now_dt.strftime("%y%m%d"),
-        "原名": orig_stem,
-        "项目": proj_tok or "项目",
-    }
-    missing: list[str] = []
-
-    def _replace(match: re.Match[str]) -> str:
-        key = match.group(1).strip()
-        if not key:
-            return ""
-        if key in builtins:
-            return builtins[key]
-        val = _sanitize_token(str(field_values.get(key) or ""))
-        if not val:
-            if key not in missing:
-                missing.append(key)
-            return ""
-        return val
-
-    rendered = re.sub(r"\{([^{}]+)\}", _replace, tpl)
-    clean_stem = _sanitize_token(rendered)
-    return clean_stem or orig_stem, missing
-
-
-def inspect_spreadsheet_bytes(raw_bytes: bytes, orig_filename: str) -> tuple[str, int, bool]:
-    """Return (department, row_count, is_spreadsheet)."""
-    details = inspect_spreadsheet_details(raw_bytes, orig_filename)
-    return str(details["dept"]), int(details["row_count"]), bool(details["is_spreadsheet"])
-
-
-def _detect_master_file(workspace_dir: str) -> str:
-    if not workspace_dir:
-        return ""
-    p = Path(workspace_dir)
-    if not p.exists() or not p.is_dir():
-        return ""
-    candidates: list[Path] = []
-    for item in p.iterdir():
-        if not item.is_file():
-            continue
-        if item.name.startswith("~$") or item.name.startswith("."):
-            continue
-        if item.suffix.lower() in SPREADSHEET_EXTS and "汇总" in item.stem:
-            candidates.append(item)
-    if not candidates:
-        return ""
-    candidates.sort(key=lambda f: f.stat().st_mtime, reverse=True)
-    return str(candidates[0])
-
-
-# ----------------------------------------------------------------------
-# YAML Frontmatter & Playbook Serialization
-# ----------------------------------------------------------------------
 def _yaml_quote(value: str) -> str:
     escaped = value.replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
@@ -1074,59 +548,8 @@ def _serialize_playbook_md(pb: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-INTERNAL_DISTILL_INSTRUCTION = (
-    "请回顾我们当前会话已经完成并验证通过的全部工作，直接将这套成熟做法提炼并沉淀进「zywoo工作节点」经验池："
-    "\n1. 梳理复用底稿/输出目录与红线保护（严禁破坏的公式、表结构或格式细节）；"
-    "\n2. 梳理下次所需输入、3~5 步标准执行动作、核对勾稽标准以及 3~6 个触发关键词；"
-    "\n3. 直接调用 MCP 工具 `save_playbook` 保存经验文件，并用几句话向我简明汇报已保存的经验名称与关键约束。"
-)
-
-
-def _infer_conflict_action_tag(choice: str, desc: str = "") -> str:
-    """Infer standardized short conflict tag from user choice or description."""
-    c = (choice or "").strip()
-    if not c:
-        return ""
-    for kws, tag in (
-        (("核减", "退出", "删除", "移除"), "核减"),
-        (("覆盖", "改用新表", "更新"), "覆盖"),
-        (("残缺", "草稿", "空行"), "残缺跳过"),
-        (("重复", "暂不录入", "跳过"), "重复跳过"),
-        (("保留", "维持", "保持"), "保留"),
-    ):
-        if any(k in c for k in kws):
-            return tag
-    d = (desc or "").strip()
-    if d:
-        if any(k in d for k in ("残缺", "草稿", "空行")):
-            return "残缺跳过"
-        if any(k in d for k in ("重复", "已存在", "完全一致")):
-            return "重复跳过"
-    return ""
-
-
-def _infer_affected_count(desc: str, target_name: str = "") -> int:
-    """Infer affected person/row count from conflict description or target name."""
-    txt = f"{target_name or ''} {desc or ''}".strip()
-    if not txt:
-        return 1
-    m_total = re.search(r"共\s*(\d{1,3})\s*[人条]", txt)
-    if m_total:
-        val = int(m_total.group(1))
-        if 1 <= val <= 999:
-            return val
-    cleaned = re.sub(r"第\s*\d+\s*行", "", txt)
-    cleaned = re.sub(r"[（(]\s*\d+\s*行\s*[)）]", "", cleaned)
-    m_people = re.search(r"(\d{1,3})\s*[人条]", cleaned)
-    if m_people:
-        val = int(m_people.group(1))
-        if 1 <= val <= 999:
-            return val
-    return 1
-
-
-class WorkdeskStorage:
-    """Thread-safe storage engine for zywoo工作节点."""
+class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsMixin):
+    """Thread-safe & process-safe atomic local storage for zywoo工作节点."""
 
     def __init__(self, data_dir: Path | str) -> None:
         self.data_dir = Path(data_dir).resolve()
@@ -1147,7 +570,7 @@ class WorkdeskStorage:
         self._ensure_initialized()
 
     def _ensure_initialized(self) -> None:
-        with self._lock:
+        with self._tasks_lock():
             self.data_dir.mkdir(parents=True, exist_ok=True)
             self.inbox_dir.mkdir(parents=True, exist_ok=True)
             self.staging_dir.mkdir(parents=True, exist_ok=True)
@@ -1192,7 +615,7 @@ class WorkdeskStorage:
         return "agy"
 
     def set_engine_mode(self, mode: str) -> str:
-        with self._lock:
+        with self._tasks_lock():
             settings = self._load_settings()
             settings["engine_mode"] = "agy"
             self._save_settings(settings)
@@ -1201,202 +624,20 @@ class WorkdeskStorage:
     # ------------------------------------------------------------------
     # Prompt Optimizer (OpenAI-Compatible HTTP via stdlib urllib)
     # ------------------------------------------------------------------
-    @staticmethod
-    def _mask_api_key(key: str) -> str:
-        k = (key or "").strip()
-        if not k:
-            return ""
-        if len(k) <= 8:
-            return "*" * len(k)
-        return f"{k[:4]}{'*' * min(12, len(k) - 8)}{k[-4:]}"
 
-    @staticmethod
-    def _resolve_chat_endpoint(base_url: str) -> str:
-        raw = (base_url or "").strip().rstrip("/")
-        if not raw:
-            raise ValueError("请先填写 API Base URL")
-        if raw.endswith("/chat/completions"):
-            return raw
-        if raw.endswith("/v1") or re.search(r"/v\d+$", raw):
-            return f"{raw}/chat/completions"
-        return f"{raw}/v1/chat/completions"
 
-    def get_prompt_optimizer_public_config(self) -> dict[str, Any]:
-        with self._lock:
-            cfg = self._load_settings().get("prompt_optimizer") or {}
-            if not isinstance(cfg, dict):
-                cfg = {}
-            api_key = str(cfg.get("api_key") or "").strip()
-            return {
-                "base_url": str(cfg.get("base_url") or "").strip(),
-                "model": str(cfg.get("model") or "gpt-4o-mini").strip(),
-                "has_api_key": bool(api_key),
-                "masked_api_key": self._mask_api_key(api_key),
-                "system_prompt": str(cfg.get("system_prompt") or "").strip(),
-                "default_system_prompt": DEFAULT_OPTIMIZER_SYSTEM_PROMPT,
-            }
+    def _tasks_lock(self):
+        return locked_operation(self._lock, self.data_dir / ".tasks.lock")
 
-    def save_prompt_optimizer_config(
-        self,
-        *,
-        base_url: str,
-        api_key: str = "",
-        model: str = "",
-        clear_api_key: bool = False,
-        system_prompt: str | None = None,
-    ) -> dict[str, Any]:
-        with self._lock:
-            settings = self._load_settings()
-            old_cfg = settings.get("prompt_optimizer") or {}
-            if not isinstance(old_cfg, dict):
-                old_cfg = {}
-            clean_key = (api_key or "").strip()
-            if clear_api_key:
-                final_key = ""
-            elif clean_key and clean_key != "__KEEP__":
-                final_key = clean_key
-            else:
-                final_key = str(old_cfg.get("api_key") or "").strip()
-            if system_prompt is None:
-                final_sys = str(old_cfg.get("system_prompt") or "").strip()
-            else:
-                cand_sys = system_prompt.strip()
-                final_sys = "" if cand_sys == DEFAULT_OPTIMIZER_SYSTEM_PROMPT.strip() else cand_sys
-            settings["prompt_optimizer"] = {
-                "base_url": (base_url or "").strip(),
-                "api_key": final_key,
-                "model": (model or "").strip() or "gpt-4o-mini",
-                "system_prompt": final_sys,
-            }
-            self._save_settings(settings)
-            return self.get_prompt_optimizer_public_config()
+    def _settings_lock(self):
+        return locked_operation(self._lock, self.data_dir / ".settings.lock")
 
-    def _call_chat_completions(
-        self,
-        *,
-        base_url: str,
-        api_key: str,
-        model: str,
-        messages: list[dict[str, str]],
-        max_tokens: int = 512,
-        temperature: float = 0.2,
-        timeout: int = 20,
-    ) -> tuple[str, int]:
-        endpoint = self._resolve_chat_endpoint(base_url)
-        if not api_key:
-            raise ValueError("请先填写 API Key")
-        payload = {
-            "model": (model or "gpt-4o-mini").strip(),
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-        }
-        req = urllib.request.Request(
-            endpoint,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {api_key}",
-            },
-            method="POST",
-        )
-        t0 = time.monotonic()
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                body = resp.read().decode("utf-8", errors="replace")
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")[:300]
-            raise RuntimeError(f"HTTP {exc.code}: {err_body or exc.reason}") from exc
-        except Exception as exc:
-            raise RuntimeError(f"连接失败: {exc}") from exc
-        latency_ms = int((time.monotonic() - t0) * 1000)
-        data = json.loads(body)
-        choices = data.get("choices") or []
-        content = ""
-        if choices and isinstance(choices[0], dict):
-            msg = choices[0].get("message") or {}
-            content = str(msg.get("content") or "").strip()
-        if not content:
-            raise RuntimeError("接口未返回有效文本内容")
-        return content, latency_ms
+    def _quick_runner_lock(self):
+        return locked_operation(self._lock, self.data_dir / ".quick_runner.lock")
 
-    def test_prompt_optimizer_connection(
-        self,
-        *,
-        base_url: str = "",
-        api_key: str = "",
-        model: str = "",
-    ) -> dict[str, Any]:
-        with self._lock:
-            saved = self._load_settings().get("prompt_optimizer") or {}
-            if not isinstance(saved, dict):
-                saved = {}
-            eff_url = (base_url or "").strip() or str(saved.get("base_url") or "").strip()
-            eff_model = (model or "").strip() or str(saved.get("model") or "gpt-4o-mini").strip()
-            raw_key = (api_key or "").strip()
-            eff_key = raw_key if (raw_key and raw_key != "__KEEP__") else str(saved.get("api_key") or "").strip()
-        try:
-            reply, latency_ms = self._call_chat_completions(
-                base_url=eff_url,
-                api_key=eff_key,
-                model=eff_model,
-                messages=[{"role": "user", "content": "只回复 OK"}],
-                max_tokens=12,
-                temperature=0.0,
-                timeout=15,
-            )
-            return {
-                "ok": True,
-                "latency_ms": latency_ms,
-                "model": eff_model,
-                "reply": reply[:60],
-                "error": "",
-            }
-        except Exception as exc:
-            return {
-                "ok": False,
-                "latency_ms": 0,
-                "model": eff_model,
-                "reply": "",
-                "error": str(exc),
-            }
 
-    def optimize_prompt(self, text: str, context_hint: str = "") -> dict[str, Any]:
-        raw = (text or "").strip()
-        if not raw:
-            raise ValueError("请先输入需要优化的口语需求")
-        with self._lock:
-            saved = self._load_settings().get("prompt_optimizer") or {}
-            if not isinstance(saved, dict):
-                saved = {}
-            eff_url = str(saved.get("base_url") or "").strip()
-            eff_key = str(saved.get("api_key") or "").strip()
-            eff_model = str(saved.get("model") or "gpt-4o-mini").strip()
-            custom_sys = str(saved.get("system_prompt") or "").strip()
-        if not eff_url or not eff_key:
-            raise RuntimeError("UNCONFIGURED_OPTIMIZER")
-
-        sys_prompt = custom_sys or DEFAULT_OPTIMIZER_SYSTEM_PROMPT
-        user_msg = raw if not context_hint.strip() else f"上下文参考：{context_hint.strip()}\n\n用户原话：{raw}"
-        optimized, latency_ms = self._call_chat_completions(
-            base_url=eff_url,
-            api_key=eff_key,
-            model=eff_model,
-            messages=[
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": user_msg},
-            ],
-            max_tokens=480,
-            temperature=0.2,
-            timeout=45,
-        )
-        return {"original": raw, "optimized": optimized, "latency_ms": latency_ms}
-
-    # ------------------------------------------------------------------
-    # Short Prompt Templates (data/templates.json)
-    # ------------------------------------------------------------------
     def list_templates(self) -> list[dict[str, str]]:
-        with self._lock:
+        with self._tasks_lock():
             if not self.templates_path.exists():
                 return [dict(t) for t in DEFAULT_SHORT_TEMPLATES]
             try:
@@ -1421,7 +662,7 @@ class WorkdeskStorage:
         clean_content = (content or "").strip()
         if not clean_name or not clean_content:
             raise ValueError("模板短词与指令内容不能为空")
-        with self._lock:
+        with self._tasks_lock():
             items = self.list_templates()
             tid = (template_id or "").strip()
             updated = False
@@ -1442,7 +683,7 @@ class WorkdeskStorage:
             return items
 
     def delete_template(self, template_id: str) -> list[dict[str, str]]:
-        with self._lock:
+        with self._tasks_lock():
             items = [it for it in self.list_templates() if it["id"] != template_id]
             _atomic_write_json(self.templates_path, {"templates": items, "updated_at": _now_iso()})
             return items
@@ -1797,6 +1038,8 @@ class WorkdeskStorage:
             "run_logs": run_logs[-50:],
             "conflicts": conflicts,
             "resolved_conflicts": resolved_conflicts,
+            "pending_resolutions": [dict(p) for p in (raw.get("pending_resolutions") or []) if isinstance(p, dict)],
+            "dispatch_ack": str(raw.get("dispatch_ack") or "").strip(),
             "conversation_id": raw.get("conversation_id"),
             "session_label": str(raw.get("session_label") or "").strip(),
             "gemini_session_id": str(raw.get("gemini_session_id") or "").strip(),
@@ -1835,7 +1078,7 @@ class WorkdeskStorage:
     # Playbooks (Experience Pool)
     # ------------------------------------------------------------------
     def list_playbooks(self) -> list[dict[str, Any]]:
-        with self._lock:
+        with self._tasks_lock():
             self.playbooks_dir.mkdir(parents=True, exist_ok=True)
             result: list[dict[str, Any]] = []
             for md_file in sorted(self.playbooks_dir.glob("*.md")):
@@ -1866,7 +1109,7 @@ class WorkdeskStorage:
             return result
 
     def get_playbook(self, playbook_id: str) -> dict[str, Any] | None:
-        with self._lock:
+        with self._tasks_lock():
             for pb in self.list_playbooks():
                 if pb["id"] == playbook_id:
                     return pb
@@ -1904,7 +1147,7 @@ class WorkdeskStorage:
         verify_spec: str = "",
         keywords: list[str] | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._tasks_lock():
             clean_name = (name or "").strip()
             if not clean_name:
                 raise ValueError("经验名称不能为空")
@@ -1935,7 +1178,7 @@ class WorkdeskStorage:
             return saved
 
     def delete_playbook(self, playbook_id: str) -> bool:
-        with self._lock:
+        with self._tasks_lock():
             md_path = self.playbooks_dir / f"{playbook_id}.md"
             if not md_path.exists():
                 return False
@@ -1971,147 +1214,6 @@ class WorkdeskStorage:
         if len(logs) > 50:
             task["run_logs"] = logs[-50:]
 
-    @staticmethod
-    def classify_task_mode(task: dict[str, Any]) -> str:
-        """Auto-route tasks: dedicated (project/workspace/playbook/tables/forced) | quick | personal."""
-        if (
-            (task.get("playbook_id") or "").strip()
-            or (task.get("workspace_dir") or "").strip()
-            or bool(task.get("linked_tables"))
-            or bool(task.get("force_dedicated"))
-        ):
-            return "dedicated"
-        if (
-            bool(task.get("force_quick"))
-            or bool((task.get("linked_todo_id") or "").strip())
-            or any(n.get("kind") == "file" for n in task.get("timeline") or [])
-        ):
-            return "quick"
-        return "personal"
-
-    @staticmethod
-    def _should_rename_by_dept(task: dict[str, Any]) -> bool:
-        """Respect explicit project switch auto_rename_enabled (with legacy fallback)."""
-        if "auto_rename_enabled" in task:
-            return bool(task.get("auto_rename_enabled"))
-        return bool((task.get("workspace_dir") or "").strip()) and not bool(
-            (task.get("playbook_id") or "").strip()
-        )
-
-    def _target_subtable_dir(self, task: dict[str, Any]) -> Path:
-        ws_dir = (task.get("workspace_dir") or "").strip()
-        if ws_dir:
-            if self.classify_task_mode(task) == "dedicated" or self._should_rename_by_dept(task):
-                return Path(ws_dir) / "已收分表"
-            return Path(ws_dir) / "附件"
-        if self._should_rename_by_dept(task):
-            return self.inbox_dir / task["id"] / "已收分表"
-        return self.inbox_dir / task["id"] / "附件"
-
-    def _compute_ingested_file_plan(
-        self,
-        task: dict[str, Any] | None,
-        raw_bytes: bytes,
-        orig_clean: str,
-        now_dt: datetime,
-    ) -> dict[str, Any]:
-        """Analyze spreadsheet, verify anti-mismatch header similarity against master tables, and compute final stem."""
-        ext = Path(orig_clean).suffix or ".bin"
-        stamp = _stamp_10(now_dt)
-        details = inspect_spreadsheet_details(raw_bytes, orig_clean)
-        dept = str(details["dept"] or "")
-        row_count = int(details["row_count"] or 0)
-        is_sheet = bool(details["is_spreadsheet"])
-        headers: list[str] = list(details["headers"] or [])
-        rows_matrix: list[list[Any]] = list(details["rows_matrix"] or [])
-        header_idx = int(details["header_idx"] or 0)
-        col_map: dict[int, str] = dict(details["col_map"] or {})
-        rename_enabled = self._should_rename_by_dept(task) if task is not None else False
-        orig_stem = Path(orig_clean).stem or f"附件_{stamp}"
-
-        result = {
-            "stem": orig_stem,
-            "ext": ext,
-            "stamp": stamp,
-            "dept": dept,
-            "row_count": row_count,
-            "is_sheet": is_sheet,
-            "headers": headers[:8],
-            "needs_dept": False,
-            "rename_skipped_reason": "",
-        }
-        if not (rename_enabled and is_sheet):
-            return result
-
-        # 1. Anti-mismatch check against master table headers (prevent wrongly renaming unrelated tables)
-        if task is not None:
-            master_paths = [
-                str(t.get("path") or "").strip()
-                for t in (task.get("linked_tables") or [])
-                if t.get("role") == "master" and str(t.get("path") or "").strip()
-            ]
-            if not master_paths and (task.get("master_file") or "").strip():
-                master_paths = [str(task["master_file"]).strip()]
-            new_norm = {re.sub(r"\s+", "", h) for h in headers if h and re.sub(r"\s+", "", h) not in {"序号", "备注"}}
-            compared_any = False
-            matched_any = False
-            for mp in master_paths:
-                m_headers = _read_file_headers(mp)
-                m_norm = {re.sub(r"\s+", "", h) for h in m_headers if h and re.sub(r"\s+", "", h) not in {"序号", "备注"}}
-                if len(m_norm) >= 2 and len(new_norm) >= 2:
-                    compared_any = True
-                    if len(m_norm & new_norm) >= 2:
-                        matched_any = True
-                        break
-            if compared_any and not matched_any:
-                result["rename_skipped_reason"] = "表头与主表不匹配，已保留原名"
-                return result
-
-        # 2. Extract placeholders defined in project rename_template
-        tpl = (task.get("rename_template") if task else None) or "{部门}{时间}"
-        regex_str = (task.get("rename_field_regex") if task else None) or ""
-        proj_title = str(task.get("title") or "") if task else ""
-        placeholders = [
-            m.strip()
-            for m in re.findall(r"\{([^{}]+)\}", tpl)
-            if m.strip() and m.strip() not in {"时间", "日期", "原名", "项目"}
-        ]
-        field_values: dict[str, str] = {}
-        for ph in placeholders:
-            if ph == "部门" and not regex_str:
-                val = dept or _extract_dept_from_filename(orig_clean)
-            else:
-                val = _extract_field_value(rows_matrix, header_idx, col_map, ph, regex_str)
-                if not val and ph == "部门":
-                    val = dept or _extract_dept_from_filename(orig_clean)
-            if val:
-                field_values[ph] = val
-        if "部门" in field_values and not dept:
-            result["dept"] = field_values["部门"]
-        elif not result["dept"]:
-            for ph, val in field_values.items():
-                if val and ("部门" in ph or _parse_col_placeholder(ph) is not None):
-                    result["dept"] = val
-                    break
-
-        rendered_stem, missing = render_rename_template(
-            tpl,
-            field_values=field_values,
-            orig_name=orig_clean,
-            project_title=proj_title,
-            dt=now_dt,
-        )
-        if missing:
-            if missing == ["部门"]:
-                result["stem"] = f"待补部门_{stamp}"
-                result["needs_dept"] = True
-            else:
-                result["stem"] = orig_stem
-                result["rename_skipped_reason"] = f"未提取到字段 {', '.join(missing)}，已保留原名"
-            return result
-
-        result["stem"] = rendered_stem
-        return result
 
     def _stage_raw_bytes(
         self,
@@ -2121,7 +1223,7 @@ class WorkdeskStorage:
         task_id: str = "",
         rename_by_dept: bool = False,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._tasks_lock():
             if len(raw_bytes) > MAX_UPLOAD_BYTES:
                 raise ValueError(f"文件 {filename} 超过 15MB 限制")
             orig_clean = _sanitize_filename(filename)
@@ -2198,7 +1300,7 @@ class WorkdeskStorage:
 
     def resolve_project_initial_dir(self, task_id: str) -> str:
         """Resolve the exact project folder for file picking (workspace_dir -> master table parent -> empty)."""
-        with self._lock:
+        with self._tasks_lock():
             task = self.get_task(task_id)
             if task is None:
                 return ""
@@ -2266,7 +1368,7 @@ class WorkdeskStorage:
 
     def ingest_files_to_task(self, task_id: str, files: list[dict[str, str]]) -> dict[str, Any]:
         """Drop 1..N files onto a task: applies project-level rename template + anti-mismatch guard."""
-        with self._lock:
+        with self._tasks_lock():
             tasks = self._load_tasks()
             target = next((t for t in tasks if t["id"] == task_id), None)
             if target is None:
@@ -2318,136 +1420,8 @@ class WorkdeskStorage:
             self._save_tasks(tasks)
             return target
 
-    def rename_node_department(self, task_id: str, node_id: str, dept: str) -> dict[str, Any]:
-        """Fill missing department on a file node and rename the actual file on disk using project template."""
-        with self._lock:
-            clean_dept = _sanitize_token(dept)
-            if not clean_dept:
-                raise ValueError("部门名称不能为空")
-            tasks = self._load_tasks()
-            target = next((t for t in tasks if t["id"] == task_id), None)
-            if target is None:
-                raise KeyError(f"Task not found: {task_id}")
-            node = next((n for n in target["timeline"] if n["id"] == node_id and n["kind"] == "file"), None)
-            if node is None:
-                raise KeyError(f"File node not found: {node_id}")
-
-            old_path = Path(node["path"])
-            ext = old_path.suffix or ".xlsx"
-            stamp = str(node.get("stamp") or _stamp_10())
-            tpl = (target.get("rename_template") or "{部门}{时间}").strip()
-            try:
-                dt = datetime.fromisoformat(str(node.get("created_at") or _now_iso()))
-            except ValueError:
-                dt = _now()
-            if "{部门}" in tpl:
-                new_stem, _ = render_rename_template(
-                    tpl,
-                    field_values={"部门": clean_dept},
-                    orig_name=str(node.get("orig_name") or old_path.name),
-                    project_title=str(target.get("title") or ""),
-                    dt=dt,
-                )
-            else:
-                new_stem = f"{clean_dept}{stamp}"
-            parent_dir = old_path.parent if old_path.exists() else self._target_subtable_dir(target)
-            new_path = _unique_path(parent_dir, new_stem, ext)
-            if old_path.exists():
-                os.replace(old_path, new_path)
-
-            node["dept"] = clean_dept
-            node["needs_dept"] = False
-            node["rename_skipped_reason"] = ""
-            node["path"] = str(new_path)
-            node["name"] = new_path.name
-            target["updated_at"] = _now_iso()
-            self._save_tasks(tasks)
-            return target
-
-    # ------------------------------------------------------------------
-    # Dedicated Session Doorbell & Trigger Engine
-    # ------------------------------------------------------------------
-    def doorbell_launch_command(self, task_id: str) -> str:
-        return f'& "{sys.executable}" -u "{self.doorbell_script}" --task-id "{task_id}" --data-dir "{self.data_dir}"'
-
-    def get_doorbell_status(self, task_id: str, ttl_seconds: float = 15.0) -> dict[str, Any]:
-        hb_path = self.doorbells_dir / f"{task_id}.json"
-        if not hb_path.exists():
-            return {"online": False, "pid": None, "label": "", "heartbeat_at": "", "conversation_id": ""}
-        try:
-            data = json.loads(hb_path.read_text(encoding="utf-8"))
-            hb_ts = float(data.get("heartbeat_ts") or 0.0)
-            online = (time.time() - hb_ts) <= ttl_seconds
-            return {
-                "online": online,
-                "pid": data.get("pid") if online else None,
-                "label": str(data.get("label") or ""),
-                "heartbeat_at": str(data.get("heartbeat_at") or ""),
-                "conversation_id": str(data.get("conversation_id") or "") if online else "",
-            }
-        except Exception:
-            return {"online": False, "pid": None, "label": "", "heartbeat_at": "", "conversation_id": ""}
-
-    def _load_quick_runner_state(self) -> dict[str, Any]:
-        default_state = {
-            "conversation_id": "",
-            "handled_task_ids": [],
-            "max_tasks_per_session": QUICK_RUNNER_MAX_TASKS_PER_SESSION,
-            "rotated_count": 0,
-            "updated_at": "",
-        }
-        if not self.quick_runner_state_path.exists():
-            return default_state
-        try:
-            raw = json.loads(self.quick_runner_state_path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
-                return default_state
-            handled = [str(x).strip() for x in (raw.get("handled_task_ids") or []) if str(x).strip()]
-            max_n = int(raw.get("max_tasks_per_session") or QUICK_RUNNER_MAX_TASKS_PER_SESSION)
-            return {
-                "conversation_id": str(raw.get("conversation_id") or "").strip(),
-                "handled_task_ids": list(dict.fromkeys(handled)),
-                "max_tasks_per_session": max(1, max_n),
-                "rotated_count": int(raw.get("rotated_count") or 0),
-                "updated_at": str(raw.get("updated_at") or ""),
-            }
-        except Exception:
-            return default_state
-
-    def _save_quick_runner_state(self, st: dict[str, Any]) -> None:
-        payload = {
-            "conversation_id": str(st.get("conversation_id") or "").strip(),
-            "handled_task_ids": [str(x).strip() for x in (st.get("handled_task_ids") or []) if str(x).strip()],
-            "max_tasks_per_session": max(1, int(st.get("max_tasks_per_session") or QUICK_RUNNER_MAX_TASKS_PER_SESSION)),
-            "rotated_count": int(st.get("rotated_count") or 0),
-            "updated_at": _now_iso(),
-        }
-        _atomic_write_json(self.quick_runner_state_path, payload)
-
-    def get_quick_runner_batch_info(self) -> dict[str, Any]:
-        with self._lock:
-            db = self.get_doorbell_status(QUICK_RUNNER_ID)
-            st = self._load_quick_runner_state()
-            db_cid = str(db.get("conversation_id") or "").strip()
-            st_cid = str(st.get("conversation_id") or "").strip()
-            if db.get("online") and db_cid and st_cid and db_cid != st_cid:
-                count = 0
-                active_cid = db_cid
-            else:
-                count = len(st.get("handled_task_ids") or [])
-                active_cid = db_cid or st_cid
-            return {
-                "count": count,
-                "max": int(st.get("max_tasks_per_session") or QUICK_RUNNER_MAX_TASKS_PER_SESSION),
-                "rotated_count": int(st.get("rotated_count") or 0),
-                "conversation_id": active_cid,
-            }
-
-    # ------------------------------------------------------------------
-    # Tasks & Timeline Operations
-    # ------------------------------------------------------------------
     def get_snapshot(self) -> dict[str, Any]:
-        with self._lock:
+        with self._tasks_lock():
             tasks = self._load_tasks()
             enriched: list[dict[str, Any]] = []
             for t in tasks:
@@ -2473,14 +1447,14 @@ class WorkdeskStorage:
             }
 
     def list_tasks(self, status: str | None = None) -> list[dict[str, Any]]:
-        with self._lock:
+        with self._tasks_lock():
             tasks = self._load_tasks()
             if status and status in VALID_STATUSES:
                 return [t for t in tasks if t["status"] == status]
             return tasks
 
     def get_task(self, task_id: str) -> dict[str, Any] | None:
-        with self._lock:
+        with self._tasks_lock():
             for t in self._load_tasks():
                 if t["id"] == task_id:
                     return t
@@ -2514,7 +1488,7 @@ class WorkdeskStorage:
         pinned: bool = False,
         remind_at: str = "",
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._tasks_lock():
             user_title_input = (title or "").strip()
             user_note_input = (note or "").strip()
             user_body_input = (body or "").strip()
@@ -2726,7 +1700,7 @@ class WorkdeskStorage:
         staged_files: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Append staged file(s) with an inline note (bound onto the file node) OR a plain text note."""
-        with self._lock:
+        with self._tasks_lock():
             clean_text = (text or "").strip()
             valid_staged = [sf for sf in (staged_files or []) if isinstance(sf, dict)]
             if not clean_text and not valid_staged:
@@ -2783,7 +1757,7 @@ class WorkdeskStorage:
 
     def unstage_uploaded_file(self, stage_path: str) -> bool:
         """Clean up a staged temporary file if user removes its chip before submitting."""
-        with self._lock:
+        with self._tasks_lock():
             s = (stage_path or "").strip()
             if not s:
                 return False
@@ -2810,7 +1784,7 @@ class WorkdeskStorage:
         return False
 
     def remove_timeline_node(self, task_id: str, node_id: str) -> dict[str, Any]:
-        with self._lock:
+        with self._tasks_lock():
             tasks = self._load_tasks()
             target = next((t for t in tasks if t["id"] == task_id), None)
             if target is None:
@@ -2868,7 +1842,7 @@ class WorkdeskStorage:
         remind_at: str | None = None,
         reminded: bool | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._tasks_lock():
             tasks = self._load_tasks()
             target = next((t for t in tasks if t["id"] == task_id), None)
             if target is None:
@@ -2995,7 +1969,7 @@ class WorkdeskStorage:
         clean = (status or "").strip()
         if clean not in VALID_STATUSES:
             raise ValueError(f"Unsupported status: {status}")
-        with self._lock:
+        with self._tasks_lock():
             tasks = self._load_tasks()
             target = next((t for t in tasks if t["id"] == task_id), None)
             if target is None:
@@ -3016,7 +1990,7 @@ class WorkdeskStorage:
             return target
 
     def toggle_done(self, task_id: str) -> dict[str, Any]:
-        with self._lock:
+        with self._tasks_lock():
             tasks = self._load_tasks()
             target = next((t for t in tasks if t["id"] == task_id), None)
             if target is None:
@@ -3039,7 +2013,7 @@ class WorkdeskStorage:
         return self.set_task_status(task_id, "done")
 
     def delete_task(self, task_id: str) -> bool:
-        with self._lock:
+        with self._tasks_lock():
             tasks = self._load_tasks()
             remaining = [t for t in tasks if t["id"] != task_id]
             if len(remaining) == len(tasks):
@@ -3052,7 +2026,7 @@ class WorkdeskStorage:
     # ------------------------------------------------------------------
     def get_due_reminders(self) -> list[dict[str, Any]]:
         now_key = _now().strftime("%Y-%m-%dT%H:%M")
-        with self._lock:
+        with self._tasks_lock():
             tasks = self._load_tasks()
             due: list[dict[str, Any]] = []
             for t in tasks:
@@ -3073,7 +2047,7 @@ class WorkdeskStorage:
     def scan_and_mark_due_reminders(self) -> list[dict[str, Any]]:
         now_key = _now().strftime("%Y-%m-%dT%H:%M")
         to_notify: list[dict[str, Any]] = []
-        with self._lock:
+        with self._tasks_lock():
             tasks = self._load_tasks()
             changed = False
             for t in tasks:
@@ -3102,869 +2076,6 @@ class WorkdeskStorage:
     def dismiss_reminder(self, task_id: str) -> dict[str, Any]:
         return self.update_task_meta(task_id=task_id, remind_at="", reminded=True)
 
-    @staticmethod
-    def _build_discussion_prompt(task: dict[str, Any]) -> str:
-        itype = str(task.get("item_type") or "todo").lower()
-        title = str(task.get("title") or "").strip()
-        body = str(task.get("body") or "").strip()
-        links = [str(u).strip() for u in (task.get("links") or []) if str(u).strip()]
-
-        if itype == "idea":
-            lead = "这是我之前记下的一个想法/思考点，想跟你一起探讨拆解一下（聊聊可行性、盲区和下一步思路）："
-        elif itype == "link":
-            lead = "这是我随手收藏的网页链接与备注，请帮我一起梳理/阅读分析里面的核心价值与要点，我们聊一聊："
-        elif itype == "note":
-            lead = "这是我随手记下的一段信息备忘，想请你结合内容帮我理顺思路或补充建议："
-        else:
-            lead = "这是我日常待办里记下的一件事，想先跟你讨论下怎么处理更妥当："
-
-        lines = [lead, "", f"主题：{title}"]
-        if body:
-            lines.extend(["", f"详细记录：\n{body}"])
-        if links:
-            lines.append("")
-            lines.append("相关链接：")
-            for u in links:
-                lines.append(f"- {u}")
-        lines.extend(["", "请先简明扼要说说你的看法，或者问我 1~2 个关键澄清问题，我们一步步聊。"])
-        return "\n".join(lines).strip()
-
-    @staticmethod
-    def _direct_create_conversation(
-        *,
-        addr: str,
-        csrf: str,
-        project_id: str,
-        title: str,
-        model: str,
-        prompt: str,
-    ) -> tuple[bool, str, str]:
-        base_url = addr if addr.startswith(("http://", "https://")) else f"http://{addr}"
-        headers = {
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": csrf,
-        }
-        tried: list[str] = [model or DEFAULT_DISCUSSION_MODEL]
-        if tried[0] != "pro":
-            tried.append("pro")
-        last_err = ""
-        for cand_model in tried:
-            payload: dict[str, Any] = {
-                "title": title,
-                "model": cand_model,
-                "tags": ["zywoo-note-chat"],
-                "prompt": [{"text": prompt}],
-            }
-            if project_id and project_id != "outside-of-project":
-                payload["projectId"] = project_id
-            req = urllib.request.Request(
-                f"{base_url}/product.v1.ConversationService/CreateConversation",
-                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                headers=headers,
-                method="POST",
-            )
-            try:
-                with urllib.request.urlopen(req, timeout=10) as resp:
-                    body = json.loads(resp.read().decode("utf-8"))
-                conv_obj = body.get("conversation") if isinstance(body, dict) else None
-                new_cid = str((conv_obj or {}).get("id") or (body or {}).get("id") or "").strip()
-                if new_cid:
-                    return True, new_cid, cand_model
-                last_err = "会话接口未返回 conversation.id"
-            except urllib.error.HTTPError as he:
-                err_txt = ""
-                try:
-                    err_txt = he.read().decode("utf-8", errors="ignore")[:180]
-                except Exception:
-                    pass
-                last_err = f"HTTP {he.code}: {err_txt or he.reason}"
-                if he.code != 400:
-                    break
-            except Exception as exc:
-                last_err = str(exc)
-                break
-        return False, "", last_err or "请求失败"
-
-    def spawn_ai_discussion(
-        self,
-        task_id: str,
-        model: str = DEFAULT_DISCUSSION_MODEL,
-        bridge_timeout: float = 4.5,
-    ) -> dict[str, Any]:
-        with self._lock:
-            task = self.get_task(task_id)
-            if task is None:
-                raise KeyError(f"Task not found: {task_id}")
-            prompt = self._build_discussion_prompt(task)
-            conv_title = f"讨论：{str(task.get('title') or '')[:26]}"
-            target_model = (model or DEFAULT_DISCUSSION_MODEL).strip()
-
-        addr = (os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
-        csrf = (os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
-        project_id = (os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
-
-        ok = False
-        new_cid = ""
-        used_model = target_model
-        err_msg = ""
-
-        # Channel 1: Direct local ConversationService when running with LS env
-        if addr and csrf:
-            ok, new_cid, res_info = self._direct_create_conversation(
-                addr=addr,
-                csrf=csrf,
-                project_id=project_id,
-                title=conv_title,
-                model=target_model,
-                prompt=prompt,
-            )
-            if ok:
-                used_model = res_info
-            else:
-                err_msg = res_info
-        # Channel 2: Silent zero-token bridge through online quick-runner doorbell
-        elif self.get_doorbell_status(QUICK_RUNNER_ID)["online"]:
-            req_id = uuid.uuid4().hex[:10]
-            req_path = self.triggers_dir / "__spawn_chat__.json"
-            res_path = self.triggers_dir / f"__spawn_chat_res_{req_id}.json"
-            _atomic_write_json(
-                req_path,
-                {
-                    "req_id": req_id,
-                    "title": conv_title,
-                    "model": target_model,
-                    "prompt": prompt,
-                    "created_at": _now_iso(),
-                },
-            )
-            deadline = time.monotonic() + max(0.5, bridge_timeout)
-            while time.monotonic() < deadline:
-                if res_path.exists():
-                    try:
-                        res_data = json.loads(res_path.read_text(encoding="utf-8"))
-                        res_path.unlink(missing_ok=True)
-                        ok = bool(res_data.get("ok"))
-                        new_cid = str(res_data.get("conversation_id") or "").strip()
-                        used_model = str(res_data.get("model") or target_model).strip()
-                        err_msg = str(res_data.get("error") or "").strip()
-                    except Exception as exc:
-                        err_msg = str(exc)
-                    break
-                time.sleep(0.15)
-            else:
-                try:
-                    req_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                err_msg = "门铃桥接等待超时，已为你复制开场白"
-        else:
-            err_msg = "当前工作台未获取到本地会话接口且快办门铃离线，已为你复制讨论开场白"
-
-        if ok and new_cid:
-            with self._lock:
-                tasks = self._load_tasks()
-                target = next((t for t in tasks if t["id"] == task_id), None)
-                if target is not None:
-                    sessions = list(target.get("chat_sessions") or [])
-                    sessions.append({
-                        "id": new_cid,
-                        "title": conv_title,
-                        "model": used_model,
-                        "created_at": _now_iso(),
-                    })
-                    target["chat_sessions"] = sessions[-10:]
-                    target["updated_at"] = _now_iso()
-                    self._save_tasks(tasks)
-            return {
-                "ok": True,
-                "conversation_id": new_cid,
-                "title": conv_title,
-                "model": used_model,
-                "prompt": prompt,
-            }
-
-        return {
-            "ok": False,
-            "error": err_msg or "未能自动拉起新对话",
-            "fallback_prompt": prompt,
-        }
-
-    def backup_master_file(self, task_id: str) -> str:
-        """Create timestamped backups of all master tables before AI modifies them."""
-        with self._lock:
-            task = self.get_task(task_id)
-            if not task:
-                return ""
-            master_paths: list[Path] = []
-            seen: set[str] = set()
-            for tbl in task.get("linked_tables") or []:
-                if tbl.get("role") == "master" and tbl.get("path"):
-                    p = Path(str(tbl["path"]))
-                    norm = os.path.normcase(str(p))
-                    if norm not in seen:
-                        seen.add(norm)
-                        master_paths.append(p)
-            m_str = (task.get("master_file") or "").strip()
-            if m_str:
-                p = Path(m_str)
-                norm = os.path.normcase(str(p))
-                if norm not in seen:
-                    seen.add(norm)
-                    master_paths.append(p)
-
-            backups: list[str] = []
-            ts = _now().strftime("%Y%m%d_%H%M%S")
-            for m_path in master_paths:
-                if not m_path.exists() or not m_path.is_file():
-                    continue
-                ref_dir = m_path.parent / f".{m_path.stem}.ref"
-                bak_dir = ref_dir if ref_dir.exists() else (m_path.parent / ".history")
-                bak_dir.mkdir(parents=True, exist_ok=True)
-                bak_path = _unique_path(bak_dir, f"backup_zywoo_{ts}", m_path.suffix)
-                shutil.copy2(m_path, bak_path)
-                backups.append(str(bak_path))
-            if backups:
-                tasks = self._load_tasks()
-                t_ref = next((t for t in tasks if t["id"] == task_id), None)
-                if t_ref is not None and not (t_ref.get("pending_backup_snapshot") or "").strip():
-                    t_ref["pending_backup_snapshot"] = backups[0]
-                    self._save_tasks(tasks)
-            return backups[0] if backups else ""
-
-    def _snapshot_output_artifact(self, artifact_path: str, version_num: int) -> str:
-        """Persist an immutable per-version snapshot of the delivered output artifact."""
-        raw = str(artifact_path or "").strip()
-        if not raw:
-            return ""
-        m_path = Path(raw)
-        if not m_path.exists() or not m_path.is_file():
-            return ""
-        ref_dir = m_path.parent / f".{m_path.stem}.ref"
-        bak_dir = ref_dir if ref_dir.exists() else (m_path.parent / ".history")
-        try:
-            bak_dir.mkdir(parents=True, exist_ok=True)
-            ts = _now().strftime("%Y%m%d_%H%M%S")
-            snap_path = _unique_path(bak_dir, f"ver_v{version_num}_{ts}", m_path.suffix)
-            shutil.copy2(m_path, snap_path)
-            return str(snap_path)
-        except OSError:
-            return ""
-
-    def scan_workspace_tables(self, workspace_dir: str) -> list[dict[str, Any]]:
-        """Scan top-level spreadsheets inside a project directory so user can check & bind multiple tables."""
-        ws = (workspace_dir or "").strip()
-        if not ws:
-            return []
-        root = Path(ws)
-        if not root.exists() or not root.is_dir():
-            return []
-        found: list[dict[str, Any]] = []
-        for item in sorted(root.iterdir(), key=lambda x: x.stat().st_mtime if x.exists() else 0, reverse=True):
-            if not item.is_file():
-                continue
-            if item.name.startswith("~$") or item.name.startswith("."):
-                continue
-            if item.suffix.lower() not in SPREADSHEET_EXTS:
-                continue
-            st = item.stat()
-            found.append({
-                "path": str(item.resolve()),
-                "name": item.name,
-                "size_bytes": st.st_size,
-                "mtime_label": datetime.fromtimestamp(st.st_mtime).astimezone().strftime("%m-%d %H:%M"),
-            })
-        return found
-
-    def list_task_snapshots(self, task_id: str) -> list[dict[str, Any]]:
-        """Scan real `.history/` and `.<stem>.ref/` backup snapshots for task master tables."""
-        with self._lock:
-            task = self.get_task(task_id)
-            if task is None:
-                raise KeyError(f"Task not found: {task_id}")
-            target_tables: list[Path] = []
-            seen_targets: set[str] = set()
-            for tbl in task.get("linked_tables") or []:
-                if tbl.get("path"):
-                    p = Path(str(tbl["path"]))
-                    norm = os.path.normcase(str(p))
-                    if norm not in seen_targets:
-                        seen_targets.add(norm)
-                        target_tables.append(p)
-            if (task.get("master_file") or "").strip():
-                p = Path(str(task["master_file"]))
-                norm = os.path.normcase(str(p))
-                if norm not in seen_targets:
-                    seen_targets.add(norm)
-                    target_tables.append(p)
-
-            snapshots: list[dict[str, Any]] = []
-            seen_snaps: set[str] = set()
-            for tgt in target_tables:
-                if not tgt.parent.exists():
-                    continue
-                candidate_dirs: list[tuple[str, Path]] = [
-                    ("ref", tgt.parent / f".{tgt.stem}.ref"),
-                    ("history", tgt.parent / ".history"),
-                ]
-                for src_kind, sdir in candidate_dirs:
-                    if not sdir.exists() or not sdir.is_dir():
-                        continue
-                    for f in sdir.iterdir():
-                        if not f.is_file() or f.name.startswith("~$"):
-                            continue
-                        if f.suffix.lower() not in SPREADSHEET_EXTS:
-                            continue
-                        f_norm = os.path.normcase(str(f.resolve()))
-                        if f_norm in seen_snaps:
-                            continue
-                        seen_snaps.add(f_norm)
-                        st = f.stat()
-                        dt = datetime.fromtimestamp(st.st_mtime).astimezone()
-                        snapshots.append({
-                            "id": f"snp_{uuid.uuid4().hex[:8]}",
-                            "label": f.name,
-                            "snapshot_path": str(f.resolve()),
-                            "target_path": str(tgt),
-                            "target_name": tgt.name,
-                            "mtime": st.st_mtime,
-                            "created_at": dt.isoformat(timespec="seconds"),
-                            "time_label": dt.strftime("%m-%d %H:%M"),
-                            "size_bytes": st.st_size,
-                            "source": src_kind,
-                        })
-            snapshots.sort(key=lambda x: x["mtime"], reverse=True)
-            return snapshots[:40]
-
-    def rollback_task_snapshot(self, task_id: str, snapshot_path: str, target_path: str) -> dict[str, Any]:
-        """Safely rollback a target table from a historical snapshot, backing up current version first."""
-        snap = self.resolve_allowed_local_path(snapshot_path)
-        if not snap.is_file():
-            raise FileNotFoundError("快照文件不存在")
-        with self._lock:
-            tasks = self._load_tasks()
-            target_task = next((t for t in tasks if t["id"] == task_id), None)
-            if target_task is None:
-                raise KeyError(f"Task not found: {task_id}")
-            tgt_raw = (target_path or "").strip() or str(target_task.get("master_file") or "").strip()
-            if not tgt_raw:
-                raise ValueError("未指定需要恢复的目标表格路径")
-            tgt = Path(tgt_raw).resolve()
-            # Ensure target belongs to this task's registered tables or artifacts
-            allowed_targets: set[str] = set()
-            if target_task.get("master_file"):
-                allowed_targets.add(os.path.normcase(str(Path(target_task["master_file"]).resolve())))
-            for tbl in target_task.get("linked_tables") or []:
-                if tbl.get("path"):
-                    allowed_targets.add(os.path.normcase(str(Path(tbl["path"]).resolve())))
-            for art in target_task.get("artifacts") or []:
-                if art.get("path"):
-                    allowed_targets.add(os.path.normcase(str(Path(art["path"]).resolve())))
-            if os.path.normcase(str(tgt)) not in allowed_targets:
-                raise PermissionError("仅允许回滚当前任务已绑定的主表或产出文件")
-
-            safety_bak = ""
-            if tgt.exists() and tgt.is_file():
-                bak_dir = tgt.parent / ".history"
-                bak_dir.mkdir(parents=True, exist_ok=True)
-                ts = _now().strftime("%Y%m%d_%H%M%S")
-                bak_file = _unique_path(bak_dir, f"backup_before_rollback_{ts}", tgt.suffix)
-                shutil.copy2(tgt, bak_file)
-                safety_bak = str(bak_file)
-
-            tgt.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(snap, tgt)
-            self._append_run_log(
-                target_task,
-                f"已将「{tgt.name}」回滚至快照 {snap.name}"
-                + (f"（回滚前当前版本已自动备份至 {Path(safety_bak).name}）" if safety_bak else ""),
-                level="info",
-            )
-            target_task["updated_at"] = _now_iso()
-            self._save_tasks(tasks)
-            return {
-                "restored_path": str(tgt),
-                "snapshot_used": str(snap),
-                "safety_backup": safety_bak,
-            }
-
-    def build_quick_prompt(
-        self,
-        task_id: str,
-        extra_resolution_note: str = "",
-        attach_quick_doorbell: bool = True,
-    ) -> str:
-        """Ultra-clean prompt for one-off AI tasks routed to the fixed quick-runner session with strict context isolation."""
-        with self._lock:
-            task = self.get_task(task_id)
-            if task is None:
-                raise KeyError(f"Task not found: {task_id}")
-
-            timeline = task.get("timeline") or []
-            pending_nodes = [n for n in timeline if not n.get("merged")]
-            merged_nodes = [n for n in timeline if n.get("merged")]
-            artifacts = [
-                a for a in (task.get("artifacts") or [])
-                if str((a or {}).get("path") or "").strip()
-            ]
-            prior_summary = (task.get("ai_summary") or "").strip()
-            is_refinement = bool(pending_nodes) and (
-                bool(task.get("versions")) or bool(artifacts) or bool(prior_summary)
-            )
-
-            lines: list[str] = []
-            if is_refinement:
-                req_lines: list[str] = []
-                seen_req: set[str] = set()
-                new_files: list[tuple[str, str]] = []
-                for n in pending_nodes:
-                    if n.get("kind") == "file":
-                        p_str = str(n.get("path") or "").strip()
-                        note_str = str(n.get("note") or "").strip()
-                        if p_str:
-                            new_files.append((p_str, note_str))
-                        if note_str:
-                            cleaned = re.sub(r"^微调要求[:：]\s*", "", note_str).strip()
-                            if cleaned and cleaned not in seen_req:
-                                seen_req.add(cleaned)
-                                req_lines.append(cleaned)
-                    else:
-                        txt = str(n.get("text") or "").strip()
-                        cleaned = re.sub(r"^微调要求[:：]\s*", "", txt).strip()
-                        if cleaned and cleaned not in seen_req:
-                            seen_req.add(cleaned)
-                            req_lines.append(cleaned)
-
-                lines.extend([
-                    "[独立微调任务 · 与本会话此前处理的其他问题无任何项目关联，请直接基于下方已有产物按本轮要求完成修改]",
-                    "",
-                ])
-                req_joined = "\n".join(req_lines).strip()
-                if req_joined:
-                    lines.append(f"本轮修改要求：\n{req_joined}")
-                elif extra_resolution_note:
-                    lines.append(f"本轮修改要求：\n{extra_resolution_note.strip()}")
-                else:
-                    lines.append("本轮修改要求：请结合本轮附件或当前产物检查并完善输出。")
-
-                if extra_resolution_note and req_joined:
-                    lines.extend(["", f"补充说明：{extra_resolution_note}"])
-
-                if artifacts:
-                    lines.extend(["", "待修改文件（上一轮成品，请直接读取并在此基础上修改更新）："])
-                    art_paths_norm: set[str] = set()
-                    for art in artifacts:
-                        ap = str(art.get("path") or "").strip()
-                        art_paths_norm.add(os.path.normcase(ap))
-                        lines.append(f"- `{ap}`")
-
-                    new_paths_norm = {os.path.normcase(p) for p, _ in new_files}
-                    ref_files: list[str] = []
-                    seen_refs: set[str] = set()
-                    for mn in merged_nodes:
-                        if mn.get("kind") == "file":
-                            rp = str(mn.get("path") or "").strip()
-                            rp_norm = os.path.normcase(rp) if rp else ""
-                            if rp and rp_norm not in art_paths_norm and rp_norm not in new_paths_norm and rp_norm not in seen_refs:
-                                seen_refs.add(rp_norm)
-                                ref_files.append(rp)
-                    if ref_files:
-                        lines.extend(["", "原始参考文件（如需回查原始素材可读取）："])
-                        for rp in ref_files:
-                            lines.append(f"- `{rp}`")
-                elif prior_summary:
-                    lines.extend([
-                        "",
-                        "上一轮结果内容（请直接在此基础上修改，无需重做无关部分）：",
-                        prior_summary,
-                    ])
-
-                if new_files:
-                    lines.extend(["", "本轮新增附件："])
-                    for p_str, note_str in new_files:
-                        cleaned_n = re.sub(r"^微调要求[:：]\s*", "", note_str).strip() if note_str else ""
-                        suffix = f"（{cleaned_n}）" if (cleaned_n and cleaned_n not in req_joined) else ""
-                        lines.append(f"- `{p_str}`{suffix}")
-
-                if task.get("file_route") == "inplace":
-                    lines.extend(["", "文件路线：原地处理（已勾选保留备份，可直接就地更新目标文件）"])
-                elif artifacts or new_files:
-                    out_dir = self.inbox_dir / task["id"] / "输出"
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    lines.extend(["", f"文件路线：如需另存新副本可写入 `{out_dir}`；若上轮成品本就是输出目录或桌面生成件，可直接更新或保存新版本。"])
-            else:
-                req_lines = []
-                seen_req = set()
-                file_items: list[tuple[str, str]] = []
-
-                for n in timeline:
-                    if n.get("kind") == "file":
-                        p_str = str(n.get("path") or "").strip()
-                        note_str = str(n.get("note") or "").strip()
-                        if p_str:
-                            file_items.append((p_str, note_str))
-                        if note_str and note_str not in seen_req:
-                            seen_req.add(note_str)
-                            req_lines.append(note_str)
-                    else:
-                        txt = str(n.get("text") or "").strip()
-                        if txt and txt not in seen_req:
-                            seen_req.add(txt)
-                            req_lines.append(txt)
-
-                lines.extend([
-                    "[独立一次性任务 · 与本会话此前处理的其他问题无任何项目关联，请忽略上文、仅按下方要求直接完成]",
-                    "",
-                ])
-                title_str = (task.get("title") or "").strip()
-                req_joined = "\n".join(req_lines).strip()
-                first_orig_stem = ""
-                for n in timeline:
-                    if n.get("kind") == "file" and n.get("orig_name"):
-                        first_orig_stem = Path(str(n["orig_name"])).stem
-                        break
-
-                if req_joined:
-                    if (
-                        title_str
-                        and title_str not in req_joined
-                        and not (first_orig_stem and title_str in first_orig_stem)
-                    ):
-                        lines.append(title_str)
-                    lines.append(req_joined)
-                elif title_str:
-                    lines.append(title_str)
-
-                if extra_resolution_note:
-                    lines.extend(["", f"补充说明：{extra_resolution_note}"])
-
-                if task.get("file_route") == "inplace":
-                    lines.extend(["", "文件路线：原地处理（已勾选保留备份，可直接就地更新输入文件）"])
-                elif file_items:
-                    out_dir = self.inbox_dir / task["id"] / "输出"
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    lines.extend(["", f"文件路线：副本隔离（严禁破坏原文件，成品请输出到 `{out_dir}` 或桌面指定位置）"])
-
-                if file_items:
-                    lines.append("")
-                    lines.append("文件：")
-                    distinct_notes = {note for _, note in file_items if note}
-                    show_per_file_note = len(distinct_notes) > 1 or (len(distinct_notes) == 1 and not req_joined)
-                    for p_str, note_str in file_items:
-                        suffix = f"（{note_str}）" if (show_per_file_note and note_str) else ""
-                        lines.append(f"- `{p_str}`{suffix}")
-
-            lines.extend([
-                "",
-                f"回写：完成后调用 `submit_task_for_review(task_id=\"{task['id']}\", summary=\"简明结果\", artifact_paths=[产出文件绝对路径])`。",
-            ])
-            if attach_quick_doorbell:
-                cmd = self.doorbell_launch_command(QUICK_RUNNER_ID)
-                lines.append(
-                    f"续挂快办门铃（完成后原地后台运行，`WaitMsBeforeAsync=500`, `IsDaemon=true`，严禁设置 `NotificationTimeoutSeconds`，不新开会话）：`{cmd}`"
-                )
-            return "\n".join(lines).strip()
-
-    def build_dispatch_prompt(
-        self,
-        task_id: str,
-        extra_resolution_note: str = "",
-        attach_doorbell_loop: bool = True,
-    ) -> str:
-        with self._lock:
-            task = self.get_task(task_id)
-            if task is None:
-                raise KeyError(f"Task not found: {task_id}")
-            if self.classify_task_mode(task) == "quick":
-                return self.build_quick_prompt(
-                    task_id,
-                    extra_resolution_note=extra_resolution_note,
-                    attach_quick_doorbell=attach_doorbell_loop,
-                )
-            bak_path = self.backup_master_file(task_id)
-            pb = self.get_playbook(task["playbook_id"]) if task.get("playbook_id") else None
-
-            pending_nodes = [n for n in task["timeline"] if not n.get("merged")]
-            merged_nodes = [n for n in task["timeline"] if n.get("merged")]
-
-            def fmt_node(n: dict[str, Any]) -> str:
-                if n["kind"] == "file":
-                    dept_tag = f"{n['dept']} | " if n.get("dept") else ""
-                    cnt_tag = f"{n['row_count']}行 | " if n.get("row_count") else ""
-                    note_tag = f" —— {n['note']}" if n.get("note") else ""
-                    return f"- [{n['created_at']}] `{n['path']}` ({dept_tag}{cnt_tag}原名:{n.get('orig_name','')}){note_tag}"
-                return f"- [{n['created_at']}] 补充说明：{n.get('text','')}"
-
-            def fmt_merged_brief(n: dict[str, Any]) -> str:
-                if n["kind"] == "file":
-                    cnt = f"({n['row_count']}行)" if n.get("row_count") else ""
-                    return f"- [{n['time_label']}] {n['name']}{cnt}"
-                return f"- [{n['time_label']}] {n.get('text','')}"
-
-            pending_text = "\n".join(fmt_node(n) for n in pending_nodes) or "- （无新增节点）"
-            merged_text = "\n".join(fmt_merged_brief(n) for n in merged_nodes[-10:])
-
-            if pb:
-                lines = [
-                    f"[任务类型：经验继承] {task['title']} (`task_id`: `{task['id']}`)",
-                    f"关联经验：`{pb['name']}`（先调用 `get_playbook(\"{pb['id']}\")` 按既有规范执行）",
-                ]
-            else:
-                lines = [
-                    f"[任务类型：表单持续汇总] {task['title']} (`task_id`: `{task['id']}`)",
-                ]
-
-            if task.get("workspace_dir"):
-                lines.append(f"工作目录：`{task['workspace_dir']}`")
-            linked = task.get("linked_tables") or []
-            masters = [t["path"] for t in linked if t.get("role") == "master" and t.get("path")]
-            refs = [
-                (t["path"], str(t.get("usage") or "").strip())
-                for t in linked
-                if t.get("role") == "reference" and t.get("path")
-            ]
-            if masters:
-                if len(masters) == 1:
-                    lines.append(f"唯一主表：`{masters[0]}`")
-                else:
-                    lines.append("关联主表（需维护更新）：")
-                    for mp in masters:
-                        lines.append(f"  - `{mp}`")
-            elif task.get("master_file"):
-                lines.append(f"唯一主表：`{task['master_file']}`")
-            if refs:
-                lines.append("关联参考表（只读底稿）：")
-                for rp, r_usage in refs:
-                    usage_part = f" —— 用途：{r_usage}" if r_usage else ""
-                    lines.append(f"  - `{rp}`{usage_part}")
-            if bak_path:
-                lines.append(f"自动备份：`{bak_path}`")
-            if extra_resolution_note:
-                lines.extend(["", f"冲突确认决议：{extra_resolution_note}"])
-
-            lines.extend(["", "本次新增：", pending_text])
-            if merged_text:
-                lines.extend(["", "已合并记录：", merged_text])
-
-            lines.extend([
-                "",
-                f"回写：调用 `submit_task_for_review(task_id=\"{task['id']}\", summary=\"...\", stats_delta=\"+增/-减 · 共N人（纯信息修改填 ±0 · 共N人；若为延续解决上一轮冲突，请保留本轮合并净增减人数）\", artifact_paths=[...], conflicts=[...])`。",
-                "异常/冲突规范：如有异议或需人工拍板，conflicts 每项建议填写 `desc`、`option_a`/`option_b` 及 `target_name`/`dept`/`meta`/`affected_count`，处理口径严格选用固定短词：`核减`（总表有但新表缺失确认删除）、`保留`、`覆盖`、`重复跳过`、`残缺跳过`。",
-            ])
-            if attach_doorbell_loop:
-                cmd = self.doorbell_launch_command(task["id"])
-                lines.extend([
-                    f"续挂门铃（完成后原地运行，`WaitMsBeforeAsync=500`, `IsDaemon=true`，禁止设置 `NotificationTimeoutSeconds`）：`{cmd}`",
-                ])
-            return "\n".join(lines)
-
-    def build_connect_doorbell_prompt(self, task_id: str, also_run: bool = False) -> str:
-        with self._lock:
-            task = self.get_task(task_id)
-            if task is None:
-                raise KeyError(f"Task not found: {task_id}")
-            if self.classify_task_mode(task) == "quick":
-                if also_run:
-                    return self.build_quick_prompt(task_id, attach_quick_doorbell=True)
-                return self.build_connect_quick_runner_prompt()
-            if also_run:
-                return self.build_dispatch_prompt(task_id, attach_doorbell_loop=True)
-            cmd = self.doorbell_launch_command(task_id)
-            lines = [
-                f"请将当前会话绑定为「zywoo工作节点」任务【{task['title']}】(`{task_id}`) 的专属固定执行会话：",
-                "",
-                "请立即调用 `run_command` 在后台启动以下零 Token 本地门铃守护脚本（参数：`WaitMsBeforeAsync=500`, `IsDaemon=true`，禁止设置 `NotificationTimeoutSeconds`），并用一句话确认已在线待命后直接结束本回合：",
-                f"`{cmd}`",
-                "",
-                "此后用户在全屏或任意界面点击汇总/执行时，门铃会自动唤醒本会话原地处理，无需重新读取全部背景。",
-            ]
-            return "\n".join(lines)
-
-    def ring_doorbell(self, task_id: str, extra_resolution_note: str = "") -> dict[str, Any]:
-        """Write trigger file to wake the dedicated session watching via doorbell.py."""
-        with self._lock:
-            task = self.get_task(task_id)
-            if task is None:
-                raise KeyError(f"Task not found: {task_id}")
-            db = self.get_doorbell_status(task_id)
-            if not db["online"]:
-                raise RuntimeError("专属会话门铃当前离线，请在对应项目会话中先点一次门铃接入。")
-            prompt = self.build_dispatch_prompt(
-                task_id,
-                extra_resolution_note=extra_resolution_note,
-                attach_doorbell_loop=True,
-            )
-            trig_path = self.triggers_dir / f"{task_id}.json"
-            _atomic_write_json(
-                trig_path,
-                {
-                    "trigger_id": f"trg_{uuid.uuid4().hex[:8]}",
-                    "task_id": task_id,
-                    "created_at": _now_iso(),
-                    "prompt": prompt,
-                },
-            )
-            return self.mark_task_running(task_id)
-
-    def build_connect_quick_runner_prompt(self) -> str:
-        cmd = self.doorbell_launch_command(QUICK_RUNNER_ID)
-        return "\n".join([
-            "请将当前会话设为「zywoo工作节点」的【日常快办通用会话】（统一处理各类零散、一次性的随机问题，不绑定某一个固定项目，也不必反复新开会话）。",
-            "",
-            "【核心原则 · 严格上下文隔离】",
-            "此后门铃每次唤醒发来的任务彼此之间可能毫无关联。每次收到新任务时，请完全忽略此前处理过的历史任务上下文，仅按当次消息里的原话与文件路径独立完成交付、回写工作节点，然后原地续挂同一门铃继续 0 Token 待命。",
-            "",
-            "请立即调用 `run_command` 在后台启动以下零 Token 通用快办门铃守护脚本（`WaitMsBeforeAsync=500`, `IsDaemon=true`，禁止设置 `NotificationTimeoutSeconds`），用一句话确认已就绪后直接结束本回合：",
-            f"`{cmd}`",
-        ])
-
-    def ring_quick_runner(self, task_id: str) -> dict[str, Any]:
-        """Dispatch a one-off task directly to the fixed quick-runner session, rotating cleanly every N unique cards."""
-        with self._lock:
-            task = self.get_task(task_id)
-            if task is None:
-                raise KeyError(f"Task not found: {task_id}")
-            db = self.get_doorbell_status(QUICK_RUNNER_ID)
-            if not db["online"]:
-                raise RuntimeError("日常快办通用会话当前离线，请先在该会话点一次「接入快办会话」待命。")
-
-            st = self._load_quick_runner_state()
-            db_cid = str(db.get("conversation_id") or "").strip()
-            st_cid = str(st.get("conversation_id") or "").strip()
-            if db_cid and st_cid != db_cid:
-                st["conversation_id"] = db_cid
-                st["handled_task_ids"] = []
-
-            handled = [str(x) for x in (st.get("handled_task_ids") or []) if x]
-            max_tasks = max(1, int(st.get("max_tasks_per_session") or QUICK_RUNNER_MAX_TASKS_PER_SESSION))
-
-            if task_id in handled:
-                # Follow-up/refinement on an existing card in this shift -> keep in same conversation
-                rotate_session = False
-                if db_cid and not st_cid:
-                    st["conversation_id"] = db_cid
-                    self._save_quick_runner_state(st)
-            elif len(handled) >= max_tasks:
-                # Shift reached max unique cards -> hand off the new card cleanly to a fresh 0-token session
-                rotate_session = True
-            else:
-                rotate_session = False
-                handled.append(task_id)
-                st["handled_task_ids"] = handled
-                if db_cid:
-                    st["conversation_id"] = db_cid
-                self._save_quick_runner_state(st)
-
-            quick_prompt = self.build_quick_prompt(task_id, attach_quick_doorbell=True)
-            trig_path = self.triggers_dir / f"{QUICK_RUNNER_ID}.json"
-            _atomic_write_json(
-                trig_path,
-                {
-                    "trigger_id": f"trg_{uuid.uuid4().hex[:8]}",
-                    "task_id": QUICK_RUNNER_ID,
-                    "target_task_id": task_id,
-                    "rotate_session": rotate_session,
-                    "session_title": "AI一次性任务专用会话",
-                    "max_tasks_per_session": max_tasks,
-                    "created_at": _now_iso(),
-                    "prompt": quick_prompt,
-                },
-            )
-            return self.mark_task_running(task_id)
-
-    def mark_task_running(
-        self,
-        task_id: str,
-        conversation_id: str | None = None,
-        session_label: str = "",
-    ) -> dict[str, Any]:
-        with self._lock:
-            tasks = self._load_tasks()
-            target = next((t for t in tasks if t["id"] == task_id), None)
-            if target is None:
-                raise KeyError(f"Task not found: {task_id}")
-            now = _now_iso()
-            target["status"] = "running"
-            if not target.get("running_started_at"):
-                target["running_started_at"] = now
-            if conversation_id:
-                target["conversation_id"] = conversation_id
-            if session_label.strip():
-                target["session_label"] = session_label.strip()
-            target["updated_at"] = now
-            self._save_tasks(tasks)
-            return target
-
-    def set_task_gemini_runtime(
-        self,
-        task_id: str,
-        *,
-        pid: int | None = None,
-        clear_pid: bool = False,
-        session_id: str | None = None,
-        log: str | None = None,
-        engine: str | None = None,
-        status: str | None = None,
-    ) -> dict[str, Any]:
-        with self._lock:
-            tasks = self._load_tasks()
-            target = next((t for t in tasks if t["id"] == task_id), None)
-            if target is None:
-                raise KeyError(f"Task not found: {task_id}")
-            now = _now_iso()
-            if clear_pid:
-                target["runner_pid"] = None
-            elif pid is not None:
-                target["runner_pid"] = int(pid)
-            if session_id is not None and session_id.strip():
-                target["gemini_session_id"] = session_id.strip()
-            if log is not None:
-                target["runner_log"] = log.strip()
-            if engine is not None:
-                target["runner_engine"] = engine.strip()
-            if status in VALID_STATUSES:
-                target["status"] = status
-                if status == "running":
-                    if not target.get("running_started_at"):
-                        target["running_started_at"] = now
-                else:
-                    target["running_started_at"] = None
-            target["updated_at"] = now
-            self._save_tasks(tasks)
-            return target
-
-    def cancel_task_running(self, task_id: str) -> dict[str, Any]:
-        with self._lock:
-            tasks = self._load_tasks()
-            target = next((t for t in tasks if t["id"] == task_id), None)
-            if target is None:
-                raise KeyError(f"Task not found: {task_id}")
-            pid = target.get("runner_pid")
-            if pid:
-                try:
-                    if sys.platform == "win32":
-                        subprocess.run(
-                            ["taskkill", "/PID", str(int(pid)), "/T", "/F"],
-                            capture_output=True,
-                            timeout=5,
-                        )
-                    else:
-                        os.kill(int(pid), 15)
-                except Exception:
-                    pass
-                target["runner_pid"] = None
-            trig_path = self.triggers_dir / f"{task_id}.json"
-            try:
-                trig_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            target["running_started_at"] = None
-            if target["status"] == "running":
-                target["status"] = "review" if (target.get("ai_summary") or target.get("conflicts")) else "todo"
-            self._append_run_log(target, "已手动中止本次 AI 处理", level="warn")
-            target["updated_at"] = _now_iso()
-            self._save_tasks(tasks)
-            return target
 
     def submit_task_for_review(
         self,
@@ -3975,7 +2086,7 @@ class WorkdeskStorage:
         conflicts: list[dict[str, str]] | None = None,
         conversation_id: str | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._tasks_lock():
             tasks = self._load_tasks()
             target = next((t for t in tasks if t["id"] == task_id), None)
             if target is None:
@@ -4192,6 +2303,8 @@ class WorkdeskStorage:
             target["artifacts"] = artifacts
             target["conflicts"] = norm_conflicts
             target["status"] = "review"
+            target["pending_resolutions"] = []
+            target["dispatch_ack"] = ""
             target["running_started_at"] = None
             target["runner_pid"] = None
             if conversation_id:
@@ -4199,71 +2312,6 @@ class WorkdeskStorage:
             target["updated_at"] = now_iso
             self._save_tasks(tasks)
             return target
-
-    def resolve_conflicts(self, task_id: str, resolutions: list[dict[str, str]]) -> tuple[dict[str, Any], str]:
-        """Record user choices for conflicts and generate a concise follow-up instruction."""
-        with self._lock:
-            tasks = self._load_tasks()
-            target = next((t for t in tasks if t["id"] == task_id), None)
-            if target is None:
-                raise KeyError(f"Task not found: {task_id}")
-
-            choice_map = {str(r.get("id") or ""): str(r.get("choice") or "") for r in resolutions}
-            resolved_lines: list[str] = []
-            remaining: list[dict[str, str]] = []
-            now_iso = _now_iso()
-
-            versions = target.get("versions") or []
-            target_ver = next((v for v in reversed(versions) if v.get("status") == "pending_conflict"), None)
-            if target_ver is None and versions:
-                target_ver = versions[-1]
-
-            for c in target.get("conflicts") or []:
-                chosen = choice_map.get(c["id"], "").strip()
-                if chosen:
-                    resolved_lines.append(f"- 针对「{c['desc']}」→ 用户决定：【{chosen}】")
-                    target["resolved_conflicts"].append({
-                        "desc": c["desc"],
-                        "choice": chosen,
-                        "resolved_at": now_iso,
-                    })
-                    if target_ver is not None:
-                        v_cfs = target_ver.setdefault("conflicts", [])
-                        hit = next(
-                            (vc for vc in v_cfs if (c.get("id") and vc.get("id") == c["id"]) or vc.get("desc") == c["desc"]),
-                            None,
-                        )
-                        tag_val = _infer_conflict_action_tag(chosen, c["desc"])
-                        cnt_val = _infer_affected_count(c["desc"], str(c.get("target_name") or ""))
-                        if hit is not None:
-                            hit["choice"] = chosen
-                            hit["resolved_at"] = now_iso
-                            if not str(hit.get("action_tag") or "").strip() and tag_val:
-                                hit["action_tag"] = tag_val
-                            if int(hit.get("affected_count") or 0) <= 0:
-                                hit["affected_count"] = cnt_val
-                        else:
-                            new_vc: dict[str, Any] = {
-                                "id": c.get("id", ""),
-                                "desc": c["desc"],
-                                "choice": chosen,
-                                "resolved_at": now_iso,
-                            }
-                            if tag_val:
-                                new_vc["action_tag"] = tag_val
-                            if cnt_val > 0:
-                                new_vc["affected_count"] = cnt_val
-                            for opt_k in ("target_name", "dept", "meta"):
-                                if c.get(opt_k):
-                                    new_vc[opt_k] = c[opt_k]
-                            v_cfs.append(new_vc)
-                else:
-                    remaining.append(c)
-
-            target["conflicts"] = remaining
-            target["updated_at"] = now_iso
-            self._save_tasks(tasks)
-            return target, "\n".join(resolved_lines)
 
     def resolve_allowed_local_path(self, raw_path: str) -> Path:
         """Validate that raw_path points to an existing file/dir registered inside Workdesk."""
@@ -4278,7 +2326,7 @@ class WorkdeskStorage:
         allowed_roots: list[Path] = [self.data_dir.resolve()]
         allowed_files: set[str] = set()
 
-        with self._lock:
+        with self._tasks_lock():
             tasks = self._load_tasks()
             playbooks = self.list_playbooks()
 
@@ -4336,176 +2384,3 @@ class WorkdeskStorage:
             except ValueError:
                 continue
         raise PermissionError("仅允许打开工作节点内已登记的本地文件或目录")
-
-    def build_gemini_prompt(
-        self,
-        task_id: str,
-        extra_resolution_note: str = "",
-        is_resume: bool = False,
-    ) -> str:
-        """Build clean, self-contained execution prompt for Gemini CLI across all 3 task modes."""
-        with self._lock:
-            task = self.get_task(task_id)
-            if task is None:
-                raise KeyError(f"Task not found: {task_id}")
-
-            mode = self.classify_task_mode(task)
-            pb = self.get_playbook(task["playbook_id"]) if task.get("playbook_id") else None
-            out_dir = self.inbox_dir / task_id / "输出"
-            out_dir.mkdir(parents=True, exist_ok=True)
-
-            deliver_lines = [
-                "",
-                "【交付与回写规范（务必严格遵守）】",
-                f"1. 如当前环境已挂载 `workdesk` MCP 工具，可直接调用 `submit_task_for_review(task_id=\"{task_id}\", summary=\"简明成果摘要\", stats_delta=\"+增/-减 · 共N人（纯信息修改写 ±0 · 共N人）\", artifact_paths=[\"最终产出文件绝对路径\"], conflicts=[])` 回写；",
-                "2. 此外，请务必在最终回复末尾输出一行标准 JSON 结果块（供工作台自动采集成果）：",
-                "WORKDESK_RESULT_JSON_START",
-                '{"summary": "一句话简明成果说明", "stats_delta": "+增/-减 · 共N人", "artifact_paths": ["最终输出文件的绝对路径"], "conflicts": []}',
-                "WORKDESK_RESULT_JSON_END",
-                "注意：`artifact_paths` 只放真正交付给用户的主结果文件路径；若报出 `conflicts`（可选带 target_name/dept/meta/affected_count/action_tag），请严格统一使用以下固定短词口径：`核减`（总表有但新表缺失确认删除）、`保留`、`覆盖`、`重复跳过`、`残缺跳过`。",
-            ]
-
-            # Mode 1: AI one-off task (quick)
-            if mode == "quick":
-                req_lines: list[str] = []
-                seen_req: set[str] = set()
-                file_items: list[tuple[str, str]] = []
-                for n in task.get("timeline") or []:
-                    if n.get("kind") == "file":
-                        p_str = str(n.get("path") or "").strip()
-                        note_str = str(n.get("note") or "").strip()
-                        if p_str:
-                            file_items.append((p_str, note_str))
-                        if note_str and note_str not in seen_req:
-                            seen_req.add(note_str)
-                            req_lines.append(note_str)
-                    else:
-                        txt = str(n.get("text") or "").strip()
-                        if txt and txt not in seen_req:
-                            seen_req.add(txt)
-                            req_lines.append(txt)
-
-                lines = [
-                    "请独立完成以下文档/表格处理任务（严格遵循原表结构、样式与公式，写后回读校验确保无错误值）：",
-                    "",
-                    f"任务名称：{task['title']}",
-                ]
-                if req_lines:
-                    lines.extend(["", "具体要求：", "\n".join(req_lines)])
-                if extra_resolution_note:
-                    lines.extend(["", f"补充说明：{extra_resolution_note}"])
-                if file_items:
-                    lines.extend(["", "输入文件（严禁直接覆盖原始输入文件，请将成品写入下方输出目录）："])
-                    distinct_notes = {note for _, note in file_items if note}
-                    show_note = len(distinct_notes) > 1 or (len(distinct_notes) == 1 and not req_lines)
-                    for p_str, n_str in file_items:
-                        suffix = f"（{n_str}）" if (show_note and n_str) else ""
-                        lines.append(f"- `{p_str}`{suffix}")
-                lines.extend(["", f"指定输出目录：`{out_dir}`"])
-                lines.extend(deliver_lines)
-                return "\n".join(lines).strip()
-
-            # Mode 2 & 3: Dedicated tasks (session inheritance or playbook inheritance)
-            bak_path = self.backup_master_file(task_id)
-            linked = task.get("linked_tables") or []
-            refs = [
-                (t["path"], str(t.get("usage") or "").strip())
-                for t in linked
-                if t.get("role") == "reference" and t.get("path")
-            ]
-            pending_nodes = [n for n in task.get("timeline") or [] if not n.get("merged")]
-            merged_nodes = [n for n in task.get("timeline") or [] if n.get("merged")]
-
-            def _fmt_node(n: dict[str, Any]) -> str:
-                if n.get("kind") == "file":
-                    dept_tag = f"{n['dept']} | " if n.get("dept") else ""
-                    cnt_tag = f"{n['row_count']}行 | " if n.get("row_count") else ""
-                    note_tag = f" —— {n['note']}" if n.get("note") else ""
-                    return f"- [{n.get('created_at', '')}] `{n.get('path', '')}` ({dept_tag}{cnt_tag}原名:{n.get('orig_name', '')}){note_tag}"
-                return f"- [{n.get('created_at', '')}] 说明：{n.get('text', '')}"
-
-            pending_text = "\n".join(_fmt_node(n) for n in pending_nodes) or "- （无新增未合并节点，请按用户最新要求核验或执行）"
-
-            # Mode 3: Experience / Playbook inheritance
-            if pb:
-                ws_or_out = (task.get("workspace_dir") or "").strip() or str(out_dir)
-                lines = [
-                    f"[任务类型：经验继承 · {pb['name']}] {task['title']} (`task_id`: `{task_id}`)",
-                    f"工作/输出目录：`{ws_or_out}`",
-                ]
-                if pb.get("template_path"):
-                    lines.append(f"复用母版/参考路径：`{pb['template_path']}`")
-                if task.get("master_file"):
-                    lines.append(f"当前主表：`{task['master_file']}`")
-                if refs:
-                    lines.append("关联参考表（只读底稿）：")
-                    for rp, r_usage in refs:
-                        usage_part = f" —— 用途：{r_usage}" if r_usage else ""
-                        lines.append(f"  - `{rp}`{usage_part}")
-                if bak_path:
-                    lines.append(f"自动备份：`{bak_path}`")
-                lines.extend([
-                    "",
-                    "【红线保护（必须逐条严守）】",
-                    pb.get("guardrail") or "严禁修改母版原件与既有公式结构。",
-                    "",
-                    "【标准操作步骤】",
-                ])
-                for idx, st_txt in enumerate(pb.get("steps") or [], start=1):
-                    lines.append(f"{idx}. {st_txt}")
-                lines.extend([
-                    "",
-                    "【核对与验收标准】",
-                    pb.get("verify_spec") or "回读验证无公式报错并汇报核心汇总指标。",
-                    "",
-                    "【本次输入与增量节点】",
-                    pending_text,
-                ])
-                if extra_resolution_note:
-                    lines.extend(["", f"【冲突/补充决议】\n{extra_resolution_note}"])
-                lines.extend(deliver_lines)
-                return "\n".join(lines).strip()
-
-            # Mode 2: Dedicated持续汇总 (会话继承)
-            merged_brief = "\n".join(
-                (
-                    f"- [{n.get('time_label', '')}] {n.get('name', '')}"
-                    if n.get("kind") == "file"
-                    else f"- [{n.get('time_label', '')}] {n.get('text', '')}"
-                )
-                for n in merged_nodes[-10:]
-            )
-
-            if is_resume:
-                lines = [
-                    f"[延续前序会话 · 原位增量汇总] {task['title']} (`task_id`: `{task_id}`)",
-                    "请直接延续我们之前的上下文与主表格式，按本次新增投递与时间轴从早到晚原位增量处理（严禁覆盖既有手改格与公式、同部门换版做差量对比不重复累加、手改冲突保留主表值并写入 conflicts）：",
-                ]
-            else:
-                lines = [
-                    f"[任务类型：表单持续汇总（会话继承）] {task['title']} (`task_id`: `{task_id}`)",
-                    "",
-                    "【核心红线】",
-                    "1. 单主表原位增量保护：以磁盘最新主表为唯一基准（保留用户手工修改值、公式、样式），严禁推倒重做或生成多个带版本号总表；",
-                    "2. 按时间轴严格差量合并：按投递时间戳从早到晚处理；同部门新分表须与主表既有记录做人员集合差量对比（新增/补全/核减存疑排查），严禁重复追加已有人员；较晚的文字说明优先级高于早期表格；",
-                    "3. 手改冲突与核减异议：遇到新表与主表手改不一致或存疑删减时，先保留主表原值，并把异议写入 `conflicts`（包含 `desc`、`option_a`: \"保留手改\"、`option_b`: \"改用新表\"）。",
-                ]
-
-            if task.get("workspace_dir"):
-                lines.append(f"工作目录：`{task['workspace_dir']}`")
-            if task.get("master_file"):
-                lines.append(f"唯一主表：`{task['master_file']}`")
-            if refs:
-                lines.append("关联参考表（只读底稿）：")
-                for rp, r_usage in refs:
-                    usage_part = f" —— 用途：{r_usage}" if r_usage else ""
-                    lines.append(f"  - `{rp}`{usage_part}")
-            if bak_path:
-                lines.append(f"本次操作前自动备份：`{bak_path}`")
-            if extra_resolution_note:
-                lines.extend(["", f"【用户已确认的冲突决议（请按此改表落地）】\n{extra_resolution_note}"])
-            lines.extend(["", "【本次新增待处理节点】", pending_text])
-            if merged_brief and not is_resume:
-                lines.extend(["", "【历史已合并记录（供差量对照）】", merged_brief])
-            lines.extend(deliver_lines)
-            return "\n".join(lines).strip()

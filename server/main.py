@@ -172,7 +172,7 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
     )
     def start_task_run(task_id: str, session_label: str = "") -> str:
         try:
-            task = storage.mark_task_running(task_id=task_id, session_label=session_label)
+            task = storage.mark_task_running(task_id=task_id, session_label=session_label, ack=True)
             return json.dumps({"running": task}, ensure_ascii=False, indent=2)
         except KeyError as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)

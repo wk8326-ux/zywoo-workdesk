@@ -1,0 +1,146 @@
+"""Unit tests for zywoo-workdesk modular storage, Outbox queue, HITL persistence & locks."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+SERVER_DIR = Path(__file__).resolve().parent.parent / "server"
+if str(SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVER_DIR))
+
+import doorbell  # noqa: E402
+from dispatch.agy_adapter import QUICK_RUNNER_ID, enqueue_trigger  # noqa: E402
+from storage import WorkdeskStorage  # noqa: E402
+from store.file_lock import _atomic_write_json  # noqa: E402
+
+
+class WorkdeskCoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self.tmp.name) / "data"
+        self.storage = WorkdeskStorage(self.data_dir)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _make_online_doorbell(self, task_id: str, conv_id: str = "conv_1") -> None:
+        _atomic_write_json(
+            self.storage.doorbells_dir / f"{task_id}.json",
+            {
+                "task_id": task_id,
+                "instance_id": "inst_test",
+                "pid": 99999,
+                "conversation_id": conv_id,
+                "heartbeat_at": "2026-12-08T05:00:00+08:00",
+                "heartbeat_ts": time.time(),
+            },
+        )
+
+    def test_outbox_fifo_no_overwrite_and_doorbell_pop(self) -> None:
+        t = self.storage.create_task(title="测试项目", workspace_dir=str(self.tmp.name))
+        tid = t["id"]
+        self._make_online_doorbell(tid)
+
+        r1 = self.storage.ring_doorbell(tid, extra_resolution_note="第一条")
+        self.assertEqual(r1["status"], "running")
+        self.assertEqual(r1["dispatch_ack"], "queued")
+
+        time.sleep(0.01)
+        self.storage.ring_doorbell(tid, extra_resolution_note="第二条")
+
+        p1 = doorbell._pop_next_trigger(self.storage.triggers_dir, tid)
+        p2 = doorbell._pop_next_trigger(self.storage.triggers_dir, tid)
+        p3 = doorbell._pop_next_trigger(self.storage.triggers_dir, tid)
+        self.assertIsNotNone(p1)
+        self.assertIsNotNone(p2)
+        self.assertIsNone(p3)
+        self.assertIn("第一条", p1["prompt"])
+        self.assertIn("第二条", p2["prompt"])
+
+    def test_quick_runner_cancel_recalls_queued_trigger_and_batch_count(self) -> None:
+        t1 = self.storage.create_task(title="快办一", note="整理一下", force_quick=True)
+        t2 = self.storage.create_task(title="快办二", note="再整理一下", force_quick=True)
+        self._make_online_doorbell(QUICK_RUNNER_ID, conv_id="conv_quick")
+
+        self.storage.ring_quick_runner(t1["id"])
+        self.storage.ring_quick_runner(t2["id"])
+        info_before = self.storage.get_quick_runner_batch_info()
+        self.assertEqual(info_before["handled_count"], 2)
+
+        # Cancel t2 before doorbell consumes it
+        cancelled = self.storage.cancel_task_running(t2["id"])
+        self.assertEqual(cancelled["status"], "todo")
+        self.assertEqual(cancelled["dispatch_ack"], "")
+
+        info_after = self.storage.get_quick_runner_batch_info()
+        self.assertEqual(info_after["handled_count"], 1)
+
+        # Only t1 should remain in __quick_runner__ queue
+        popped = doorbell._pop_next_trigger(self.storage.triggers_dir, QUICK_RUNNER_ID)
+        self.assertIsNotNone(popped)
+        self.assertEqual(popped["target_task_id"], t1["id"])
+        self.assertIsNone(doorbell._pop_next_trigger(self.storage.triggers_dir, QUICK_RUNNER_ID))
+
+    def test_offline_conflict_resolution_persists_until_review_submitted(self) -> None:
+        t = self.storage.create_task(title="红薯节", workspace_dir=str(self.tmp.name))
+        tid = t["id"]
+        self.storage.submit_task_for_review(
+            task_id=tid,
+            summary="首轮汇总完成",
+            conflicts=[{"id": "cf_1", "desc": "张三身份证号不一致", "options": ["保留旧表", "采信新表"]}],
+        )
+
+        # Resolve while doorbell is OFFLINE
+        resolved_task, res_text = self.storage.resolve_conflicts(
+            tid,
+            [{"id": "cf_1", "choice": "采信新表"}],
+        )
+        self.assertIn("采信新表", res_text)
+        self.assertEqual(len(resolved_task["conflicts"]), 0)
+        self.assertEqual(len(resolved_task["pending_resolutions"]), 1)
+
+        # Even if user never copied one-shot prompt, next build_dispatch_prompt includes it!
+        prompt = self.storage.build_dispatch_prompt(tid)
+        self.assertIn("张三身份证号不一致", prompt)
+        self.assertIn("采信新表", prompt)
+
+        # After AGY submits review, pending_resolutions is cleared
+        self.storage.mark_task_running(tid, ack=True)
+        acked = self.storage.get_task(tid)
+        self.assertEqual(acked["dispatch_ack"], "acked")
+
+        done_task = self.storage.submit_task_for_review(task_id=tid, summary="已按决议落盘")
+        self.assertEqual(done_task["pending_resolutions"], [])
+        self.assertEqual(done_task["dispatch_ack"], "")
+
+    def test_concurrent_task_creates_do_not_lose_updates(self) -> None:
+        errors: list[Exception] = []
+
+        def worker(idx: int) -> None:
+            try:
+                s = WorkdeskStorage(self.data_dir)
+                s.create_task(title=f"并发任务_{idx}", force_quick=True)
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=15)
+
+        self.assertEqual(errors, [])
+        all_tasks = self.storage.list_tasks()
+        titles = {t["title"] for t in all_tasks}
+        for i in range(8):
+            self.assertIn(f"并发任务_{i}", titles)
+
+
+if __name__ == "__main__":
+    unittest.main()
