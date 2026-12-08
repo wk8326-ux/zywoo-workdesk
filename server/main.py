@@ -208,6 +208,37 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
         except KeyError as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
 
+
+    @mcp.tool(
+        name="lock_field_values",
+        title="写入字段级来源保护锁",
+        description=(
+            "将人工显式更正（human_verified）或规则补全（agent_enriched）的字段写入本地保护锁账本，"
+            "防止后续旧分表用空值或旧错值静默覆盖。records 每项含 entity_key、field、value、source。"
+        ),
+    )
+    def lock_field_values(task_id: str, records: list[dict[str, Any]]) -> str:
+        try:
+            res = storage.lock_field_values(task_id=task_id, records=records)
+            return json.dumps(res, ensure_ascii=False, indent=2)
+        except KeyError as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
+    @mcp.tool(
+        name="validate_table_changes",
+        title="写前确定性强检验与保护锁守卫",
+        description=(
+            "修改主汇总表前调用：校验空值不可覆盖非空、身份证18位校验码与手机号格式、以及 human_verified 保护锁冲突。"
+            "返回 approved / auto_blocked（L1静默拦截）/ interrupts（L3阻断拍板）/ warnings。"
+        ),
+    )
+    def validate_table_changes(task_id: str, proposed_changes: list[dict[str, Any]]) -> str:
+        try:
+            res = storage.validate_table_changes(task_id=task_id, proposed_changes=proposed_changes)
+            return json.dumps(res, ensure_ascii=False, indent=2)
+        except KeyError as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
     @mcp.tool(
         name="list_playbooks",
         title="列出经验池",
@@ -538,6 +569,25 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
         try:
             storage.mark_task_running(task_id=task_id, conversation_id=conversation_id)
             return _ok_result("running", storage.get_snapshot())
+        except Exception as exc:
+            return _error_result(str(exc))
+
+
+    @mcp.tool(name="app_switch_project_stage", meta=APP_ONLY_META)
+    def app_switch_project_stage(
+        task_id: str,
+        stage: str,
+        spawn_new_session: bool = False,
+    ) -> types.CallToolResult:
+        try:
+            res = storage.switch_project_stage(
+                task_id=task_id,
+                target_stage=stage,
+                spawn_new_session=bool(spawn_new_session),
+            )
+            snap = storage.get_snapshot()
+            snap["stage_switch"] = res
+            return _ok_result("switched", snap)
         except Exception as exc:
             return _error_result(str(exc))
 

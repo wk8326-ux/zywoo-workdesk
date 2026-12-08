@@ -192,6 +192,9 @@ def _handle_spawn_chat_request(triggers_dir: Path) -> None:
     title = str(req_data.get("title") or "载物随笔讨论").strip()
     prompt = str(req_data.get("prompt") or "").strip()
     model = str(req_data.get("model") or "gemini-4-hydrogen-high").strip()
+    raw_tags = req_data.get("tags")
+    tags = [str(t).strip() for t in raw_tags if str(t).strip()] if isinstance(raw_tags, list) and raw_tags else ["zywoo-note-chat"]
+    archive_cid = str(req_data.get("archive_conversation_id") or "").strip()
     tried = [model]
     if model != "pro":
         tried.append("pro")
@@ -201,7 +204,7 @@ def _handle_spawn_chat_request(triggers_dir: Path) -> None:
         payload: dict[str, object] = {
             "title": title,
             "model": cand_model,
-            "tags": ["zywoo-note-chat"],
+            "tags": tags,
             "prompt": [{"text": prompt}],
         }
         if project_id and project_id != "outside-of-project":
@@ -218,6 +221,21 @@ def _handle_spawn_chat_request(triggers_dir: Path) -> None:
             conv_obj = body.get("conversation") if isinstance(body, dict) else None
             new_cid = str((conv_obj or {}).get("id") or (body or {}).get("id") or "").strip()
             if new_cid:
+                if archive_cid and archive_cid != new_cid:
+                    try:
+                        arch_req = urllib.request.Request(
+                            f"{base_url}/product.v1.ConversationService/UpdateConversation",
+                            data=json.dumps(
+                                {"conversationId": archive_cid, "annotations": {"archived": True}},
+                                ensure_ascii=False,
+                            ).encode("utf-8"),
+                            headers=headers,
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(arch_req, timeout=5):
+                            pass
+                    except Exception:
+                        pass
                 _atomic_write_json(res_path, {"ok": True, "conversation_id": new_cid, "model": cand_model})
                 return
             last_err = "接口未返回 conversation.id"

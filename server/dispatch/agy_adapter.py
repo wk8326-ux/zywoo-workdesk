@@ -515,3 +515,129 @@ class DispatchMixin:
             target["updated_at"] = _now_iso()
             self._save_tasks(tasks)
             return target
+
+    def switch_project_stage(
+        self,
+        task_id: str,
+        target_stage: str,
+        *,
+        spawn_new_session: bool = False,
+        model: str = DEFAULT_DISCUSSION_MODEL,
+        bridge_timeout: float = 5.0,
+    ) -> dict[str, Any]:
+        """Switch a long-term project's stage (L1/L2/L3) and optionally spawn a clean new AGY session."""
+        from domains.guardrails import STAGE_METADATA, normalize_project_stage
+
+        stage_code = normalize_project_stage(target_stage)
+        meta = STAGE_METADATA[stage_code]
+
+        with self._tasks_lock():
+            tasks = self._load_tasks()
+            target = next((t for t in tasks if t["id"] == task_id), None)
+            if target is None:
+                raise KeyError(f"Task not found: {task_id}")
+            prev_stage = normalize_project_stage(target.get("project_stage"))
+            old_cid = str(target.get("conversation_id") or "").strip()
+            target["project_stage"] = stage_code
+            target["updated_at"] = _now_iso()
+            self._append_run_log(
+                target,
+                f"项目阶段切换：{prev_stage} → {stage_code}（{meta['title']}）",
+                level="info",
+            )
+            self._save_tasks(tasks)
+
+        result: dict[str, Any] = {
+            "ok": True,
+            "task_id": task_id,
+            "prev_stage": prev_stage,
+            "stage": stage_code,
+            "stage_label": meta["label"],
+            "spawned": False,
+            "conversation_id": old_cid,
+            "fallback_prompt": "",
+        }
+        if not spawn_new_session:
+            return result
+
+        handoff_prompt = self.build_stage_handoff_prompt(task_id, stage_code)
+        conv_title = f"{str(target.get('title') or '')[:22]} · {meta['label']}"
+        target_model = (model or DEFAULT_DISCUSSION_MODEL).strip()
+        tags = ["zywoo-project", f"stage-{stage_code.lower()}"]
+
+        addr = (os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+        csrf = (os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+        project_id = (os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
+
+        ok = False
+        new_cid = ""
+        err_msg = ""
+
+        if addr and csrf:
+            ok, new_cid, res_info = self._direct_create_conversation(
+                addr=addr,
+                csrf=csrf,
+                project_id=project_id,
+                title=conv_title,
+                model=target_model,
+                prompt=handoff_prompt,
+                tags=tags,
+            )
+            if not ok:
+                err_msg = res_info
+        elif self.get_doorbell_status(QUICK_RUNNER_ID)["online"]:
+            req_id = uuid.uuid4().hex[:10]
+            req_path = self.triggers_dir / "__spawn_chat__.json"
+            res_path = self.triggers_dir / f"__spawn_chat_res_{req_id}.json"
+            _atomic_write_json(
+                req_path,
+                {
+                    "req_id": req_id,
+                    "title": conv_title,
+                    "model": target_model,
+                    "tags": tags,
+                    "archive_conversation_id": old_cid,
+                    "prompt": handoff_prompt,
+                    "created_at": _now_iso(),
+                },
+            )
+            deadline = time.monotonic() + max(0.5, bridge_timeout)
+            while time.monotonic() < deadline:
+                if res_path.exists():
+                    try:
+                        res_obj = json.loads(res_path.read_text(encoding="utf-8"))
+                        res_path.unlink(missing_ok=True)
+                    except Exception:
+                        res_obj = {}
+                    if isinstance(res_obj, dict) and res_obj.get("ok"):
+                        ok = True
+                        new_cid = str(res_obj.get("conversation_id") or "").strip()
+                    else:
+                        err_msg = str((res_obj or {}).get("error") or "桥接创建新阶段会话失败")
+                    break
+                time.sleep(0.15)
+            else:
+                try:
+                    req_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                err_msg = "等待全局控制桥响应超时"
+        else:
+            err_msg = "全局门铃当前离线，已为你生成交接指令"
+
+        if ok and new_cid:
+            with self._tasks_lock():
+                tasks = self._load_tasks()
+                t2 = next((t for t in tasks if t["id"] == task_id), None)
+                if t2 is not None:
+                    t2["conversation_id"] = new_cid
+                    t2["session_label"] = meta["label"]
+                    t2["updated_at"] = _now_iso()
+                    self._append_run_log(t2, f"已自动拉起 {meta['label']} 专属新会话", level="info")
+                    self._save_tasks(tasks)
+            result["spawned"] = True
+            result["conversation_id"] = new_cid
+        else:
+            result["error"] = err_msg
+            result["fallback_prompt"] = handoff_prompt
+        return result

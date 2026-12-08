@@ -1082,14 +1082,66 @@ document.addEventListener('click', async (ev) => {
       break;
     }
 
+    case 'toggle-stage-menu': {
+      const tid = target.getAttribute('data-id') || '';
+      state.stageMenuOpenId = state.stageMenuOpenId === tid ? '' : tid;
+      render();
+      break;
+    }
+
+    case 'switch-project-stage': {
+      const tid = target.getAttribute('data-id');
+      const stage = target.getAttribute('data-stage') || 'L1';
+      const spawnNew = target.getAttribute('data-spawn') === '1';
+      state.stageMenuOpenId = '';
+      if (!tid) return;
+      try {
+        const res = await callAppTool('app_switch_project_stage', {
+          task_id: tid,
+          stage,
+          spawn_new_session: spawnNew,
+        });
+        const sw = res?.structuredContent?.stage_switch;
+        if (spawnNew) {
+          if (sw?.spawned) {
+            showToast(`已切至 ${sw.stage_label || stage} 并自动拉起全新专属会话`, 'check');
+          } else if (sw?.fallback_prompt) {
+            await copyText(sw.fallback_prompt, `已切至 ${sw.stage_label || stage}，交接指令已复制`);
+          } else {
+            showToast(sw?.error || `已切至 ${stage}`, 'alert');
+          }
+        } else {
+          showToast(`项目已切换至 ${sw?.stage_label || stage}`, 'check');
+        }
+        render();
+      } catch (err) {
+        showToast(err?.message || '切换阶段失败', 'alert');
+      }
+      break;
+    }
+
+    case 'toggle-passive-gaps': {
+      const tid = target.getAttribute('data-id');
+      if (tid) {
+        state.passiveGapsExpanded = state.passiveGapsExpanded || {};
+        state.passiveGapsExpanded[tid] = !state.passiveGapsExpanded[tid];
+        render();
+      }
+      break;
+    }
+
     case 'submit-conflicts': {
       const tid = target.getAttribute('data-id');
       const t = getTask(tid);
       if (!t) return;
-      const resolutions = (t.conflicts || []).map((c) => ({
-        id: c.id,
-        choice: state.conflictChoices[c.id] || c.option_a || '保留手改',
-      }));
+      const resolutions = (t.conflicts || []).map((c) => {
+        const chosen = state.conflictChoices[c.id] || c.option_a || '保留手改';
+        const note = (state.conflictNotes?.[c.id] || '').trim();
+        let action = 'accept';
+        if (chosen.startsWith('忽略')) action = 'ignore';
+        else if (note) action = 'respond';
+        return { id: c.id, choice: chosen, action, note };
+      });
       try {
         const res = await callAppTool('app_resolve_conflicts', {
           task_id: tid,
@@ -2431,3 +2483,14 @@ window.addEventListener('focus', () => {
     setTimeout(() => { state.filePickerActive = false; }, 250);
   }
 });
+
+  document.addEventListener('input', (ev) => {
+    const el = ev.target;
+    if (el && el.matches && el.matches('.cf-note-input[data-cf-note-id]')) {
+      const cfId = el.getAttribute('data-cf-note-id');
+      if (cfId) {
+        state.conflictNotes = state.conflictNotes || {};
+        state.conflictNotes[cfId] = el.value;
+      }
+    }
+  });

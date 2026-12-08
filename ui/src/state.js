@@ -65,6 +65,9 @@ export const state = {
   quickMenuTaskId: '',
   openConflictSubmitId: '',
   conflictChoices: {},
+  conflictNotes: {},
+  stageMenuOpenId: '',
+  passiveGapsExpanded: {},
   deptDrafts: {},
   editingDeptNodeId: '',
 

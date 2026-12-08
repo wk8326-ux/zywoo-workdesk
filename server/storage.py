@@ -48,10 +48,18 @@ from domains.excel import (
     inspect_spreadsheet_details,
     render_rename_template,
 )
+from domains.guardrails import (
+    FieldLockStore,
+    STAGE_METADATA,
+    VALID_PROJECT_STAGES,
+    normalize_project_stage,
+)
 from interrupts import (
+    CATEGORY_LABELS,
     InterruptsMixin,
     _infer_affected_count,
     _infer_conflict_action_tag,
+    triage_interrupts,
 )
 from prompts import (
     DEFAULT_OPTIMIZER_SYSTEM_PROMPT,
@@ -567,6 +575,7 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
         self.doorbell_script = Path(__file__).resolve().parent / "doorbell.py"
         self.spawn_quick_script = Path(__file__).resolve().parent / "spawn_quick.py"
         self._lock = threading.RLock()
+        self.field_locks = FieldLockStore(self.data_dir, self._lock)
         self._ensure_initialized()
 
     def _ensure_initialized(self) -> None:
@@ -1040,6 +1049,9 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
             "resolved_conflicts": resolved_conflicts,
             "pending_resolutions": [dict(p) for p in (raw.get("pending_resolutions") or []) if isinstance(p, dict)],
             "dispatch_ack": str(raw.get("dispatch_ack") or "").strip(),
+            "project_stage": normalize_project_stage(raw.get("project_stage")),
+            "passive_gaps": [dict(g) for g in (raw.get("passive_gaps") or []) if isinstance(g, dict)],
+            "auto_resolved_notes": [dict(a) for a in (raw.get("auto_resolved_notes") or []) if isinstance(a, dict)],
             "conversation_id": raw.get("conversation_id"),
             "session_label": str(raw.get("session_label") or "").strip(),
             "gemini_session_id": str(raw.get("gemini_session_id") or "").strip(),
@@ -2158,26 +2170,24 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
                     return f"+{pos_out}/-{neg_out} · 共{tot_out}人"
                 return f"+{pos_out}/-{neg_out}"
 
-            norm_conflicts: list[dict[str, Any]] = []
-            for idx, c in enumerate(conflicts or []):
-                if isinstance(c, dict) and c.get("desc"):
-                    item_nc: dict[str, Any] = {
-                        "id": str(c.get("id") or f"cf_{idx + 1}_{uuid.uuid4().hex[:4]}"),
-                        "desc": str(c["desc"]).strip(),
-                        "option_a": str(c.get("option_a") or "保留手改").strip(),
-                        "option_b": str(c.get("option_b") or "改用新表").strip(),
-                    }
-                    for opt_k in ("action_tag", "target_name", "dept", "meta"):
-                        if c.get(opt_k):
-                            item_nc[opt_k] = str(c[opt_k]).strip()
-                    if c.get("affected_count"):
-                        try:
-                            cnt_nc = int(c["affected_count"])
-                            if cnt_nc > 0:
-                                item_nc["affected_count"] = cnt_nc
-                        except (TypeError, ValueError):
-                            pass
-                    norm_conflicts.append(item_nc)
+            stage_code = normalize_project_stage(target.get("project_stage"))
+            norm_conflicts, l2_passive, l1_auto = triage_interrupts(conflicts, stage=stage_code)
+            target["passive_gaps"] = l2_passive
+            if l1_auto:
+                existing_auto = list(target.get("auto_resolved_notes") or [])
+                existing_auto.extend(l1_auto)
+                target["auto_resolved_notes"] = existing_auto[-80:]
+                self._append_run_log(
+                    target,
+                    f"L1 自动消解 {len(l1_auto)} 项（不打扰拍板）",
+                    level="info",
+                )
+            if l2_passive:
+                self._append_run_log(
+                    target,
+                    f"记录 L2 静默缺口 {len(l2_passive)} 项（非当前阶段阻断）",
+                    level="info",
+                )
 
             # Collect all unmerged files, prompt notes, and node IDs from this round for full lineage
             round_files: list[dict[str, Any]] = []
@@ -2384,3 +2394,20 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
             except ValueError:
                 continue
         raise PermissionError("仅允许打开工作节点内已登记的本地文件或目录")
+
+    def lock_field_values(self, task_id: str, records: list[dict[str, Any]]) -> dict[str, Any]:
+        with self._tasks_lock():
+            if self.get_task(task_id) is None:
+                raise KeyError(f"Task not found: {task_id}")
+        return self.field_locks.upsert_locks(task_id, records)
+
+    def list_field_locks(self, task_id: str) -> list[dict[str, Any]]:
+        return self.field_locks.list_locks(task_id)
+
+    def validate_table_changes(self, task_id: str, proposed_changes: list[dict[str, Any]]) -> dict[str, Any]:
+        with self._tasks_lock():
+            task = self.get_task(task_id)
+            if task is None:
+                raise KeyError(f"Task not found: {task_id}")
+            stage = normalize_project_stage(task.get("project_stage"))
+        return self.field_locks.validate_changes(task_id, proposed_changes, stage=stage)

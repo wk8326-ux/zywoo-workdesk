@@ -1,3 +1,16 @@
+
+const STAGE_INFO = {
+  L1: { label: 'L1 汇总', desc: '前期 · 汇总查重与公共字段补齐' },
+  L2: { label: 'L2 核验', desc: '中期 · 基础强校验与公式防覆盖' },
+  L3: { label: 'L3 保障', desc: '后期 · 航班接送机住宿用餐联动' },
+};
+const CAT_LABEL_MAP = {
+  data_conflict: '数据冲突',
+  missing_info: '信息缺失',
+  action_approval: '动作审批',
+  exception_alert: '异常预警',
+};
+
 import { icon } from '../icons.js';
 import { baseName, calcCycleProgress, esc, formatElapsed, getMasterTables, getPlaybook, getTask, state } from '../state.js';
 
@@ -213,6 +226,11 @@ export function renderProjectView() {
   const optFiles = state.drafts.projectOptimisticFiles[project.id] || [];
   const hasDraftOrFiles = Boolean(noteDraft.trim()) || stagedFiles.length > 0;
   const conflicts = Array.isArray(project.conflicts) ? project.conflicts : [];
+  const passiveGaps = Array.isArray(project.passive_gaps) ? project.passive_gaps : [];
+  const stageCode = STAGE_INFO[project.project_stage] ? project.project_stage : 'L1';
+  const stageMeta = STAGE_INFO[stageCode];
+  const isStageMenuOpen = state.stageMenuOpenId === project.id;
+  const isPassiveExpanded = Boolean(state.passiveGapsExpanded?.[project.id]);
   const isDrawerOpenHere = state.drawerOpen && state.drawerTaskId === project.id;
 
   const mapInfo = buildTimelineVersionMap(project);
@@ -244,7 +262,28 @@ export function renderProjectView() {
               <span>${esc(prog.label)}</span>
             </span>
           ` : ''}
-          
+          <div class="proj-stage-wrap">
+            <button type="button" class="proj-stage-pill stage-${stageCode.toLowerCase()}" data-action="toggle-stage-menu" data-id="${esc(project.id)}" data-tip="${esc(stageMeta.desc)} · 点击切换阶段">
+              <span>${esc(stageMeta.label)}</span>
+            </button>
+            ${isStageMenuOpen ? `
+              <div class="stage-menu" role="menu">
+                ${['L1', 'L2', 'L3'].map((code) => {
+                  const m = STAGE_INFO[code];
+                  const active = code === stageCode;
+                  return `
+                    <div class="stage-menu-row ${active ? 'is-active' : ''}">
+                      <button type="button" class="stage-menu-item" data-action="switch-project-stage" data-id="${esc(project.id)}" data-stage="${code}" data-spawn="0">
+                        <span class="stage-code">${esc(m.label)}</span>
+                        <span class="stage-sub">${esc(m.desc)}</span>
+                      </button>
+                      ${!active ? `<button type="button" class="btn-ghost-xs stage-spawn-btn" data-action="switch-project-stage" data-id="${esc(project.id)}" data-stage="${code}" data-spawn="1" data-tip="切换阶段并自动拉起全新专属会话">换会话</button>` : ''}
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            ` : ''}
+          </div>
         </div>
 
         <div class="proj-header-right">
@@ -282,18 +321,27 @@ export function renderProjectView() {
 
         ${conflicts.length > 0 ? `
           <div class="conflicts-panel">
-            <div class="conflicts-head">${icon('alert')} <span>发现 ${conflicts.length} 处手改与新表冲突，请拍板后继续</span></div>
+            <div class="conflicts-head">${icon('alert')} <span>待拍板收件箱 · ${conflicts.length} 项需要你的决定</span></div>
             <div class="conflicts-list">
               ${conflicts.map((c) => {
-                const choice = state.conflictChoices[c.id] || c.option_a || '保留手改';
                 const aVal = c.option_a || '保留手改';
                 const bVal = c.option_b || '改用新表';
+                const ignVal = '忽略（保持现状）';
+                const choice = state.conflictChoices[c.id] || aVal;
+                const noteVal = state.conflictNotes?.[c.id] || '';
+                const catKey = c.category || 'data_conflict';
+                const catLabel = c.category_label || CAT_LABEL_MAP[catKey] || '数据冲突';
                 return `
                   <div class="conflict-card">
-                    <div class="conflict-desc">${esc(c.desc)}</div>
+                    <div class="conflict-desc-row">
+                      <span class="cf-cat-tag cat-${esc(catKey)}">${esc(catLabel)}</span>
+                      <div class="conflict-desc">${esc(c.desc)}</div>
+                    </div>
                     <div class="conflict-actions">
                       <button type="button" class="cf-btn ${choice === aVal ? 'selected-a' : ''}" data-action="pick-conflict" data-cf-id="${esc(c.id)}" data-choice="${esc(aVal)}">${esc(aVal)}</button>
                       <button type="button" class="cf-btn ${choice === bVal ? 'selected-b' : ''}" data-action="pick-conflict" data-cf-id="${esc(c.id)}" data-choice="${esc(bVal)}">${esc(bVal)}</button>
+                      <button type="button" class="cf-btn ${choice === ignVal ? 'selected-ign' : ''}" data-action="pick-conflict" data-cf-id="${esc(c.id)}" data-choice="${esc(ignVal)}">忽略</button>
+                      <input type="text" class="cf-note-input" data-cf-note-id="${esc(c.id)}" value="${esc(noteVal)}" placeholder="可选：补充说明或微调指令…" />
                     </div>
                   </div>
                 `;
@@ -302,6 +350,20 @@ export function renderProjectView() {
             <div class="conflicts-foot">
               <button type="button" class="btn-primary" data-action="submit-conflicts" data-id="${esc(project.id)}">${icon('check')} <span>确认</span></button>
             </div>
+          </div>
+        ` : ''}
+
+        ${passiveGaps.length > 0 ? `
+          <div class="passive-gaps-strip">
+            <button type="button" class="passive-gaps-toggle" data-action="toggle-passive-gaps" data-id="${esc(project.id)}">
+              <span>已静默记录 ${passiveGaps.length} 项非当前阶段缺口（不阻断）</span>
+              <span>${isPassiveExpanded ? '收起' : '查看'}</span>
+            </button>
+            ${isPassiveExpanded ? `
+              <ul class="passive-gaps-list">
+                ${passiveGaps.map((g) => `<li>${esc(g.desc)}</li>`).join('')}
+              </ul>
+            ` : ''}
           </div>
         ` : ''}
 

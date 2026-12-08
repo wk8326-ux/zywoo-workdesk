@@ -8,6 +8,8 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from domains.guardrails import STAGE_METADATA, normalize_project_stage
+
 DEFAULT_DISCUSSION_MODEL = "gemini-4-hydrogen-high"
 QUICK_RUNNER_ID = "__quick_runner__"
 
@@ -34,6 +36,58 @@ INTERNAL_DISTILL_INSTRUCTION = (
 
 class PromptsMixin:
     """Prompt builders for AGY dispatch, Gemini CLI, and prompt optimizer."""
+
+    def _build_stage_guidance_lines(self, task: dict[str, Any]) -> list[str]:
+        stage_code = normalize_project_stage(task.get("project_stage"))
+        meta = STAGE_METADATA[stage_code]
+        locks_cnt = len(self.field_locks.list_locks(task["id"])) if hasattr(self, "field_locks") else 0
+        lines = [
+            f"【阶段门控 · {meta['title']}（{stage_code}）】{meta['rules']}",
+            "【P0 显式指令穿透】若用户在本次新增备注/消息中明确指定修改某字段（例如 L1 阶段要求修改身份证号），用户指令拥有最高优先级，立即穿透阶段限制执行，并调用 `lock_field_values` 写入 `source='human_verified'` 保护锁。",
+            "【强检验与防覆盖】修改主表前，对关键字段变更调用 `validate_table_changes` 做确定性校验与保护锁检查；`submit_task_for_review` 回写 conflicts 时按 `severity` 分流（L1 自动消解日志 / L2 静默缺口 / L3 阻断拍板）并标注 `category`（data_conflict / missing_info / action_approval / exception_alert）。",
+        ]
+        if locks_cnt > 0:
+            lines.append(f"当前已沉淀 {locks_cnt} 条字段级保护锁（`human_verified` 等高优记录严禁被旧分表静默覆盖）。")
+        return lines
+
+    def build_stage_handoff_prompt(self, task_id: str, target_stage: str) -> str:
+        with self._tasks_lock():
+            task = self.get_task(task_id)
+            if task is None:
+                raise KeyError(f"Task not found: {task_id}")
+            stage_code = normalize_project_stage(target_stage)
+            meta = STAGE_METADATA[stage_code]
+            cmd = self.doorbell_launch_command(task_id)
+            master = str(task.get("master_file") or "").strip()
+            ws = str(task.get("workspace_dir") or "").strip()
+            summary = str(task.get("ai_summary") or "").strip()
+            locks_cnt = len(self.field_locks.list_locks(task_id)) if hasattr(self, "field_locks") else 0
+            pending_res = self.get_pending_resolution_lines(task)
+
+            lines = [
+                f"请接管项目「{task['title']}」（`task_id`: `{task_id}`）的全新阶段会话：**{meta['title']}（{stage_code}）**。",
+                "",
+                "【阶段交接摘要（本地真值，无需回翻旧聊天记录）】",
+            ]
+            if ws:
+                lines.append(f"- 工作目录：`{ws}`")
+            if master:
+                lines.append(f"- 当前主表：`{master}`")
+            if summary:
+                lines.append(f"- 上一阶段最新交付摘要：{summary[:260]}")
+            if locks_cnt > 0:
+                lines.append(f"- 已锁定保护字段：{locks_cnt} 条（执行修改前调用 `validate_table_changes` 自动校验）")
+            if pending_res:
+                lines.append("- 待落地的历史拍板决议：\n" + "\n".join(pending_res))
+            lines.extend([
+                "",
+                *self._build_stage_guidance_lines(task),
+                "",
+                "请立即调用 `run_command` 在后台启动本项目本阶段的零 Token 本地门铃（`WaitMsBeforeAsync=500`, `IsDaemon=true`，禁止设置 `NotificationTimeoutSeconds`），简短确认已接管本阶段后结束本回合：",
+                f"`{cmd}`",
+            ])
+            return "\n".join(lines)
+
 
     def _merge_resolution_note(self, task: dict[str, Any], extra_resolution_note: str = "") -> str:
         parts: list[str] = []
@@ -525,6 +579,7 @@ class PromptsMixin:
             if merged_text:
                 lines.extend(["", "已合并记录：", merged_text])
 
+            lines.extend(["", *self._build_stage_guidance_lines(task)])
             lines.extend([
                 "",
                 f"回写：调用 `submit_task_for_review(task_id=\"{task['id']}\", summary=\"...\", stats_delta=\"+增/-减 · 共N人（纯信息修改填 ±0 · 共N人；若为延续解决上一轮冲突，请保留本轮合并净增减人数）\", artifact_paths=[...], conflicts=[...])`。",
