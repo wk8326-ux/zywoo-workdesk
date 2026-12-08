@@ -1,0 +1,192 @@
+"""Unit tests for v1.0.23: auto stage-column classification, formula check reading & post-write audit."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from xml.sax.saxutils import escape as xml_escape
+import zipfile
+
+SERVER_DIR = Path(__file__).resolve().parent.parent / "server"
+if str(SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVER_DIR))
+
+from domains.table_audit import auto_classify_stage_columns  # noqa: E402
+from storage import WorkdeskStorage  # noqa: E402
+
+
+def _write_minimal_xlsx(path: Path, rows: list[list[str]]) -> None:
+    """Create a valid minimal .xlsx workbook using only Python stdlib."""
+    def col_letter(idx: int) -> str:
+        res = ""
+        n = idx + 1
+        while n > 0:
+            n, rem = divmod(n - 1, 26)
+            res = chr(65 + rem) + res
+        return res
+
+    row_xmls: list[str] = []
+    for r_idx, row in enumerate(rows, 1):
+        cells: list[str] = []
+        for c_idx, val in enumerate(row):
+            if val == "":
+                continue
+            ref = f"{col_letter(c_idx)}{r_idx}"
+            cells.append(f'<c r="{ref}" t="inlineStr"><is><t>{xml_escape(str(val))}</t></is></c>')
+        row_xmls.append(f'<row r="{r_idx}">{"".join(cells)}</row>')
+
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f'<sheetData>{"".join(row_xmls)}</sheetData></worksheet>'
+    )
+    wb_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>'
+    )
+    wb_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+        '</Relationships>'
+    )
+    root_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+        '</Relationships>'
+    )
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '</Types>'
+    )
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", root_rels)
+        zf.writestr("xl/workbook.xml", wb_xml)
+        zf.writestr("xl/_rels/workbook.xml.rels", wb_rels)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+
+
+class TableAuditTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ws = Path(self.tmp.name) / "ws"
+        self.ws.mkdir()
+        self.data_dir = Path(self.tmp.name) / "data"
+        self.storage = WorkdeskStorage(self.data_dir)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_auto_classify_stage_columns(self) -> None:
+        headers = [
+            "姓名", "部门", "是否工作人员",
+            "性别", "身份证号", "手机号", "去程时间", "返程时间",
+            "航班信息", "接机安排", "酒店住宿", "用餐忌口",
+            "校验_身份证", "校验_性别", "校验_时间", "校验_查重",
+            "单位全称", "备注",
+        ]
+        sc = auto_classify_stage_columns(headers)
+        self.assertEqual(sc["L1"], ["姓名", "部门", "是否工作人员"])
+        self.assertEqual(sc["L2"], ["性别", "身份证号", "手机号", "去程时间", "返程时间"])
+        self.assertEqual(sc["L3"], ["航班信息", "接机安排", "酒店住宿", "用餐忌口"])
+        self.assertEqual(sc["check"], ["校验_身份证", "校验_性别", "校验_时间", "校验_查重"])
+        self.assertEqual(sc["ignore"], ["单位全称", "备注"])
+
+    def test_stage_progressive_disclosure_and_formula_cache_fallback(self) -> None:
+        master = self.ws / "主汇总表.xlsx"
+        _write_minimal_xlsx(
+            master,
+            [
+                ["姓名", "部门", "性别", "身份证号", "手机号", "去程时间", "返程时间", "航班信息", "校验_身份证", "校验_性别", "校验_时间", "校验_查重"],
+                # Row 2: Cached OK ID, empty cached gender check -> fallback detects 性别不符 (17th digit 2 = 女, but 性别=男)
+                ["张三", "技术部", "男", "11010519491231002X", "13800138000", "2026-12-10", "2026-12-12", "CA1234", "正确", "", "", ""],
+                # Row 3: Empty cached ID check -> fallback detects 校验码错; inverted dates -> 时间倒挂
+                ["李四", "市场部", "女", "110105194912310021", "13900139000", "2026-12-15", "2026-12-10", "MU5678", "", "", "", ""],
+            ],
+        )
+        t = self.storage.create_task(title="红薯节", workspace_dir=str(self.ws))
+        tid = t["id"]
+        self.storage.update_task_meta(tid, master_file=str(master))
+
+        det = self.storage.detect_stage_columns(tid, save=True)
+        self.assertIn("姓名", det["stage_columns"]["L1"])
+        self.assertIn("身份证号", det["stage_columns"]["L2"])
+        self.assertIn("航班信息", det["stage_columns"]["L3"])
+
+        # L1 inspection hides L2/L3 columns and late check columns
+        l1_res = self.storage.inspect_master_table(tid)
+        self.assertEqual(l1_res["stage"], "L1")
+        self.assertIn("部门", l1_res["visible_columns"])
+        self.assertNotIn("身份证号", l1_res["visible_columns"])
+        self.assertNotIn("航班信息", l1_res["visible_columns"])
+
+        # L2 inspection unlocks L2 columns + ID/gender/time checks with empty-cache fallback!
+        self.storage.switch_project_stage(tid, "L2", spawn_new_session=False)
+        l2_res = self.storage.inspect_master_table(tid)
+        self.assertIn("身份证号", l2_res["visible_columns"])
+        self.assertNotIn("航班信息", l2_res["visible_columns"])
+        by_col = l2_res["check_summary"]["by_column"]
+        self.assertEqual(by_col["校验_性别"].get("性别不符"), 1)
+        self.assertEqual(by_col["校验_身份证"].get("校验码错"), 1)
+        self.assertEqual(by_col["校验_时间"].get("时间倒挂"), 1)
+
+        # P0 override include_all_columns=True exposes L3 columns even in L2
+        all_res = self.storage.inspect_master_table(tid, include_all_columns=True)
+        self.assertIn("航班信息", all_res["visible_columns"])
+
+    def test_post_write_audit_computes_delta_and_catches_lock_violation(self) -> None:
+        master = self.ws / "主汇总表.xlsx"
+        _write_minimal_xlsx(
+            master,
+            [
+                ["姓名", "部门", "身份证号"],
+                ["张三", "技术部", "11010519491231002X"],
+            ],
+        )
+        t = self.storage.create_task(title="红薯节审计", workspace_dir=str(self.ws))
+        tid = t["id"]
+        self.storage.update_task_meta(tid, master_file=str(master))
+        self.storage.lock_field_values(
+            tid,
+            [{"entity_key": "张三", "field": "身份证号", "value": "11010519491231002X", "source": "human_verified"}],
+        )
+
+        # Trigger backup_master_file (normally done by build_dispatch_prompt)
+        self.storage.backup_master_file(tid)
+
+        # Simulate AGY writing master file: adds 王五, AND accidentally overwrites 张三's locked ID!
+        _write_minimal_xlsx(
+            master,
+            [
+                ["姓名", "部门", "身份证号"],
+                ["张三", "技术部", "110105194912310021"],
+                ["王五", "财务部", "110105194912310011"],
+            ],
+        )
+
+        # Submit without stats_delta -> Post-Write Audit auto-fills +1 · 共2人 AND injects L3 lock violation conflict!
+        res = self.storage.submit_task_for_review(
+            task_id=tid,
+            summary="新增王五",
+            artifact_paths=[str(master)],
+            stats_delta="",
+        )
+        self.assertEqual(res["stats_delta"], "+1 · 共2人")
+        self.assertEqual(res["post_write_audit"]["added_count"], 1)
+        self.assertEqual(len(res["post_write_audit"]["lock_violations"]), 1)
+        self.assertTrue(any("写后审计拦截" in c["desc"] for c in res["conflicts"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

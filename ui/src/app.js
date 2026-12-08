@@ -474,6 +474,7 @@ async function handleSaveProjectConfig(taskId) {
       rename_template: cfg.rename_template.trim() || '{部门}{时间}',
       rename_field_regex: cfg.rename_field_regex.trim(),
       session_label: cfg.session_label.trim(),
+      stage_columns: cfg.stage_columns,
     });
     delete state.configDrafts[taskId];
     showToast('项目配置已保存', 'check');
@@ -1468,6 +1469,29 @@ document.addEventListener('click', async (ev) => {
       if (cfg && tok) {
         cfg.rename_template = `${cfg.rename_template || ''}${tok}`;
         render();
+      }
+      break;
+    }
+
+    case 'detect-stage-columns': {
+      const id = target.getAttribute('data-id');
+      if (!id) return;
+      try {
+        const res = await callAppTool('app_detect_stage_columns', { task_id: id });
+        const det = res?.structuredContent?.detected_stage_columns;
+        if (det?.stage_columns && state.configDrafts[id]) {
+          state.configDrafts[id].stage_columns = {
+            L1: [...(det.stage_columns.L1 || [])],
+            L2: [...(det.stage_columns.L2 || [])],
+            L3: [...(det.stage_columns.L3 || [])],
+            check: [...(det.stage_columns.check || [])],
+            ignore: [...(det.stage_columns.ignore || [])],
+          };
+        }
+        showToast(`已自动识别 ${(det?.headers || []).length} 列并按阶段归属`, 'check');
+        render();
+      } catch (err) {
+        showToast(err?.message || '识别主表表头失败', 'alert');
       }
       break;
     }
@@ -2492,5 +2516,23 @@ window.addEventListener('focus', () => {
         state.conflictNotes = state.conflictNotes || {};
         state.conflictNotes[cfId] = el.value;
       }
+    }
+  });
+
+  document.addEventListener('change', (ev) => {
+    const el = ev.target;
+    if (el && el.matches && el.matches('.stage-col-select[data-stage-col-task]')) {
+      const tid = el.getAttribute('data-stage-col-task');
+      const colName = el.getAttribute('data-stage-col-name');
+      const targetBucket = el.value;
+      const cfg = state.configDrafts?.[tid];
+      if (!cfg || !colName || !targetBucket) return;
+      const sc = cfg.stage_columns || { L1: [], L2: [], L3: [], check: [], ignore: [] };
+      for (const k of ['L1', 'L2', 'L3', 'check', 'ignore']) {
+        sc[k] = (sc[k] || []).filter((c) => c !== colName);
+      }
+      sc[targetBucket] = [...(sc[targetBucket] || []), colName];
+      cfg.stage_columns = sc;
+      cfg.dirty = true;
     }
   });

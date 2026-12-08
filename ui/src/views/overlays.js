@@ -21,6 +21,13 @@ export function ensureProjectConfigDraft(project) {
       new_table_path: '',
       new_table_role: 'master',
       new_table_usage: '',
+      stage_columns: {
+        L1: [...(project.stage_columns?.L1 || [])],
+        L2: [...(project.stage_columns?.L2 || [])],
+        L3: [...(project.stage_columns?.L3 || [])],
+        check: [...(project.stage_columns?.check || [])],
+        ignore: [...(project.stage_columns?.ignore || [])],
+      },
       dirty: false,
     };
   }
@@ -962,6 +969,55 @@ export function renderProjectDrawerConfigTab(task) {
               <div class="rename-preview-line"><span>预览：</span><code class="mono">${esc(previewName)}</code></div>
             </div>
           ` : ''}
+        </div>
+      </details>
+
+
+      <details class="cfg-details">
+        <summary>
+          <span>高级规则：阶段列归属（L1–L3 渐进披露）</span>
+          <span class="meta-caption">${(() => {
+            const sc = cfg.stage_columns || {};
+            const total = ['L1', 'L2', 'L3', 'check', 'ignore'].reduce((acc, k) => acc + ((sc[k] || []).length), 0);
+            return total > 0 ? `已识别 ${total} 列` : '自动识别';
+          })()}</span>
+        </summary>
+        <div class="drw-sec stage-col-sec">
+          <div class="stage-col-toolbar">
+            <span class="meta-caption">按列名自动归属，插列不失效；可随时微调各列所属阶段</span>
+            <button type="button" class="btn-secondary btn-xs" data-action="detect-stage-columns" data-id="${esc(task.id)}">${icon('sparkles')} <span>识别</span></button>
+          </div>
+          ${(() => {
+            const sc = cfg.stage_columns || {};
+            const buckets = [
+              { key: 'L1', label: 'L1 汇总' },
+              { key: 'L2', label: 'L2 核验' },
+              { key: 'L3', label: 'L3 保障' },
+              { key: 'check', label: '校验列' },
+              { key: 'ignore', label: '忽略' },
+            ];
+            const rows = [];
+            for (const b of buckets) {
+              for (const col of (sc[b.key] || [])) {
+                rows.push({ col, bucket: b.key });
+              }
+            }
+            if (!rows.length) {
+              return `<div class="meta-caption">尚未识别主表表头，点击右上「识别」自动按语义归类。</div>`;
+            }
+            return `
+              <div class="stage-col-list">
+                ${rows.map((r) => `
+                  <div class="stage-col-row">
+                    <span class="stage-col-name" title="${esc(r.col)}">${esc(r.col)}</span>
+                    <select class="prop-role-select stage-col-select" data-stage-col-task="${esc(task.id)}" data-stage-col-name="${esc(r.col)}">
+                      ${buckets.map((b) => `<option value="${b.key}" ${r.bucket === b.key ? 'selected' : ''}>${b.label}</option>`).join('')}
+                    </select>
+                  </div>
+                `).join('')}
+              </div>
+            `;
+          })()}
         </div>
       </details>
 

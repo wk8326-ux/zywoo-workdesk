@@ -46,16 +46,19 @@ def _sanitize_filename(name: str) -> str:
     cleaned = cleaned.strip(" ._")
     return cleaned or "file"
 
-def _unique_path(directory: Path, filename: str) -> Path:
+def _unique_path(directory: Path, stem: str, ext: str = "") -> Path:
     directory.mkdir(parents=True, exist_ok=True)
-    candidate = directory / filename
+    if ext:
+        base_stem, suffix = stem, ext
+        candidate = directory / f"{base_stem}{suffix}"
+    else:
+        base_stem, suffix = Path(stem).stem, Path(stem).suffix
+        candidate = directory / stem
     if not candidate.exists():
         return candidate
-    stem = Path(filename).stem
-    suffix = Path(filename).suffix
     idx = 2
     while True:
-        alt = directory / f"{stem}_{idx}{suffix}"
+        alt = directory / f"{base_stem}_{idx}{suffix}"
         if not alt.exists():
             return alt
         idx += 1

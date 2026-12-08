@@ -54,6 +54,14 @@ from domains.guardrails import (
     VALID_PROJECT_STAGES,
     normalize_project_stage,
 )
+from domains.table_audit import (
+    audit_master_diff,
+    auto_classify_stage_columns,
+    inspect_master_table_for_stage,
+    normalize_stage_columns,
+    read_sheet_table,
+    visible_columns_for_stage,
+)
 from interrupts import (
     CATEGORY_LABELS,
     InterruptsMixin,
@@ -1052,6 +1060,8 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
             "project_stage": normalize_project_stage(raw.get("project_stage")),
             "passive_gaps": [dict(g) for g in (raw.get("passive_gaps") or []) if isinstance(g, dict)],
             "auto_resolved_notes": [dict(a) for a in (raw.get("auto_resolved_notes") or []) if isinstance(a, dict)],
+            "stage_columns": normalize_stage_columns(raw.get("stage_columns")),
+            "post_write_audit": dict(raw.get("post_write_audit") or {}) if isinstance(raw.get("post_write_audit"), dict) else {},
             "conversation_id": raw.get("conversation_id"),
             "session_label": str(raw.get("session_label") or "").strip(),
             "gemini_session_id": str(raw.get("gemini_session_id") or "").strip(),
@@ -1853,6 +1863,7 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
         pinned: bool | None = None,
         remind_at: str | None = None,
         reminded: bool | None = None,
+        stage_columns: dict[str, list[str]] | None = None,
     ) -> dict[str, Any]:
         with self._tasks_lock():
             tasks = self._load_tasks()
@@ -2017,6 +2028,8 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
                 target["status"] = "done"
                 target["completed_at"] = _now_iso()
                 self._sync_linked_todo(tasks, target, True)
+            if stage_columns is not None:
+                target["stage_columns"] = normalize_stage_columns(stage_columns)
             target["updated_at"] = _now_iso()
             self._save_tasks(tasks)
             return target
@@ -2172,6 +2185,49 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
 
             stage_code = normalize_project_stage(target.get("project_stage"))
             norm_conflicts, l2_passive, l1_auto = triage_interrupts(conflicts, stage=stage_code)
+
+            # Deterministic Post-Write Audit against pre-run backup snapshot
+            audit_res: dict[str, Any] = {}
+            after_master = artifacts[0]["path"] if artifacts else str(target.get("master_file") or "").strip()
+            before_snap = str(target.get("pending_backup_snapshot") or "").strip()
+            if (
+                after_master
+                and before_snap
+                and Path(after_master).suffix.lower() in SPREADSHEET_EXTS
+                and Path(after_master).exists()
+                and Path(before_snap).exists()
+            ):
+                try:
+                    audit_res = audit_master_diff(
+                        before_snap,
+                        after_master,
+                        field_locks=self.field_locks.list_locks(task_id),
+                    )
+                    if audit_res.get("ok"):
+                        target["post_write_audit"] = audit_res
+                        if not clean_delta and audit_res.get("computed_delta"):
+                            clean_delta = str(audit_res["computed_delta"])
+                        self._append_run_log(
+                            target,
+                            f"写后真值审计：{audit_res.get('computed_delta')}（改 {audit_res.get('modified_cells', 0)} 格）",
+                            level="info",
+                        )
+                        for lv_idx, lv in enumerate(audit_res.get("lock_violations") or []):
+                            norm_conflicts.append({
+                                "id": f"audit_lock_{lv_idx + 1}",
+                                "desc": (
+                                    f"[写后审计拦截] 「{lv['entity_key']}」的【{lv['field']}】已被人工锁定为"
+                                    f"「{lv['locked_value']}」，但主表被改成了「{lv['table_value'] or '空'}」"
+                                ),
+                                "option_a": f"恢复锁定值（{lv['locked_value']}）",
+                                "option_b": f"采纳新值（{lv['table_value'] or '空'}）",
+                                "category": "data_conflict",
+                                "category_label": CATEGORY_LABELS["data_conflict"],
+                                "severity": "L3",
+                                "target_name": lv["entity_key"],
+                            })
+                except Exception:
+                    pass
             target["passive_gaps"] = l2_passive
             if l1_auto:
                 existing_auto = list(target.get("auto_resolved_notes") or [])
@@ -2411,3 +2467,70 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
                 raise KeyError(f"Task not found: {task_id}")
             stage = normalize_project_stage(task.get("project_stage"))
         return self.field_locks.validate_changes(task_id, proposed_changes, stage=stage)
+
+    def _resolve_master_path(self, task: dict[str, Any]) -> str:
+        mf = str(task.get("master_file") or "").strip()
+        if mf and Path(mf).exists():
+            return mf
+        for tbl in task.get("linked_tables") or []:
+            if tbl.get("role") == "master" and str(tbl.get("path") or "").strip():
+                p = str(tbl["path"]).strip()
+                if Path(p).exists():
+                    return p
+        ws = str(task.get("workspace_dir") or "").strip()
+        if ws:
+            det = _detect_master_file(ws)
+            if det and Path(det).exists():
+                return det
+        return mf
+
+    def detect_stage_columns(self, task_id: str, *, save: bool = True) -> dict[str, Any]:
+        """Auto-detect master spreadsheet headers and classify them into L1/L2/L3/check/ignore."""
+        with self._tasks_lock():
+            tasks = self._load_tasks()
+            target = next((t for t in tasks if t["id"] == task_id), None)
+            if target is None:
+                raise KeyError(f"Task not found: {task_id}")
+            master_path = self._resolve_master_path(target)
+            if not master_path or not Path(master_path).exists():
+                raise FileNotFoundError("未找到可用的主汇总表，请先在项目配置中绑定主表路径。")
+            headers, _ = read_sheet_table(master_path, max_rows=30)
+            if not headers:
+                raise ValueError("未能从主表中识别出有效表头。")
+            classified = auto_classify_stage_columns(headers)
+            if save:
+                target["stage_columns"] = classified
+                target["updated_at"] = _now_iso()
+                self._save_tasks(tasks)
+            return {
+                "master_path": master_path,
+                "headers": headers,
+                "stage_columns": classified,
+            }
+
+    def inspect_master_table(self, task_id: str, *, include_all_columns: bool = False) -> dict[str, Any]:
+        """Stage-gated master spreadsheet inspection with Excel formula check aggregation."""
+        with self._tasks_lock():
+            task = self.get_task(task_id)
+            if task is None:
+                raise KeyError(f"Task not found: {task_id}")
+            stage = normalize_project_stage(task.get("project_stage"))
+            sc = normalize_stage_columns(task.get("stage_columns"))
+            master_path = self._resolve_master_path(task)
+        if not master_path or not Path(master_path).exists():
+            return {"error": "未找到可用的主汇总表，请先绑定主表路径。"}
+        res = inspect_master_table_for_stage(
+            master_path,
+            stage=stage,
+            stage_columns=sc,
+            include_all_columns=include_all_columns,
+            field_locks=self.field_locks.list_locks(task_id),
+        )
+        if "error" not in res and not any(sc.values()) and res.get("stage_columns"):
+            with self._tasks_lock():
+                tasks = self._load_tasks()
+                t2 = next((t for t in tasks if t["id"] == task_id), None)
+                if t2 is not None and not any(normalize_stage_columns(t2.get("stage_columns")).values()):
+                    t2["stage_columns"] = normalize_stage_columns(res["stage_columns"])
+                    self._save_tasks(tasks)
+        return res

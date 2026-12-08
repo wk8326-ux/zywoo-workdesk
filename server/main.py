@@ -224,6 +224,23 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
         except KeyError as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
 
+
+    @mcp.tool(
+        name="inspect_master_table",
+        title="按当前阶段读取主表视图与校验公式结果",
+        description=(
+            "按项目当前阶段（L1/L2/L3）的渐进式披露配置读取主汇总表，直接聚合 Excel 校验公式列结果"
+            "（空缓存自动兜底复算）并按部门汇总异常，同时核对 human_verified 字段保护锁。"
+            "仅当用户发出 P0 显式指令需要操作跨阶段字段时，传 include_all_columns=True。"
+        ),
+    )
+    def inspect_master_table(task_id: str, include_all_columns: bool = False) -> str:
+        try:
+            res = storage.inspect_master_table(task_id=task_id, include_all_columns=bool(include_all_columns))
+            return json.dumps(res, ensure_ascii=False, indent=2)
+        except KeyError as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
     @mcp.tool(
         name="validate_table_changes",
         title="写前确定性强检验与保护锁守卫",
@@ -448,6 +465,7 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
         pinned: bool | None = None,
         remind_at: str | None = None,
         reminded: bool | None = None,
+        stage_columns: dict[str, list[str]] | None = None,
     ) -> types.CallToolResult:
         try:
             storage.update_task_meta(
@@ -473,6 +491,7 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
                 pinned=pinned,
                 remind_at=remind_at,
                 reminded=reminded,
+                stage_columns=stage_columns,
             )
             return _ok_result("updated", storage.get_snapshot())
         except Exception as exc:
@@ -572,6 +591,17 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
         except Exception as exc:
             return _error_result(str(exc))
 
+
+
+    @mcp.tool(name="app_detect_stage_columns", meta=APP_ONLY_META)
+    def app_detect_stage_columns(task_id: str) -> types.CallToolResult:
+        try:
+            res = storage.detect_stage_columns(task_id=task_id, save=True)
+            snap = storage.get_snapshot()
+            snap["detected_stage_columns"] = res
+            return _ok_result("detected", snap)
+        except Exception as exc:
+            return _error_result(str(exc))
 
     @mcp.tool(name="app_switch_project_stage", meta=APP_ONLY_META)
     def app_switch_project_stage(

@@ -46,6 +46,15 @@ class PromptsMixin:
             "【P0 显式指令穿透】若用户在本次新增备注/消息中明确指定修改某字段（例如 L1 阶段要求修改身份证号），用户指令拥有最高优先级，立即穿透阶段限制执行，并调用 `lock_field_values` 写入 `source='human_verified'` 保护锁。",
             "【强检验与防覆盖】修改主表前，对关键字段变更调用 `validate_table_changes` 做确定性校验与保护锁检查；`submit_task_for_review` 回写 conflicts 时按 `severity` 分流（L1 自动消解日志 / L2 静默缺口 / L3 阻断拍板）并标注 `category`（data_conflict / missing_info / action_approval / exception_alert）。",
         ]
+        from domains.table_audit import normalize_stage_columns, visible_columns_for_stage
+        sc = normalize_stage_columns(task.get("stage_columns"))
+        if any(sc.values()):
+            v_cols, v_checks = visible_columns_for_stage(sc, stage_code)
+            if v_cols:
+                tid_val = task["id"]
+                lines.append(f"【本阶段披露列（{stage_code}）】重点关注：{', '.join(v_cols)}；优先调用 `inspect_master_table(task_id=\"{tid_val}\")` 读取本阶段视图与 Excel 校验公式结果。")
+            if v_checks:
+                lines.append(f"【本阶段校验公式列】{', '.join(v_checks)}（直接采信结构化校验结果，不必肉眼逐行复算）。")
         if locks_cnt > 0:
             lines.append(f"当前已沉淀 {locks_cnt} 条字段级保护锁（`human_verified` 等高优记录严禁被旧分表静默覆盖）。")
         return lines
