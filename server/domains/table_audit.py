@@ -422,21 +422,48 @@ def audit_master_diff(
 
     b_name_col = _find_col(b_headers, ("姓名", "名字"))
     a_name_col = _find_col(a_headers, ("姓名", "名字"))
+    b_dept_col = _find_col(b_headers, ("部门", "部局"))
+    a_dept_col = _find_col(a_headers, ("部门", "部局"))
+    b_id_col = _find_col(b_headers, ("身份证", "证件号"))
+    a_id_col = _find_col(a_headers, ("身份证", "证件号"))
 
-    def _row_map(rows: list[dict[str, Any]], ncol: str) -> dict[str, dict[str, Any]]:
+    def _row_map(
+        rows: list[dict[str, Any]],
+        ncol: str,
+        dcol: str,
+        icol: str,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
         out: dict[str, dict[str, Any]] = {}
+        labels: dict[str, str] = {}
         for idx, r in enumerate(rows):
-            key = str(r.get(ncol, "")).strip() if ncol else f"row_{idx + 1}"
-            if not key:
+            nm = str(r.get(ncol, "")).strip() if ncol else ""
+            dp = str(r.get(dcol, "")).strip() if dcol else ""
+            idv = str(r.get(icol, "")).strip() if icol else ""
+            if nm and dp:
+                key = f"{dp}::{nm}"
+                label = f"{nm}({dp})"
+            elif nm:
+                key = nm
+                label = nm
+            elif idv:
+                key = idv
+                label = idv
+            else:
                 key = f"row_{r.get('_row_num', idx + 1)}"
+                label = key
+            if key in out:
+                key = f"{key}#{r.get('_row_num', idx + 1)}"
             out[key] = r
-        return out
+            labels[key] = label
+        return out, labels
 
-    b_map = _row_map(b_rows, b_name_col) if b_headers else {}
-    a_map = _row_map(a_rows, a_name_col)
+    b_map, b_labels = _row_map(b_rows, b_name_col, b_dept_col, b_id_col) if b_headers else ({}, {})
+    a_map, a_labels = _row_map(a_rows, a_name_col, a_dept_col, a_id_col)
 
-    added = sorted(set(a_map.keys()) - set(b_map.keys()))
-    removed = sorted(set(b_map.keys()) - set(a_map.keys()))
+    added_keys = sorted(set(a_map.keys()) - set(b_map.keys()))
+    removed_keys = sorted(set(b_map.keys()) - set(a_map.keys()))
+    added = [a_labels.get(k, k) for k in added_keys]
+    removed = [b_labels.get(k, k) for k in removed_keys]
     common_keys = set(a_map.keys()) & set(b_map.keys())
     shared_cols = [c for c in a_headers if c in b_headers and not any(k in c for k in _CHECK_KEYWORDS)]
 
@@ -457,6 +484,8 @@ def audit_master_diff(
         fld = str(lk.get("field") or "").strip()
         expected = str(lk.get("value") or "").strip()
         ar = a_map.get(ek)
+        if ar is None and a_name_col:
+            ar = next((r for r in a_rows if str(r.get(a_name_col, "")).strip() == ek), None)
         if ar is not None and fld in ar:
             actual = str(ar.get(fld) or "").strip()
             if actual != expected:

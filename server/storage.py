@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 from datetime import date, datetime, timedelta
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -732,6 +733,8 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
                 "dept": str(raw.get("dept") or ""),
                 "row_count": int(raw.get("row_count") or 0),
                 "needs_dept": bool(raw.get("needs_dept", False)),
+            "file_hash": str(raw.get("file_hash") or "").strip(),
+            "duplicate_of": str(raw.get("duplicate_of") or "").strip(),
                 "note": str(raw.get("note") or "").strip(),
                 "headers": [str(h) for h in raw_headers[:10] if str(h).strip()],
                 "rename_skipped_reason": str(raw.get("rename_skipped_reason") or "").strip(),
@@ -1369,9 +1372,19 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
             stage_path.unlink(missing_ok=True)
         except OSError:
             pass
+        file_hash = hashlib.sha256(raw_bytes).hexdigest()[:16]
+        duplicate_of = ""
+        for prev_n in task.get("timeline") or []:
+            if prev_n.get("kind") == "file" and prev_n.get("file_hash") == file_hash:
+                duplicate_of = f"{prev_n.get('time_label') or ''} {prev_n.get('name') or ''}".strip()
+                break
+        if duplicate_of:
+            self._append_run_log(task, f"提示：{orig_name} 与之前收到的「{duplicate_of}」内容完全一致", level="info")
         if plan["rename_skipped_reason"]:
             self._append_run_log(task, f"{orig_name}：{plan['rename_skipped_reason']}", level="warn")
         return self._normalize_node({
+            "file_hash": file_hash,
+            "duplicate_of": duplicate_of,
             "kind": "file",
             "path": str(final_path),
             "name": final_path.name,
@@ -1453,6 +1466,7 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
                 item["doorbell_online"] = db["online"]
                 item["doorbell_label"] = db["label"] or t.get("session_label", "")
                 item["doorbell_cmd"] = self.doorbell_launch_command(t["id"])
+                item["field_locks"] = self.field_locks.list_locks(t["id"])
                 enriched.append(item)
             qr_status = self.get_doorbell_status(QUICK_RUNNER_ID)
             return {
@@ -1964,6 +1978,17 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
                 target["conversation_id"] = conversation_id.strip() or None
             if file_route is not None:
                 target["file_route"] = "inplace" if file_route == "inplace" else "copy"
+            if stage_columns is not None:
+                target["stage_columns"] = normalize_stage_columns(stage_columns)
+            elif not any(normalize_stage_columns(target.get("stage_columns")).values()):
+                mp_auto = self._resolve_master_path(target)
+                if mp_auto and Path(mp_auto).suffix.lower() in SPREADSHEET_EXTS and Path(mp_auto).exists():
+                    try:
+                        hdrs_auto, _ = read_sheet_table(mp_auto, max_rows=30)
+                        if hdrs_auto:
+                            target["stage_columns"] = auto_classify_stage_columns(hdrs_auto)
+                    except Exception:
+                        pass
             target["updated_at"] = _now_iso()
             self._save_tasks(_sort_tasks(tasks))
             return target
@@ -2028,8 +2053,6 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
                 target["status"] = "done"
                 target["completed_at"] = _now_iso()
                 self._sync_linked_todo(tasks, target, True)
-            if stage_columns is not None:
-                target["stage_columns"] = normalize_stage_columns(stage_columns)
             target["updated_at"] = _now_iso()
             self._save_tasks(tasks)
             return target
@@ -2534,3 +2557,9 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
                     t2["stage_columns"] = normalize_stage_columns(res["stage_columns"])
                     self._save_tasks(tasks)
         return res
+
+    def unlock_field_value(self, task_id: str, entity_key: str, field: str) -> dict[str, Any]:
+        with self._tasks_lock():
+            if self.get_task(task_id) is None:
+                raise KeyError(f"Task not found: {task_id}")
+        return self.field_locks.remove_lock(task_id, entity_key, field)

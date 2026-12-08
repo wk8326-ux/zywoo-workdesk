@@ -5702,3 +5702,58 @@ html.theme-animating * {
   font-size: 11.5px;
   flex-shrink: 0;
 }
+
+/* === v1.0.24 Workbench Human-Readable Status & Drawer Details === */
+.run-ack-label { font-size: 11.5px; color: var(--text-3); margin-right: 4px; }
+.run-ack-label.is-slow { color: var(--accent); }
+.pending-res-strip {
+  padding: 6px var(--sp-3);
+  border-radius: var(--r-md);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--accent);
+}
+.workbench-audit-card {
+  margin-top: var(--sp-3);
+  padding: var(--sp-3);
+  border-radius: var(--r-md);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.wb-audit-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+.wb-audit-line { font-size: 12px; color: var(--text-2); line-height: 1.5; }
+.wb-audit-line.is-warn { color: var(--accent); }
+.wb-extra-details { margin-top: var(--sp-2); }
+.wb-lock-list { display: flex; flex-direction: column; gap: 4px; padding: var(--sp-2) 0 0; }
+.wb-lock-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: 4px var(--sp-2);
+  border-radius: var(--r-sm);
+  background: var(--bg-input);
+  font-size: 12px;
+  color: var(--text-2);
+}
+.wb-lock-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wb-auto-list {
+  margin: var(--sp-2) 0 0 16px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-2);
+}

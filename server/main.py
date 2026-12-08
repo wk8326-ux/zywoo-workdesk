@@ -593,6 +593,17 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
 
 
 
+
+    @mcp.tool(name="app_unlock_field", meta=APP_ONLY_META)
+    def app_unlock_field(task_id: str, entity_key: str, field: str) -> types.CallToolResult:
+        try:
+            res = storage.unlock_field_value(task_id=task_id, entity_key=entity_key, field=field)
+            snap = storage.get_snapshot()
+            snap["unlock_result"] = res
+            return _ok_result("unlocked", snap)
+        except Exception as exc:
+            return _error_result(str(exc))
+
     @mcp.tool(name="app_detect_stage_columns", meta=APP_ONLY_META)
     def app_detect_stage_columns(task_id: str) -> types.CallToolResult:
         try:

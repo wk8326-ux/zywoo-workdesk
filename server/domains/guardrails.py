@@ -165,6 +165,17 @@ class FieldLockStore:
         with locked_operation(self._thread_lock, self._lock_file(task_id)):
             return list(self._load(task_id).values())
 
+
+    def remove_lock(self, task_id: str, entity_key: str, field: str) -> dict[str, Any]:
+        """Unlock a previously locked field."""
+        with locked_operation(self._thread_lock, self._lock_file(task_id)):
+            records = self._load(task_id)
+            k = self._make_key(entity_key, field)
+            removed = records.pop(k, None) is not None
+            if removed:
+                self._save(task_id, records)
+            return {"removed": removed, "total_locks": len(records)}
+
     def upsert_locks(
         self,
         task_id: str,

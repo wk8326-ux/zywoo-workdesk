@@ -227,6 +227,11 @@ export function renderProjectView() {
   const hasDraftOrFiles = Boolean(noteDraft.trim()) || stagedFiles.length > 0;
   const conflicts = Array.isArray(project.conflicts) ? project.conflicts : [];
   const passiveGaps = Array.isArray(project.passive_gaps) ? project.passive_gaps : [];
+  const pendingRes = Array.isArray(project.pending_resolutions) ? project.pending_resolutions : [];
+  const startedMs = project.running_started_at ? Date.parse(project.running_started_at) : 0;
+  const waitedSec = startedMs ? Math.max(0, Math.floor((Date.now() - startedMs) / 1000)) : 0;
+  const isWaitingAck = isRunning && project.dispatch_ack === 'queued';
+  const isWaitingLong = isWaitingAck && waitedSec >= 180;
   const stageCode = STAGE_INFO[project.project_stage] ? project.project_stage : 'L1';
   const stageMeta = STAGE_INFO[stageCode];
   const isStageMenuOpen = state.stageMenuOpenId === project.id;
@@ -288,6 +293,7 @@ export function renderProjectView() {
 
         <div class="proj-header-right">
           ${isRunning ? `
+            <span class="run-ack-label ${isWaitingLong ? 'is-slow' : ''}">${isWaitingLong ? '等待较久' : (isWaitingAck ? '等待接单' : '处理中')}</span>
             <span class="run-clock tabular" data-run-timer="${esc(project.running_started_at || project.updated_at)}">${formatElapsed(project.running_started_at || project.updated_at)}</span>
             <button type="button" class="btn-ghost-danger btn-xs" data-action="cancel-running" data-id="${esc(project.id)}">${icon('stop')} <span>中止</span></button>
           ` : ''}
@@ -350,6 +356,12 @@ export function renderProjectView() {
             <div class="conflicts-foot">
               <button type="button" class="btn-primary" data-action="submit-conflicts" data-id="${esc(project.id)}">${icon('check')} <span>确认</span></button>
             </div>
+          </div>
+        ` : ''}
+
+        ${pendingRes.length > 0 && conflicts.length === 0 ? `
+          <div class="pending-res-strip">
+            <span>有 ${pendingRes.length} 条已拍板决议，将在下次发送时自动带入</span>
           </div>
         ` : ''}
 

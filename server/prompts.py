@@ -44,7 +44,7 @@ class PromptsMixin:
         lines = [
             f"【阶段门控 · {meta['title']}（{stage_code}）】{meta['rules']}",
             "【P0 显式指令穿透】若用户在本次新增备注/消息中明确指定修改某字段（例如 L1 阶段要求修改身份证号），用户指令拥有最高优先级，立即穿透阶段限制执行，并调用 `lock_field_values` 写入 `source='human_verified'` 保护锁。",
-            "【强检验与防覆盖】修改主表前，对关键字段变更调用 `validate_table_changes` 做确定性校验与保护锁检查；`submit_task_for_review` 回写 conflicts 时按 `severity` 分流（L1 自动消解日志 / L2 静默缺口 / L3 阻断拍板）并标注 `category`（data_conflict / missing_info / action_approval / exception_alert）。",
+            "【数据通路与防误覆】修改关键字段时可调用 `validate_table_changes` 快速核对格式与人工锁定项；回写 `submit_task_for_review` 时将非当前阶段缺口标为 `severity='L2'`（静默记录不打扰用户），真正需要人拍板的事项标为 `severity='L3'` 并注明 `category`。",
         ]
         from domains.table_audit import normalize_stage_columns, visible_columns_for_stage
         sc = normalize_stage_columns(task.get("stage_columns"))

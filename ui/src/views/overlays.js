@@ -777,7 +777,47 @@ export function renderProjectDrawerReportTab(task) {
           `;
         }).join('')}
       </div>
-      ${!hasRealVersions ? `<p class="drw-help">以上为旧版记录按时间窗归并展示；后续新轮次将严格使用「核减 / 保留 / 覆盖 / 重复跳过 / 残缺跳过」规范用词并留存独立产物快照。</p>` : ''}
+      ${(() => {
+        const audit = task.post_write_audit && task.post_write_audit.ok ? task.post_write_audit : null;
+        const locks = Array.isArray(task.field_locks) ? task.field_locks : [];
+        const autoNotes = Array.isArray(task.auto_resolved_notes) ? task.auto_resolved_notes : [];
+        return `
+          ${audit ? `
+            <div class="workbench-audit-card">
+              <div class="wb-audit-head">
+                <span>最新表格核对</span>
+                <span class="meta-caption tabular">${esc(audit.computed_delta || '')}${audit.modified_cells ? ` · 变动 ${audit.modified_cells} 处` : ''}</span>
+              </div>
+              ${(audit.added_names || []).length ? `<div class="wb-audit-line">新增：${esc(audit.added_names.slice(0, 8).join('、'))}${audit.added_names.length > 8 ? ' 等' : ''}</div>` : ''}
+              ${(audit.removed_names || []).length ? `<div class="wb-audit-line is-warn">较上版减少：${esc(audit.removed_names.slice(0, 8).join('、'))}${audit.removed_names.length > 8 ? ' 等' : ''}</div>` : ''}
+            </div>
+          ` : ''}
+
+          ${locks.length > 0 ? `
+            <details class="cfg-details wb-extra-details">
+              <summary><span>已保护的人工修改</span><span class="meta-caption">${locks.length} 项</span></summary>
+              <div class="wb-lock-list">
+                ${locks.map((lk) => `
+                  <div class="wb-lock-row">
+                    <span class="wb-lock-text">${esc(lk.entity_key)} · ${esc(lk.field)}：${esc(lk.value)}</span>
+                    <button type="button" class="btn-ghost-xs" data-action="unlock-field" data-task-id="${esc(task.id)}" data-entity="${esc(lk.entity_key)}" data-field="${esc(lk.field)}">解锁</button>
+                  </div>
+                `).join('')}
+              </div>
+            </details>
+          ` : ''}
+
+          ${autoNotes.length > 0 ? `
+            <details class="cfg-details wb-extra-details">
+              <summary><span>自动补全与静默处理</span><span class="meta-caption">${autoNotes.length} 项</span></summary>
+              <ul class="wb-auto-list">
+                ${autoNotes.slice(-15).reverse().map((n) => `<li>${esc(n.desc || '')}</li>`).join('')}
+              </ul>
+            </details>
+          ` : ''}
+        `;
+      })()}
+      ${!hasRealVersions ? `<p class="drw-help">以上为旧版记录按时间窗归并展示；后续新轮次将自动留存独立产物快照与核对摘要。</p>` : ''}
     </section>
   `;
 }

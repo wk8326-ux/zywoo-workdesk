@@ -1473,6 +1473,21 @@ document.addEventListener('click', async (ev) => {
       break;
     }
 
+    case 'unlock-field': {
+      const tid = target.getAttribute('data-task-id');
+      const entity = target.getAttribute('data-entity');
+      const field = target.getAttribute('data-field');
+      if (!tid || !entity || !field) return;
+      try {
+        await callAppTool('app_unlock_field', { task_id: tid, entity_key: entity, field });
+        showToast(`已解锁「${entity} · ${field}」`, 'check');
+        render();
+      } catch (err) {
+        showToast(err?.message || '解锁失败', 'alert');
+      }
+      break;
+    }
+
     case 'detect-stage-columns': {
       const id = target.getAttribute('data-id');
       if (!id) return;

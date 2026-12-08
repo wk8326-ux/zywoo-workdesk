@@ -188,5 +188,52 @@ class TableAuditTests(unittest.TestCase):
         self.assertTrue(any("写后审计拦截" in c["desc"] for c in res["conflicts"]))
 
 
+    def test_v1024_composite_key_auto_detect_and_unlock(self) -> None:
+        master = self.ws / "主表重名测试.xlsx"
+        _write_minimal_xlsx(
+            master,
+            [
+                ["姓名", "部门", "身份证号"],
+                ["张伟", "技术部", "11010519491231002X"],
+                ["张伟", "财务部", "110105194912310011"],
+            ],
+        )
+        t = self.storage.create_task(title="重名项目", workspace_dir=str(self.ws))
+        tid = t["id"]
+        # Binding master auto-populates stage_columns without manual click
+        updated = self.storage.update_task_meta(tid, master_file=str(master))
+        self.assertIn("姓名", updated["stage_columns"]["L1"])
+        self.assertIn("身份证号", updated["stage_columns"]["L2"])
+
+        # Lock and unlock via storage + verify snapshot carries field_locks
+        self.storage.lock_field_values(
+            tid,
+            [{"entity_key": "技术部::张伟", "field": "身份证号", "value": "11010519491231002X", "source": "human_verified"}],
+        )
+        snap1 = self.storage.get_snapshot()
+        t_snap = next(x for x in snap1["tasks"] if x["id"] == tid)
+        self.assertEqual(len(t_snap["field_locks"]), 1)
+
+        ul = self.storage.unlock_field_value(tid, "技术部::张伟", "身份证号")
+        self.assertTrue(ul["removed"])
+        snap2 = self.storage.get_snapshot()
+        t_snap2 = next(x for x in snap2["tasks"] if x["id"] == tid)
+        self.assertEqual(len(t_snap2["field_locks"]), 0)
+
+        # Backup and add a third person with same name in another dept -> distinct composite key
+        self.storage.backup_master_file(tid)
+        _write_minimal_xlsx(
+            master,
+            [
+                ["姓名", "部门", "身份证号"],
+                ["张伟", "技术部", "11010519491231002X"],
+                ["张伟", "财务部", "110105194912310011"],
+                ["张伟", "市场部", "110105194912310038"],
+            ],
+        )
+        sub = self.storage.submit_task_for_review(tid, summary="新增市场部张伟", artifact_paths=[str(master)])
+        self.assertEqual(sub["post_write_audit"]["added_count"], 1)
+        self.assertIn("张伟(市场部)", sub["post_write_audit"]["added_names"])
+
 if __name__ == "__main__":
     unittest.main()
