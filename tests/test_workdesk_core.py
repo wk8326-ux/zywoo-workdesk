@@ -153,5 +153,24 @@ class WorkdeskCoreTests(unittest.TestCase):
         prompt = self.storage._build_discussion_prompt(todo)
         self.assertIn("签字盖章", prompt)
 
+    def test_doorbell_hot_compat_and_live_ack_transition(self) -> None:
+        t = self.storage.create_task(title="实时接单测试", workspace_dir=str(self.tmp.name))
+        tid = t["id"]
+        self._make_online_doorbell(tid)
+
+        self.storage.ring_doorbell(tid, extra_resolution_note="测试唤醒")
+        # First trigger uses legacy single file so even old running doorbell.py sees it
+        self.assertTrue((self.storage.triggers_dir / f"{tid}.json").exists())
+        snap1 = self.storage.get_snapshot()
+        t1 = next(x for x in snap1["tasks"] if x["id"] == tid)
+        self.assertEqual(t1["dispatch_ack"], "queued")
+
+        # Once doorbell pops the trigger, snapshot automatically flips to acked (处理中)
+        popped = doorbell._pop_next_trigger(self.storage.triggers_dir, tid)
+        self.assertIsNotNone(popped)
+        snap2 = self.storage.get_snapshot()
+        t2 = next(x for x in snap2["tasks"] if x["id"] == tid)
+        self.assertEqual(t2["dispatch_ack"], "acked")
+
 if __name__ == "__main__":
     unittest.main()

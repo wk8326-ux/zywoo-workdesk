@@ -26,13 +26,34 @@ def _now_iso() -> str:
 
 
 def enqueue_trigger(triggers_dir: Path, target_id: str, payload: dict[str, Any]) -> Path:
-    """Append a trigger payload into the per-target Outbox FIFO directory."""
+    """Write to legacy single trigger file when idle (hot-compatible with existing doorbells),
+    and append subsequent triggers into the Outbox FIFO queue directory without overwriting."""
+    triggers_dir.mkdir(parents=True, exist_ok=True)
+    legacy = triggers_dir / f"{target_id}.json"
     queue_dir = triggers_dir / target_id
+    has_queued = queue_dir.is_dir() and any(not p.name.startswith(".") for p in queue_dir.glob("*.json"))
+    if not legacy.exists() and not has_queued:
+        _atomic_write_json(legacy, payload)
+        return legacy
     queue_dir.mkdir(parents=True, exist_ok=True)
     fname = f"{int(time.time() * 1000):013d}_{uuid.uuid4().hex[:8]}.json"
     trig_path = queue_dir / fname
     _atomic_write_json(trig_path, payload)
     return trig_path
+
+
+def has_pending_trigger(triggers_dir: Path, task_id: str) -> bool:
+    """Return True if task_id still has an unconsumed trigger waiting for doorbell pickup."""
+    if list_queued_triggers(triggers_dir, task_id):
+        return True
+    for qp in list_queued_triggers(triggers_dir, QUICK_RUNNER_ID):
+        try:
+            data = json.loads(qp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict) and str(data.get("target_task_id") or "").strip() == task_id:
+            return True
+    return False
 
 
 def list_queued_triggers(triggers_dir: Path, target_id: str) -> list[Path]:

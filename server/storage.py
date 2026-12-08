@@ -25,6 +25,7 @@ from dispatch.agy_adapter import (
     QUICK_RUNNER_MAX_TASKS_PER_SESSION,
     cancel_triggers_for_task,
     enqueue_trigger,
+    has_pending_trigger,
     list_queued_triggers,
 )
 from domains.excel import (
@@ -1467,6 +1468,9 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
                 item["doorbell_label"] = db["label"] or t.get("session_label", "")
                 item["doorbell_cmd"] = self.doorbell_launch_command(t["id"])
                 item["field_locks"] = self.field_locks.list_locks(t["id"])
+                if item.get("status") == "running" and item.get("dispatch_ack") == "queued":
+                    if not has_pending_trigger(self.triggers_dir, t["id"]):
+                        item["dispatch_ack"] = "acked"
                 enriched.append(item)
             qr_status = self.get_doorbell_status(QUICK_RUNNER_ID)
             return {
