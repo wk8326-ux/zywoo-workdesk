@@ -50,6 +50,7 @@ from domains.excel import (
     inspect_spreadsheet_details,
     render_rename_template,
 )
+from domains.logistics import DEFAULT_REVIEW_COLORS, LogisticsStore
 from domains.guardrails import (
     FieldLockStore,
     STAGE_METADATA,
@@ -586,6 +587,7 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
         self.spawn_quick_script = Path(__file__).resolve().parent / "spawn_quick.py"
         self._lock = threading.RLock()
         self.field_locks = FieldLockStore(self.data_dir, self._lock)
+        self.logistics = LogisticsStore(self.data_dir)
         self._ensure_initialized()
 
     def _ensure_initialized(self) -> None:
@@ -2076,6 +2078,9 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
                 self.data_dir / "field_locks" / f"{task_id}.json",
                 self.doorbells_dir / f"{task_id}.json",
                 self.triggers_dir / f"{task_id}.stop",
+                self.data_dir / "logistics" / f"{task_id}.db",
+                self.data_dir / "logistics" / f"{task_id}.db-wal",
+                self.data_dir / "logistics" / f"{task_id}.db-shm",
             ):
                 try:
                     p_clean.unlink(missing_ok=True)
@@ -2645,3 +2650,86 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
             if self.get_task(task_id) is None:
                 raise KeyError(f"Task not found: {task_id}")
         return self.field_locks.remove_lock(task_id, entity_key, field)
+
+    def sync_logistics_guests(self, task_id: str) -> dict[str, Any]:
+        with self._tasks_lock():
+            task = self.get_task(task_id)
+            if task is None:
+                raise KeyError(f"Task not found: {task_id}")
+            master_path = self._resolve_master_path(task)
+        if not master_path or not Path(master_path).exists():
+            raise FileNotFoundError("未找到可用的主汇总表，请先绑定主表路径。")
+        return self.logistics.sync_guests_from_master(task_id, master_path)
+
+    def import_logistics_trips(self, task_id: str, excel_path: str) -> dict[str, Any]:
+        with self._tasks_lock():
+            if self.get_task(task_id) is None:
+                raise KeyError(f"Task not found: {task_id}")
+        p = self.resolve_allowed_local_path(excel_path)
+        return self.logistics.import_trips_from_excel(task_id, p)
+
+    def upsert_logistics_items(
+        self,
+        task_id: str,
+        kind: str,
+        items: list[dict[str, Any]],
+        *,
+        actor: str = "agent",
+    ) -> dict[str, Any]:
+        with self._tasks_lock():
+            if self.get_task(task_id) is None:
+                raise KeyError(f"Task not found: {task_id}")
+        return self.logistics.upsert_items(task_id, kind, items, actor=actor)
+
+    def approve_logistics_blue(self, task_id: str, kinds: list[str] | None = None) -> dict[str, Any]:
+        with self._tasks_lock():
+            if self.get_task(task_id) is None:
+                raise KeyError(f"Task not found: {task_id}")
+        return self.logistics.approve_agent_changes(task_id, kinds=kinds)
+
+    def auto_assign_logistics(
+        self,
+        task_id: str,
+        kind: str,
+        *,
+        hotel_name: str = "主酒店",
+        room_type: str = "标间",
+        meal_date: str = "",
+        meal_slot: str = "晚餐",
+        capacity: int = 0,
+    ) -> dict[str, Any]:
+        with self._tasks_lock():
+            if self.get_task(task_id) is None:
+                raise KeyError(f"Task not found: {task_id}")
+        k = str(kind or "").strip().lower()
+        if k == "rooms":
+            return self.logistics.auto_assign_rooms(
+                task_id, hotel_name=hotel_name, room_type=room_type, capacity=capacity or 2
+            )
+        if k == "meals":
+            return self.logistics.auto_assign_meals(
+                task_id, meal_date=meal_date, meal_slot=meal_slot, table_capacity=capacity or 10
+            )
+        raise ValueError("自动粗排仅支持 rooms 或 meals")
+
+    def get_logistics_board(self, task_id: str, view: str = "overview") -> dict[str, Any]:
+        with self._tasks_lock():
+            if self.get_task(task_id) is None:
+                raise KeyError(f"Task not found: {task_id}")
+        return self.logistics.get_board(task_id, view=view)
+
+    def set_logistics_colors(self, task_id: str, colors: dict[str, str]) -> dict[str, str]:
+        with self._tasks_lock():
+            if self.get_task(task_id) is None:
+                raise KeyError(f"Task not found: {task_id}")
+        return self.logistics.set_colors(task_id, colors)
+
+    def export_logistics_excel(self, task_id: str, kind: str = "all") -> dict[str, Any]:
+        with self._tasks_lock():
+            task = self.get_task(task_id)
+            if task is None:
+                raise KeyError(f"Task not found: {task_id}")
+            ws = str(task.get("workspace_dir") or "").strip()
+        out_dir = Path(ws) / "保障导出" if ws and Path(ws).exists() else (self.inbox_dir / task_id / "保障导出")
+        paths = self.logistics.export_excel(task_id, out_dir, kind=kind)
+        return {"exported_paths": paths}

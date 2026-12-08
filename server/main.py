@@ -256,6 +256,93 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
         except KeyError as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
 
+
+    @mcp.tool(
+        name="logistics_sync_guests",
+        title="从主表同步嘉宾主档到保障台账",
+        description="直接将项目主汇总表人员同步至本地 SQLite 保障台账（不限 L1/L3 阶段，自动保护人工已调项）。",
+    )
+    def logistics_sync_guests(task_id: str) -> str:
+        try:
+            return json.dumps(storage.sync_logistics_guests(task_id), ensure_ascii=False, indent=2)
+        except Exception as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
+    @mcp.tool(
+        name="logistics_import_trips",
+        title="批量导入航班/车次表格",
+        description="由确定性规则引擎从 Excel 批量导入去程/返程航班与车次，不覆盖人工已锁定的黄色项。",
+    )
+    def logistics_import_trips(task_id: str, excel_path: str) -> str:
+        try:
+            return json.dumps(storage.import_logistics_trips(task_id, excel_path), ensure_ascii=False, indent=2)
+        except Exception as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
+    @mcp.tool(
+        name="logistics_upsert",
+        title="结构化写入非规范接待信息（标记待过目蓝）",
+        description=(
+            "将散乱聊天记录或截图整理为规范的 guests/trips/transfers/rooms/meals 记录写入规则库，"
+            "自动标记为 agent_pending（蓝色待一键通过），绝不覆盖人工已调的黄色项，并立即返回规则引擎检出的红色冲突。"
+        ),
+    )
+    def logistics_upsert(task_id: str, kind: str, items: list[dict[str, Any]]) -> str:
+        try:
+            return json.dumps(storage.upsert_logistics_items(task_id, kind, items, actor="agent"), ensure_ascii=False, indent=2)
+        except Exception as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
+    @mcp.tool(
+        name="logistics_auto_assign",
+        title="规则自动粗排住宿或餐桌",
+        description="由确定性规则引擎对未分配嘉宾进行粗排（kind='rooms' 按同部门同性别分房，kind='meals' 按同部门分桌），自动绕开人工黄色锁定项。",
+    )
+    def logistics_auto_assign(
+        task_id: str,
+        kind: str,
+        hotel_name: str = "主酒店",
+        room_type: str = "标间",
+        meal_date: str = "",
+        meal_slot: str = "晚餐",
+        capacity: int = 0,
+    ) -> str:
+        try:
+            res = storage.auto_assign_logistics(
+                task_id,
+                kind,
+                hotel_name=hotel_name,
+                room_type=room_type,
+                meal_date=meal_date,
+                meal_slot=meal_slot,
+                capacity=capacity,
+            )
+            return json.dumps(res, ensure_ascii=False, indent=2)
+        except Exception as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
+    @mcp.tool(
+        name="logistics_get_board",
+        title="查询保障台账总览与冲突",
+        description="读取当前项目的航班、接送机、住宿、用餐台账，含蓝/黄/红计数与全部规则冲突清单。",
+    )
+    def logistics_get_board(task_id: str, view: str = "overview") -> str:
+        try:
+            return json.dumps(storage.get_logistics_board(task_id, view=view), ensure_ascii=False, indent=2)
+        except Exception as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
+    @mcp.tool(
+        name="logistics_export_excel",
+        title="导出派车单/分房表/排桌表 Excel",
+        description="将保障台账导出为独立外发 Excel（kind: all/transfers/rooms/meals），不覆盖项目主表。",
+    )
+    def logistics_export_excel(task_id: str, kind: str = "all") -> str:
+        try:
+            return json.dumps(storage.export_logistics_excel(task_id, kind=kind), ensure_ascii=False, indent=2)
+        except Exception as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
     @mcp.tool(
         name="list_playbooks",
         title="列出经验池",
@@ -593,6 +680,50 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
 
 
 
+
+
+    @mcp.tool(name="app_get_logistics_board", meta=APP_ONLY_META)
+    def app_get_logistics_board(task_id: str, view: str = "overview") -> types.CallToolResult:
+        try:
+            board = storage.get_logistics_board(task_id, view=view)
+            return _ok_result("ok", {"logistics_board": board})
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_sync_logistics_guests", meta=APP_ONLY_META)
+    def app_sync_logistics_guests(task_id: str) -> types.CallToolResult:
+        try:
+            sync_res = storage.sync_logistics_guests(task_id)
+            board = storage.get_logistics_board(task_id)
+            return _ok_result("synced", {"sync_result": sync_res, "logistics_board": board})
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_approve_logistics_blue", meta=APP_ONLY_META)
+    def app_approve_logistics_blue(task_id: str, kinds: list[str] | None = None) -> types.CallToolResult:
+        try:
+            res = storage.approve_logistics_blue(task_id, kinds=kinds)
+            board = storage.get_logistics_board(task_id)
+            return _ok_result("approved", {"approve_result": res, "logistics_board": board})
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_set_logistics_colors", meta=APP_ONLY_META)
+    def app_set_logistics_colors(task_id: str, colors: dict[str, str]) -> types.CallToolResult:
+        try:
+            saved = storage.set_logistics_colors(task_id, colors)
+            return _ok_result("saved", {"colors": saved})
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_human_update_logistics", meta=APP_ONLY_META)
+    def app_human_update_logistics(task_id: str, kind: str, items: list[dict[str, Any]]) -> types.CallToolResult:
+        try:
+            res = storage.upsert_logistics_items(task_id, kind, items, actor="human")
+            board = storage.get_logistics_board(task_id)
+            return _ok_result("updated", {"update_result": res, "logistics_board": board})
+        except Exception as exc:
+            return _error_result(str(exc))
 
     @mcp.tool(name="app_unlock_field", meta=APP_ONLY_META)
     def app_unlock_field(task_id: str, entity_key: str, field: str) -> types.CallToolResult:
