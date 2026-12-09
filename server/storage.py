@@ -2733,3 +2733,64 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
         out_dir = Path(ws) / "保障导出" if ws and Path(ws).exists() else (self.inbox_dir / task_id / "保障导出")
         paths = self.logistics.export_excel(task_id, out_dir, kind=kind)
         return {"exported_paths": paths}
+
+    def sync_logistics_trips_from_master(
+        self,
+        task_id: str,
+        column_map: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        with self._tasks_lock():
+            task = self.get_task(task_id)
+            if task is None:
+                raise KeyError(f"Task not found: {task_id}")
+            master_path = self._resolve_master_path(task)
+        if not master_path or not Path(master_path).exists():
+            raise FileNotFoundError("未找到可用的主汇总表，请先绑定主表路径。")
+        return self.logistics.sync_trips_from_master(task_id, master_path, column_map=column_map)
+
+    def apply_logistics_flight_templates(self, task_id: str) -> dict[str, Any]:
+        with self._tasks_lock():
+            if self.get_task(task_id) is None:
+                raise KeyError(f"Task not found: {task_id}")
+        return self.logistics.apply_flight_templates(task_id)
+
+    def update_logistics_guest_attendance(
+        self,
+        task_id: str,
+        guest_id: str,
+        attendance_status: str,
+        *,
+        release_assignments: bool = False,
+    ) -> dict[str, Any]:
+        with self._tasks_lock():
+            if self.get_task(task_id) is None:
+                raise KeyError(f"Task not found: {task_id}")
+        return self.logistics.update_guest_attendance(
+            task_id,
+            guest_id,
+            attendance_status,
+            release_assignments=release_assignments,
+        )
+
+    def save_logistics_hotels_config(
+        self,
+        task_id: str,
+        hotels_config: list[dict[str, Any]],
+        *,
+        sync_rooms: bool = True,
+    ) -> dict[str, Any]:
+        with self._tasks_lock():
+            if self.get_task(task_id) is None:
+                raise KeyError(f"Task not found: {task_id}")
+        return self.logistics.save_hotels_config(task_id, hotels_config, sync_rooms=sync_rooms)
+
+    def logistics_room_action(
+        self,
+        task_id: str,
+        action: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        with self._tasks_lock():
+            if self.get_task(task_id) is None:
+                raise KeyError(f"Task not found: {task_id}")
+        return self.logistics.room_action(task_id, action, payload=payload)

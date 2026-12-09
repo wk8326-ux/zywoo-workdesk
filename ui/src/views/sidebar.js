@@ -108,6 +108,18 @@ export function renderSidebar() {
             ${icon('archive')}
           </button>
         </div>
+        ${isActive && !collapsed ? (() => {
+          const curSub = state.projectSubTab?.[p.id] || 'overview';
+          const lgc = state.logisticsBoards?.[p.id]?.counts;
+          return `
+            <div class="sb-proj-subnav">
+              <button type="button" class="sb-proj-subitem ${curSub === 'overview' ? 'is-active' : ''}" data-action="set-project-subtab" data-id="${esc(p.id)}" data-subtab="overview"><span>总览与对话</span></button>
+              <button type="button" class="sb-proj-subitem ${curSub === 'trips' ? 'is-active' : ''}" data-action="set-project-subtab" data-id="${esc(p.id)}" data-subtab="trips"><span>行程与接送</span>${lgc && lgc.missing_trip > 0 ? `<span class="sb-sub-badge tabular">缺 ${lgc.missing_trip}</span>` : ''}</button>
+              <button type="button" class="sb-proj-subitem ${curSub === 'rooms' ? 'is-active' : ''}" data-action="set-project-subtab" data-id="${esc(p.id)}" data-subtab="rooms"><span>住宿分房</span>${lgc && lgc.unassigned_room > 0 ? `<span class="sb-sub-badge tabular">待分 ${lgc.unassigned_room}</span>` : ''}</button>
+              <button type="button" class="sb-proj-subitem ${curSub === 'meals' ? 'is-active' : ''}" data-action="set-project-subtab" data-id="${esc(p.id)}" data-subtab="meals"><span>用餐排桌</span></button>
+            </div>
+          `;
+        })() : ''}
       `;
     })
     .join('');

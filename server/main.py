@@ -181,7 +181,7 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
         name="submit_task_for_review",
         title="回写任务汇总结果与待确认冲突",
         description=(
-            "AI 完成汇总或经验执行后调用此工具回写结果：传入 task_id、结构化 Markdown 摘要 summary（多部门/多分类统计请用紧凑 Markdown 表格呈现，首句给结论，不堆公式源码）、"
+            "AI 完成汇总或经验执行后调用此工具回写结果：传入 task_id、简明摘要 summary（默认用自然段或短列表直接汇报，仅在用户明确要求出表或写 @表格 时输出 Markdown 表格，不堆公式源码）、"
             "主汇总表/产出文件绝对路径列表 artifact_paths、简短增减数字标签 stats_delta（如 '+6 · 共333人' 或纯修改 '±0 · 共333人'），"
             "以及可选待确认异议 conflicts（建议含 desc/option_a/option_b 及 target_name/dept/meta/affected_count/action_tag；"
             "口径统一使用 核减/保留/覆盖/重复跳过/残缺跳过）。"
@@ -807,6 +807,114 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
             res = storage.upsert_logistics_items(task_id, kind, items, actor="human")
             board = storage.get_logistics_board(task_id)
             return _ok_result("updated", {"update_result": res, "logistics_board": board})
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_sync_trips_from_master", meta=APP_ONLY_META)
+    def app_sync_trips_from_master(
+        task_id: str,
+        column_map: dict[str, str] | None = None,
+    ) -> types.CallToolResult:
+        try:
+            res = storage.sync_logistics_trips_from_master(task_id, column_map=column_map)
+            board = storage.get_logistics_board(task_id)
+            return _ok_result("synced_trips", {"sync_trips_result": res, "logistics_board": board})
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_apply_flight_templates", meta=APP_ONLY_META)
+    def app_apply_flight_templates(task_id: str) -> types.CallToolResult:
+        try:
+            res = storage.apply_logistics_flight_templates(task_id)
+            board = storage.get_logistics_board(task_id)
+            return _ok_result("applied", {"template_result": res, "logistics_board": board})
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_update_guest_attendance", meta=APP_ONLY_META)
+    def app_update_guest_attendance(
+        task_id: str,
+        guest_id: str,
+        attendance_status: str,
+        release_assignments: bool = False,
+    ) -> types.CallToolResult:
+        try:
+            res = storage.update_logistics_guest_attendance(
+                task_id,
+                guest_id,
+                attendance_status,
+                release_assignments=release_assignments,
+            )
+            board = storage.get_logistics_board(task_id)
+            return _ok_result("attendance_updated", {"attendance_result": res, "logistics_board": board})
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_save_hotels_config", meta=APP_ONLY_META)
+    def app_save_hotels_config(
+        task_id: str,
+        hotels_config: list[dict[str, Any]],
+        sync_rooms: bool = True,
+    ) -> types.CallToolResult:
+        try:
+            res = storage.save_logistics_hotels_config(task_id, hotels_config, sync_rooms=sync_rooms)
+            board = storage.get_logistics_board(task_id)
+            return _ok_result("hotels_saved", {"hotels_result": res, "logistics_board": board})
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_logistics_room_action", meta=APP_ONLY_META)
+    def app_logistics_room_action(
+        task_id: str,
+        action: str,
+        payload: dict[str, Any] | None = None,
+    ) -> types.CallToolResult:
+        try:
+            res = storage.logistics_room_action(task_id, action, payload=payload)
+            board = storage.get_logistics_board(task_id)
+            return _ok_result("room_updated", {"action_result": res, "logistics_board": board})
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_clean_dirty_trips_with_agy", meta=APP_ONLY_META)
+    def app_clean_dirty_trips_with_agy(task_id: str) -> types.CallToolResult:
+        try:
+            board = storage.get_logistics_board(task_id)
+            g_map = {g["guest_id"]: g for g in board.get("guests", [])}
+            dirty = [
+                tr for tr in board.get("trips", [])
+                if tr.get("parse_status") == "dirty" and tr.get("raw_text")
+            ]
+            if not dirty:
+                return _ok_result("none_dirty", {"dirty_count": 0})
+            lines = [
+                "【行程残余非规范项清洗（不动原表）】以下仅列出 Python 正则未能拆解的少数原始行程文本。",
+                "请逐条拆解出 trip_date（YYYY-MM-DD 或 MM-DD）、transport_no（航班号/车次）、trip_time（HH:MM）、route（出发-到达）、remark（备注），",
+                "然后直接调用 `logistics_upsert(task_id, kind='trips', items=[...])` 回写入库（每条务必带上对应的 trip_id、guest_id、direction），严禁修改原 Excel 主表：",
+            ]
+            for tr in dirty[:60]:
+                g = g_map.get(tr["guest_id"], {})
+                dir_cn = "返程" if tr.get("direction") == "departure" else "去程"
+                lines.append(
+                    f"- trip_id={tr['trip_id']} | guest_id={tr['guest_id']} | {g.get('name', '')}({g.get('dept', '')}) | {dir_cn} | 原文：{tr.get('raw_text', '')}"
+                )
+            hint = "\n".join(lines)
+            rung_online = False
+            prompt_text = ""
+            if storage.get_doorbell_status(task_id)["online"]:
+                storage.ring_doorbell(task_id=task_id, extra_resolution_note=hint)
+                rung_online = True
+            else:
+                prompt_text = storage.build_dispatch_prompt(
+                    task_id,
+                    extra_resolution_note=hint,
+                    attach_doorbell_loop=True,
+                )
+            snap = storage.get_snapshot()
+            snap["rung_online"] = rung_online
+            snap["dispatch_prompt"] = prompt_text
+            snap["dirty_count"] = len(dirty)
+            return _ok_result("dispatched_clean", snap)
         except Exception as exc:
             return _error_result(str(exc))
 

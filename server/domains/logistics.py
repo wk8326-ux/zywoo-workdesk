@@ -67,6 +67,74 @@ def _normalize_trip_fields(item: dict[str, Any]) -> tuple[str, str, str, str, st
     return t_date, t_time, eta, route, remark
 
 
+_FLIGHT_OR_TRAIN_RE = re.compile(
+    r"\b((?:[A-Z]{2}|[A-Z]\d|\d[A-Z])\d{3,4}|[GDZTKC]\d{1,4})\b",
+    re.IGNORECASE,
+)
+_DATE_YMD_RE = re.compile(r"(\d{4})[\-/.年](\d{1,2})[\-/.月](\d{1,2})日?")
+_DATE_MD_RE = re.compile(r"(?<!\d)(\d{1,2})[月\-/.](\d{1,2})日?(?!\d)")
+_TIME_HM_RE = re.compile(r"(?<!\d)([01]?\d|2[0-3])[:：点]([0-5]\d)(?!\d)")
+_ROUTE_RE = re.compile(r"([\u4e00-\u9fff]{2,6})\s*(?:[-—–→到至飞往]+)\s*([\u4e00-\u9fff]{2,6})")
+
+
+def _col_letter_to_idx(letter: str) -> int | None:
+    lt = str(letter or "").strip().upper()
+    if not lt or not lt.isalpha():
+        return None
+    idx = 0
+    for ch in lt:
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return idx - 1
+
+
+def _parse_raw_trip_cell(time_raw: str, no_raw: str, remark_raw: str = "") -> dict[str, str]:
+    """Deterministic Python regex pre-cleaner for messy Excel flight/train cells."""
+    t_str = str(time_raw or "").strip()
+    n_str = str(no_raw or "").strip()
+    r_str = str(remark_raw or "").strip()
+    combined = " ".join(x for x in (t_str, n_str) if x).strip()
+    if not combined:
+        return {"trip_date": "", "transport_no": "", "trip_time": "", "route": "", "remark": r_str, "raw_text": "", "parse_status": "empty"}
+
+    transport_no = ""
+    m_no = _FLIGHT_OR_TRAIN_RE.search(n_str) or _FLIGHT_OR_TRAIN_RE.search(t_str)
+    if m_no:
+        transport_no = m_no.group(1).upper()
+
+    trip_date = ""
+    m_ymd = _DATE_YMD_RE.search(combined)
+    if m_ymd:
+        trip_date = f"{int(m_ymd.group(1)):04d}-{int(m_ymd.group(2)):02d}-{int(m_ymd.group(3)):02d}"
+    else:
+        m_md = _DATE_MD_RE.search(combined)
+        if m_md:
+            mm, dd = int(m_md.group(1)), int(m_md.group(2))
+            if 1 <= mm <= 12 and 1 <= dd <= 31:
+                trip_date = f"{mm:02d}-{dd:02d}"
+
+    trip_time = ""
+    m_hm = _TIME_HM_RE.search(combined)
+    if m_hm:
+        trip_time = f"{int(m_hm.group(1)):02d}:{int(m_hm.group(2)):02d}"
+
+    route = ""
+    m_rt = _ROUTE_RE.search(combined)
+    if m_rt:
+        route = f"{m_rt.group(1)}-{m_rt.group(2)}"
+
+    parse_status = "clean" if transport_no else "dirty"
+    remark = r_str if r_str else (combined if parse_status == "dirty" else "")
+    return {
+        "trip_date": trip_date,
+        "transport_no": transport_no,
+        "trip_time": trip_time,
+        "route": route,
+        "remark": remark,
+        "raw_text": combined,
+        "parse_status": parse_status,
+    }
+
+
 def _make_guest_id(name: str, dept: str = "") -> str:
     nm = str(name or "").strip()
     dp = str(dept or "").strip()
@@ -289,11 +357,34 @@ class LogisticsStore:
             );
             """
         )
-        # Idempotent schema migration for symmetric 5-field trips (date, no, time, route, remark)
-        existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(trips)").fetchall()}
-        for col_name in ("trip_date", "trip_time", "route", "remark"):
-            if col_name not in existing_cols:
-                conn.execute(f"ALTER TABLE trips ADD COLUMN {col_name} TEXT DEFAULT ''")
+        # Idempotent schema migrations (v1.1.2 + v1.1.3)
+        trip_cols = {r[1] for r in conn.execute("PRAGMA table_info(trips)").fetchall()}
+        for col_name, col_def in (
+            ("trip_date", "TEXT DEFAULT ''"),
+            ("trip_time", "TEXT DEFAULT ''"),
+            ("route", "TEXT DEFAULT ''"),
+            ("remark", "TEXT DEFAULT ''"),
+            ("raw_text", "TEXT DEFAULT ''"),
+            ("parse_status", "TEXT DEFAULT 'clean'"),
+        ):
+            if col_name not in trip_cols:
+                conn.execute(f"ALTER TABLE trips ADD COLUMN {col_name} {col_def}")
+
+        guest_cols = {r[1] for r in conn.execute("PRAGMA table_info(guests)").fetchall()}
+        if "attendance_status" not in guest_cols:
+            conn.execute("ALTER TABLE guests ADD COLUMN attendance_status TEXT DEFAULT 'confirmed'")
+
+        room_cols = {r[1] for r in conn.execute("PRAGMA table_info(rooms)").fetchall()}
+        for col_name, col_def in (
+            ("extra_cap", "INTEGER DEFAULT 0"),
+            ("locked", "INTEGER DEFAULT 0"),
+            ("checked_in", "INTEGER DEFAULT 0"),
+            ("hotel_id", "TEXT DEFAULT ''"),
+            ("room_type_id", "TEXT DEFAULT ''"),
+            ("unit_price", "REAL DEFAULT 0"),
+        ):
+            if col_name not in room_cols:
+                conn.execute(f"ALTER TABLE rooms ADD COLUMN {col_name} {col_def}")
 
     # ------------------------------------------------------------------
     # Customizable 3-color review palette
@@ -840,18 +931,12 @@ class LogisticsStore:
         for tr in trips:
             trips_by_guest[tr["guest_id"]].append(tr)
 
-        # 1. Missing arrival trip & late arrival (>20:00)
+        # 1. Late arrival (>20:00) for active confirmed guests (missing trip is a neutral gap, NOT a red conflict)
         for gid, g in guests.items():
+            if g.get("attendance_status") == "cancelled":
+                continue
             g_trips = trips_by_guest.get(gid, [])
             arr_trips = [t for t in g_trips if t["direction"] == "arrival" and t.get("transport_no")]
-            if not arr_trips:
-                alerts.append({
-                    "id": f"miss_trip_{gid}",
-                    "module": "trips",
-                    "target_id": gid,
-                    "severity": "conflict",
-                    "desc": f"「{g['name']}」尚未登记去程航班/车次",
-                })
             for at in arr_trips:
                 dt = _parse_date_loose(at.get("eta", ""))
                 if dt and dt.hour >= 20:
@@ -907,18 +992,19 @@ class LogisticsStore:
                         "desc": f"车次「{trf['label'] or trf['transfer_id']}」同车嘉宾落地跨度达 {span_min} 分钟（超过 90 分钟）",
                     })
 
-        # 3. Room over-capacity & mixed gender in non-human-locked twin rooms
+        # 3. Room over-capacity & mixed gender (unless human locked)
         roomed_guests: set[str] = set()
         for rm in rooms:
             slots = _normalize_slots(rm["slots_json"])
             rm_label = f"{rm['hotel_name']} {rm['room_no'] or rm['room_type']}".strip()
-            if len(slots) > int(rm["capacity"]):
+            max_cap = int(rm["capacity"]) + int(rm.get("extra_cap") or 0)
+            if len(slots) > max_cap:
                 alerts.append({
                     "id": f"rm_cap_{rm['room_id']}",
                     "module": "rooms",
                     "target_id": rm["room_id"],
                     "severity": "conflict",
-                    "desc": f"房间「{rm_label}」超员（{len(slots)}/{rm['capacity']}，含占位）",
+                    "desc": f"房间「{rm_label}」超员（{len(slots)}/{max_cap}，含占位）",
                 })
             genders: set[str] = set()
             for sl in slots:
@@ -928,7 +1014,8 @@ class LogisticsStore:
                     gd = str(guests.get(gid, {}).get("gender") or "").strip()
                     if gd in ("男", "女"):
                         genders.add(gd)
-            if len(genders) > 1 and rm.get("review_state") != "human_edited":
+            is_locked = bool(rm.get("locked")) or rm.get("review_state") == "human_edited"
+            if len(genders) > 1 and not is_locked:
                 alerts.append({
                     "id": f"rm_sex_{rm['room_id']}",
                     "module": "rooms",
@@ -936,6 +1023,23 @@ class LogisticsStore:
                     "severity": "conflict",
                     "desc": f"房间「{rm_label}」存在异性合住，请人工核对调整",
                 })
+
+        # 3b. Cross-table linkage: cancelled guest still occupying transfer or room
+        for gid, g in guests.items():
+            if g.get("attendance_status") == "cancelled":
+                occ_parts = []
+                if gid in picked_guests:
+                    occ_parts.append("接送机")
+                if gid in roomed_guests:
+                    occ_parts.append("住宿床位")
+                if occ_parts:
+                    alerts.append({
+                        "id": f"cancel_occ_{gid}",
+                        "module": "trips",
+                        "target_id": gid,
+                        "severity": "conflict",
+                        "desc": f"「{g['name']}」已标为未成行，仍占用{'与'.join(occ_parts)}，请核实后一键释放",
+                    })
 
         # 4. Meal over-capacity
         for ml in meals:
@@ -952,10 +1056,571 @@ class LogisticsStore:
         return alerts
 
     # ------------------------------------------------------------------
+    # v1.1.3: Read-only Master Column-Mapped Trip Sync, Flight Templates,
+    # Cross-Table Attendance Linkage, and Multi-Hotel Room v2 Engine
+    # ------------------------------------------------------------------
+    def sync_trips_from_master(
+        self,
+        task_id: str,
+        master_path: str | Path,
+        column_map: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Read-only extraction of raw flight columns from master Excel + Python regex pre-clean."""
+        headers, rows = read_sheet_table(master_path)
+        if not headers:
+            raise ValueError(f"未能从主表读取有效数据：{master_path}")
+
+        saved_map: dict[str, str] = {}
+        with self._connect(task_id) as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key = 'trip_column_map'").fetchone()
+            if row:
+                try:
+                    saved_map = json.loads(row["value"]) or {}
+                except Exception:
+                    saved_map = {}
+
+        effective_map = dict(saved_map)
+        if isinstance(column_map, dict):
+            for k in ("arr_time_col", "arr_no_col", "dep_time_col", "dep_no_col", "remark_col"):
+                if k in column_map:
+                    effective_map[k] = str(column_map[k] or "").strip().upper()
+
+        def _resolve_header(map_key: str, keywords: tuple[str, ...]) -> tuple[str | None, str]:
+            letter = str(effective_map.get(map_key) or "").strip().upper()
+            if letter:
+                idx = _col_letter_to_idx(letter)
+                if idx is not None and 0 <= idx < len(headers):
+                    return headers[idx], letter
+            found = _find_col(headers, keywords)
+            if found and found in headers:
+                ci = headers.index(found)
+                col_lt = ""
+                n = ci + 1
+                while n > 0:
+                    n, rem = divmod(n - 1, 26)
+                    col_lt = chr(65 + rem) + col_lt
+                return found, col_lt
+            return None, letter
+
+        name_col = _find_col(headers, ("姓名", "名字"))
+        if not name_col:
+            raise ValueError("主表中未找到「姓名」列")
+        dept_col = _find_col(headers, ("部门", "部局"))
+        arr_time_h, arr_time_lt = _resolve_header("arr_time_col", ("去程时间", "到达时间", "落地时间", "来程时间"))
+        arr_no_h, arr_no_lt = _resolve_header("arr_no_col", ("去程航班", "去程车次", "来程航班", "航班号"))
+        dep_time_h, dep_time_lt = _resolve_header("dep_time_col", ("返程时间", "回程时间", "离开时间"))
+        dep_no_h, dep_no_lt = _resolve_header("dep_no_col", ("返程航班", "返程车次", "回程航班"))
+        remark_h, remark_lt = _resolve_header("remark_col", ("备注", "说明", "行程备注"))
+
+        resolved_map = {
+            "arr_time_col": arr_time_lt,
+            "arr_no_col": arr_no_lt,
+            "dep_time_col": dep_time_lt,
+            "dep_no_col": dep_no_lt,
+            "remark_col": remark_lt,
+        }
+
+        now = _now_iso()
+        cleaned = 0
+        dirty = 0
+        skipped_locked = 0
+
+        with self._connect(task_id) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('trip_column_map', ?)",
+                (json.dumps(resolved_map, ensure_ascii=False),),
+            )
+            guest_rows = conn.execute("SELECT guest_id, name, dept FROM guests").fetchall()
+            by_key = {r["guest_id"]: r["guest_id"] for r in guest_rows}
+            by_name: dict[str, list[str]] = defaultdict(list)
+            for r in guest_rows:
+                by_name[r["name"]].append(r["guest_id"])
+
+            for r in rows:
+                nm = str(r.get(name_col, "")).strip()
+                if not nm:
+                    continue
+                dp = str(r.get(dept_col, "")).strip() if dept_col else ""
+                gid = _make_guest_id(nm, dp)
+                if gid not in by_key and len(by_name.get(nm, [])) == 1:
+                    gid = by_name[nm][0]
+                if gid not in by_key:
+                    continue
+                rk_raw = str(r.get(remark_h, "")).strip() if remark_h else ""
+
+                for direction, t_h, n_h in (
+                    ("arrival", arr_time_h, arr_no_h),
+                    ("departure", dep_time_h, dep_no_h),
+                ):
+                    t_raw = str(r.get(t_h, "")).strip() if t_h else ""
+                    n_raw = str(r.get(n_h, "")).strip() if n_h else ""
+                    if not t_raw and not n_raw:
+                        continue
+                    parsed = _parse_raw_trip_cell(t_raw, n_raw, rk_raw)
+                    if parsed["parse_status"] == "empty":
+                        continue
+                    trp_id = f"trp_{direction[:3]}_{gid}"
+                    cur = conn.execute("SELECT review_state FROM trips WHERE trip_id = ?", (trp_id,)).fetchone()
+                    if cur and cur["review_state"] == "human_edited":
+                        skipped_locked += 1
+                        continue
+                    eta = f"{parsed['trip_date']} {parsed['trip_time']}".strip()
+                    conn.execute(
+                        """
+                        INSERT INTO trips(
+                            trip_id, guest_id, direction, transport_no, terminal, eta,
+                            trip_date, trip_time, route, remark, raw_text, parse_status,
+                            status, review_state, source_note, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ontime', 'confirmed', '原表规则预清洗', ?)
+                        ON CONFLICT(trip_id) DO UPDATE SET
+                            transport_no=excluded.transport_no,
+                            terminal=excluded.terminal,
+                            eta=excluded.eta,
+                            trip_date=excluded.trip_date,
+                            trip_time=excluded.trip_time,
+                            route=excluded.route,
+                            remark=excluded.remark,
+                            raw_text=excluded.raw_text,
+                            parse_status=excluded.parse_status,
+                            updated_at=excluded.updated_at
+                        """,
+                        (
+                            trp_id, gid, direction, parsed["transport_no"], parsed["route"], eta,
+                            parsed["trip_date"], parsed["trip_time"], parsed["route"], parsed["remark"],
+                            parsed["raw_text"], parsed["parse_status"], now,
+                        ),
+                    )
+                    if parsed["parse_status"] == "clean":
+                        cleaned += 1
+                    else:
+                        dirty += 1
+
+        return {
+            "cleaned": cleaned,
+            "dirty": dirty,
+            "skipped_locked": skipped_locked,
+            "column_map": resolved_map,
+        }
+
+    def apply_flight_templates(self, task_id: str) -> dict[str, Any]:
+        """Propagate time & route across all passengers sharing the same (direction, trip_date, transport_no)."""
+        now = _now_iso()
+        templates: dict[tuple[str, str, str], dict[str, str]] = {}
+        updated = 0
+        with self._connect(task_id) as conn:
+            trips = [dict(r) for r in conn.execute("SELECT * FROM trips").fetchall()]
+            for tr in trips:
+                no = str(tr.get("transport_no") or "").strip().upper()
+                dt = str(tr.get("trip_date") or "").strip()
+                if not no or not dt:
+                    continue
+                key = (tr["direction"], dt, no)
+                slot = templates.setdefault(key, {"trip_time": "", "route": ""})
+                if tr.get("trip_time") and not slot["trip_time"]:
+                    slot["trip_time"] = str(tr["trip_time"]).strip()
+                if (tr.get("route") or tr.get("terminal")) and not slot["route"]:
+                    slot["route"] = str(tr.get("route") or tr.get("terminal")).strip()
+
+            valid_templates = {k: v for k, v in templates.items() if v["trip_time"] or v["route"]}
+            for tr in trips:
+                no = str(tr.get("transport_no") or "").strip().upper()
+                dt = str(tr.get("trip_date") or "").strip()
+                tpl = valid_templates.get((tr["direction"], dt, no))
+                if not tpl:
+                    continue
+                new_time = str(tr.get("trip_time") or "").strip() or tpl["trip_time"]
+                new_route = str(tr.get("route") or tr.get("terminal") or "").strip() or tpl["route"]
+                if new_time != str(tr.get("trip_time") or "").strip() or new_route != str(tr.get("route") or "").strip():
+                    new_eta = f"{dt} {new_time}".strip()
+                    conn.execute(
+                        "UPDATE trips SET trip_time = ?, route = ?, terminal = ?, eta = ?, updated_at = ? WHERE trip_id = ?",
+                        (new_time, new_route, new_route, new_eta, now, tr["trip_id"]),
+                    )
+                    updated += 1
+        return {"templates_found": len(valid_templates), "updated_count": updated}
+
+    def update_guest_attendance(
+        self,
+        task_id: str,
+        guest_id: str,
+        attendance_status: str,
+        *,
+        release_assignments: bool = False,
+    ) -> dict[str, Any]:
+        """Update guest attendance_status (`confirmed`|`delayed`|`cancelled`) and optionally release transfers & rooms."""
+        st = str(attendance_status or "confirmed").strip().lower()
+        if st not in ("confirmed", "delayed", "cancelled"):
+            raise ValueError(f"不支持的参会状态：{attendance_status}")
+        now = _now_iso()
+        released_transfers = 0
+        released_rooms = 0
+        with self._connect(task_id) as conn:
+            conn.execute(
+                "UPDATE guests SET attendance_status = ?, updated_at = ? WHERE guest_id = ?",
+                (st, now, guest_id),
+            )
+            if release_assignments:
+                for tf in conn.execute("SELECT transfer_id, slots_json FROM transfers").fetchall():
+                    slots = _normalize_slots(tf["slots_json"])
+                    new_slots = [sl for sl in slots if not (sl["type"] == "guest" and sl["guest_id"] == guest_id)]
+                    if len(new_slots) != len(slots):
+                        conn.execute(
+                            "UPDATE transfers SET slots_json = ?, updated_at = ? WHERE transfer_id = ?",
+                            (json.dumps(new_slots, ensure_ascii=False), now, tf["transfer_id"]),
+                        )
+                        released_transfers += 1
+                for rm in conn.execute("SELECT room_id, slots_json FROM rooms").fetchall():
+                    slots = _normalize_slots(rm["slots_json"])
+                    new_slots = [sl for sl in slots if not (sl["type"] == "guest" and sl["guest_id"] == guest_id)]
+                    if len(new_slots) != len(slots):
+                        conn.execute(
+                            "UPDATE rooms SET slots_json = ?, updated_at = ? WHERE room_id = ?",
+                            (json.dumps(new_slots, ensure_ascii=False), now, rm["room_id"]),
+                        )
+                        released_rooms += 1
+        return {
+            "guest_id": guest_id,
+            "attendance_status": st,
+            "released_transfers": released_transfers,
+            "released_rooms": released_rooms,
+        }
+
+    def save_hotels_config(
+        self,
+        task_id: str,
+        hotels_config: list[dict[str, Any]],
+        *,
+        sync_rooms: bool = True,
+    ) -> dict[str, Any]:
+        """Persist multi-hotel room type quotas & pricing and reconcile SQLite rooms cleanly."""
+        now = _now_iso()
+        normalized: list[dict[str, Any]] = []
+        valid_hotel_ids: set[str] = set()
+        valid_type_ids: set[str] = set()
+        for h_idx, h in enumerate(hotels_config or []):
+            hid = str(h.get("id") or f"h_{uuid.uuid4().hex[:8]}").strip()
+            hname = str(h.get("name") or f"酒店{h_idx + 1}").strip()
+            valid_hotel_ids.add(hid)
+            rtypes = []
+            for t_idx, rt in enumerate(h.get("roomTypes") or []):
+                rtid = str(rt.get("id") or f"{hid}_rt_{t_idx + 1}").strip()
+                valid_type_ids.add(rtid)
+                rtypes.append({
+                    "id": rtid,
+                    "name": str(rt.get("name") or "标间").strip(),
+                    "cap": max(1, int(rt.get("cap") or 2)),
+                    "count": max(1, int(rt.get("count") or 1)),
+                    "unit_price": max(0.0, float(rt.get("unit_price") or 0)),
+                    "order": int(rt.get("order") or (t_idx + 1)),
+                })
+            normalized.append({
+                "id": hid,
+                "name": hname,
+                "billing_mode": str(h.get("billing_mode") or "checked_in"),
+                "nights": max(1, int(h.get("nights") or 1)),
+                "discount": max(0.1, min(1.0, float(h.get("discount") or 1.0))),
+                "roomTypes": rtypes,
+            })
+
+        returned_guests = 0
+        with self._connect(task_id) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('hotels_config', ?)",
+                (json.dumps(normalized, ensure_ascii=False),),
+            )
+            if sync_rooms:
+                all_rooms = [dict(r) for r in conn.execute("SELECT * FROM rooms ORDER BY rowid").fetchall()]
+                for rm in all_rooms:
+                    if rm["hotel_id"] and (rm["hotel_id"] not in valid_hotel_ids or (rm["room_type_id"] and rm["room_type_id"] not in valid_type_ids)):
+                        slots = _normalize_slots(rm["slots_json"])
+                        returned_guests += sum(1 for sl in slots if sl["type"] == "guest")
+                        conn.execute("DELETE FROM rooms WHERE room_id = ?", (rm["room_id"],))
+
+                for h in normalized:
+                    hid = h["id"]
+                    hname = h["name"]
+                    for t_idx, rt in enumerate(h["roomTypes"]):
+                        rtid = rt["id"]
+                        existing = [
+                            dict(r)
+                            for r in conn.execute(
+                                "SELECT * FROM rooms WHERE hotel_id = ? AND room_type_id = ? ORDER BY rowid",
+                                (hid, rtid),
+                            ).fetchall()
+                        ]
+                        for ex in existing:
+                            conn.execute(
+                                "UPDATE rooms SET hotel_name = ?, room_type = ?, capacity = ?, unit_price = ?, updated_at = ? WHERE room_id = ?",
+                                (hname, rt["name"], rt["cap"], rt["unit_price"], now, ex["room_id"]),
+                            )
+                        target_cnt = rt["count"]
+                        if target_cnt > len(existing):
+                            for k in range(1, target_cnt - len(existing) + 1):
+                                seq = len(existing) + k
+                                rid = f"{rtid}_r_{uuid.uuid4().hex[:6]}"
+                                rno = f"{(t_idx + 1) * 100 + seq}"
+                                conn.execute(
+                                    """
+                                    INSERT INTO rooms(
+                                        room_id, hotel_id, room_type_id, hotel_name, room_type, room_no,
+                                        capacity, extra_cap, locked, checked_in, unit_price, slots_json,
+                                        review_state, source_note, updated_at
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, '[]', 'confirmed', '酒店配置', ?)
+                                    """,
+                                    (rid, hid, rtid, hname, rt["name"], rno, rt["cap"], rt["unit_price"], now),
+                                )
+                        elif target_cnt < len(existing):
+                            to_remove = len(existing) - target_cnt
+                            parsed_ex = [(ex, _normalize_slots(ex["slots_json"])) for ex in existing]
+                            candidates = (
+                                [ex for ex, sl in reversed(parsed_ex) if len(sl) == 0 and not ex.get("locked")]
+                                + [ex for ex, sl in reversed(parsed_ex) if len(sl) == 0 and ex.get("locked")]
+                                + [ex for ex, sl in reversed(parsed_ex) if len(sl) > 0]
+                            )
+                            for cand in candidates[:to_remove]:
+                                sls = _normalize_slots(cand["slots_json"])
+                                returned_guests += sum(1 for sl in sls if sl["type"] == "guest")
+                                conn.execute("DELETE FROM rooms WHERE room_id = ?", (cand["room_id"],))
+
+        return {"hotels_count": len(normalized), "returned_guests": returned_guests}
+
+    def room_action(self, task_id: str, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Atomic interactive room actions for the v2 accommodation canvas."""
+        act = str(action or "").strip().lower()
+        data = payload or {}
+        now = _now_iso()
+
+        with self._connect(task_id) as conn:
+            if act == "place_guest":
+                gid = str(data.get("guest_id") or "").strip()
+                rid = str(data.get("room_id") or "").strip()
+                if not gid or not rid:
+                    raise ValueError("缺少人员或目标房间 ID")
+                rm = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+                if not rm:
+                    raise ValueError("目标房间不存在")
+                cur_slots = _normalize_slots(rm["slots_json"])
+                if any(sl["type"] == "guest" and sl["guest_id"] == gid for sl in cur_slots):
+                    return {"status": "already_in_room"}
+                max_cap = int(rm["capacity"]) + int(rm["extra_cap"] or 0)
+                if len(cur_slots) >= max_cap:
+                    raise ValueError(f"房间 {rm['room_no'] or rid} 已满（{len(cur_slots)}/{max_cap}），如需加床请选中房间后在顶部点「增加床位」")
+                for other in conn.execute("SELECT room_id, slots_json FROM rooms").fetchall():
+                    oslots = _normalize_slots(other["slots_json"])
+                    filtered = [sl for sl in oslots if not (sl["type"] == "guest" and sl["guest_id"] == gid)]
+                    if len(filtered) != len(oslots):
+                        conn.execute(
+                            "UPDATE rooms SET slots_json = ?, updated_at = ? WHERE room_id = ?",
+                            (json.dumps(filtered, ensure_ascii=False), now, other["room_id"]),
+                        )
+                cur_slots.append({"type": "guest", "guest_id": gid})
+                conn.execute(
+                    "UPDATE rooms SET slots_json = ?, updated_at = ? WHERE room_id = ?",
+                    (json.dumps(cur_slots, ensure_ascii=False), now, rid),
+                )
+                return {"status": "placed", "room_id": rid, "guest_id": gid}
+
+            if act == "remove_slot":
+                rid = str(data.get("room_id") or "").strip()
+                idx = int(data.get("slot_index", -1))
+                rm = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+                if rm:
+                    slots = _normalize_slots(rm["slots_json"])
+                    if 0 <= idx < len(slots):
+                        slots.pop(idx)
+                        conn.execute(
+                            "UPDATE rooms SET slots_json = ?, updated_at = ? WHERE room_id = ?",
+                            (json.dumps(slots, ensure_ascii=False), now, rid),
+                        )
+                return {"status": "removed"}
+
+            if act == "remove_guest_from_all":
+                gid = str(data.get("guest_id") or "").strip()
+                for other in conn.execute("SELECT room_id, slots_json FROM rooms").fetchall():
+                    oslots = _normalize_slots(other["slots_json"])
+                    filtered = [sl for sl in oslots if not (sl["type"] == "guest" and sl["guest_id"] == gid)]
+                    if len(filtered) != len(oslots):
+                        conn.execute(
+                            "UPDATE rooms SET slots_json = ?, updated_at = ? WHERE room_id = ?",
+                            (json.dumps(filtered, ensure_ascii=False), now, other["room_id"]),
+                        )
+                return {"status": "returned_to_pool"}
+
+            if act == "toggle_lock":
+                rid = str(data.get("room_id") or "").strip()
+                rm = conn.execute("SELECT locked FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+                if rm:
+                    nxt = 0 if int(rm["locked"] or 0) else 1
+                    conn.execute("UPDATE rooms SET locked = ?, updated_at = ? WHERE room_id = ?", (nxt, now, rid))
+                    return {"status": "ok", "locked": bool(nxt)}
+                return {"status": "not_found"}
+
+            if act == "toggle_checkin":
+                rid = str(data.get("room_id") or "").strip()
+                rm = conn.execute("SELECT checked_in FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+                if rm:
+                    nxt = 0 if int(rm["checked_in"] or 0) else 1
+                    conn.execute("UPDATE rooms SET checked_in = ?, updated_at = ? WHERE room_id = ?", (nxt, now, rid))
+                    return {"status": "ok", "checked_in": bool(nxt)}
+                return {"status": "not_found"}
+
+            if act == "add_placeholder":
+                rid = str(data.get("room_id") or "").strip()
+                label = str(data.get("label") or "单住占位").strip()
+                rm = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+                if not rm:
+                    raise ValueError("房间不存在")
+                slots = _normalize_slots(rm["slots_json"])
+                max_cap = int(rm["capacity"]) + int(rm["extra_cap"] or 0)
+                if len(slots) >= max_cap:
+                    raise ValueError("该房间床位已满，无法再设占位")
+                slots.append({"type": "placeholder", "label": label})
+                conn.execute(
+                    "UPDATE rooms SET slots_json = ?, locked = 1, updated_at = ? WHERE room_id = ?",
+                    (json.dumps(slots, ensure_ascii=False), now, rid),
+                )
+                return {"status": "ok", "locked": True}
+
+            if act == "extra_bed":
+                rid = str(data.get("room_id") or "").strip()
+                rm = conn.execute("SELECT extra_cap FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+                if rm:
+                    nxt = int(rm["extra_cap"] or 0) + 1
+                    conn.execute("UPDATE rooms SET extra_cap = ?, locked = 1, updated_at = ? WHERE room_id = ?", (nxt, now, rid))
+                    return {"status": "ok", "extra_cap": nxt}
+                return {"status": "not_found"}
+
+            if act == "reduce_bed":
+                rid = str(data.get("room_id") or "").strip()
+                rm = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+                if rm and int(rm["extra_cap"] or 0) > 0:
+                    slots = _normalize_slots(rm["slots_json"])
+                    next_max = int(rm["capacity"]) + int(rm["extra_cap"]) - 1
+                    if len(slots) > next_max:
+                        raise ValueError("请先移出多余人员或占位再减少床位")
+                    conn.execute(
+                        "UPDATE rooms SET extra_cap = ?, updated_at = ? WHERE room_id = ?",
+                        (int(rm["extra_cap"]) - 1, now, rid),
+                    )
+                    return {"status": "ok"}
+                return {"status": "noop"}
+
+            if act == "rename_room":
+                rid = str(data.get("room_id") or "").strip()
+                rno = str(data.get("room_no") or "").strip()
+                if rid and rno:
+                    conn.execute("UPDATE rooms SET room_no = ?, updated_at = ? WHERE room_id = ?", (rno, now, rid))
+                return {"status": "ok"}
+
+            if act == "add_one_room":
+                hid = str(data.get("hotel_id") or "").strip()
+                rtid = str(data.get("room_type_id") or "").strip()
+                hname = str(data.get("hotel_name") or "").strip()
+                rtname = str(data.get("room_type") or "标间").strip()
+                cap = max(1, int(data.get("capacity") or 2))
+                uprice = max(0.0, float(data.get("unit_price") or 0))
+                cnt = conn.execute(
+                    "SELECT COUNT(*) FROM rooms WHERE hotel_id = ? AND room_type_id = ?",
+                    (hid, rtid),
+                ).fetchone()[0]
+                rid = f"{rtid}_r_{uuid.uuid4().hex[:6]}"
+                rno = f"{rtname[:1]}{cnt + 1}"
+                conn.execute(
+                    """
+                    INSERT INTO rooms(
+                        room_id, hotel_id, room_type_id, hotel_name, room_type, room_no,
+                        capacity, extra_cap, locked, checked_in, unit_price, slots_json,
+                        review_state, source_note, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, '[]', 'confirmed', '新增房间', ?)
+                    """,
+                    (rid, hid, rtid, hname, rtname, rno, cap, uprice, now),
+                )
+                return {"status": "ok", "room_id": rid}
+
+            if act == "delete_room":
+                rid = str(data.get("room_id") or "").strip()
+                conn.execute("DELETE FROM rooms WHERE room_id = ?", (rid,))
+                return {"status": "deleted"}
+
+            if act == "clear_unlocked":
+                hid = str(data.get("hotel_id") or "").strip()
+                if hid:
+                    rows_rm = conn.execute("SELECT room_id, slots_json FROM rooms WHERE hotel_id = ? AND COALESCE(locked, 0) = 0", (hid,)).fetchall()
+                else:
+                    rows_rm = conn.execute("SELECT room_id, slots_json FROM rooms WHERE COALESCE(locked, 0) = 0").fetchall()
+                cleared = 0
+                for r in rows_rm:
+                    if _normalize_slots(r["slots_json"]):
+                        conn.execute("UPDATE rooms SET slots_json = '[]', checked_in = 0, updated_at = ? WHERE room_id = ?", (now, r["room_id"]))
+                        cleared += 1
+                return {"status": "ok", "cleared": cleared}
+
+            if act == "rough_assign":
+                hid = str(data.get("hotel_id") or "").strip()
+                guests = [dict(r) for r in conn.execute("SELECT * FROM guests WHERE status = 'active' AND COALESCE(attendance_status, 'confirmed') != 'cancelled'").fetchall()]
+                g_map = {g["guest_id"]: g for g in guests}
+                all_rooms = [dict(r) for r in conn.execute("SELECT * FROM rooms ORDER BY rowid").fetchall()]
+                assigned_gids = {
+                    sl["guest_id"]
+                    for rm in all_rooms
+                    for sl in _normalize_slots(rm["slots_json"])
+                    if sl["type"] == "guest"
+                }
+                unassigned = [g for g in guests if g["guest_id"] not in assigned_gids]
+                if not unassigned:
+                    return {"status": "ok", "placed": 0}
+
+                target_rooms = [rm for rm in all_rooms if (not hid or rm["hotel_id"] == hid) and not int(rm.get("locked") or 0)]
+                rm_slots = {rm["room_id"]: _normalize_slots(rm["slots_json"]) for rm in target_rooms}
+
+                males = sorted([g for g in unassigned if g.get("gender") == "男"], key=lambda x: (x.get("dept") or "", x.get("name") or ""))
+                females = sorted([g for g in unassigned if g.get("gender") != "男"], key=lambda x: (x.get("dept") or "", x.get("name") or ""))
+                queue = males + females
+                placed = 0
+                for g in queue:
+                    chosen = None
+                    for rm in target_rooms:
+                        sls = rm_slots[rm["room_id"]]
+                        max_cap = int(rm["capacity"]) + int(rm.get("extra_cap") or 0)
+                        if not sls or len(sls) >= max_cap:
+                            continue
+                        occs = [g_map[s["guest_id"]] for s in sls if s["type"] == "guest" and s["guest_id"] in g_map]
+                        if occs and all(o.get("gender") == g.get("gender") for o in occs) and any(o.get("dept") == g.get("dept") for o in occs):
+                            chosen = rm
+                            break
+                    if not chosen:
+                        for rm in target_rooms:
+                            sls = rm_slots[rm["room_id"]]
+                            max_cap = int(rm["capacity"]) + int(rm.get("extra_cap") or 0)
+                            if not sls or len(sls) >= max_cap:
+                                continue
+                            occs = [g_map[s["guest_id"]] for s in sls if s["type"] == "guest" and s["guest_id"] in g_map]
+                            if occs and all(o.get("gender") == g.get("gender") for o in occs):
+                                chosen = rm
+                                break
+                    if not chosen:
+                        empties = [rm for rm in target_rooms if len(rm_slots[rm["room_id"]]) == 0]
+                        chosen = next((rm for rm in empties if int(rm["capacity"]) >= 2), empties[0] if empties else None)
+                    if chosen:
+                        rm_slots[chosen["room_id"]].append({"type": "guest", "guest_id": g["guest_id"]})
+                        placed += 1
+
+                for rm in target_rooms:
+                    conn.execute(
+                        "UPDATE rooms SET slots_json = ?, updated_at = ? WHERE room_id = ?",
+                        (json.dumps(rm_slots[rm["room_id"]], ensure_ascii=False), now, rm["room_id"]),
+                    )
+                return {"status": "ok", "placed": placed}
+
+        raise ValueError(f"未知房间操作：{action}")
+
+    # ------------------------------------------------------------------
     # Board Snapshot & Excel Exports
     # ------------------------------------------------------------------
     def get_board(self, task_id: str, view: str = "overview") -> dict[str, Any]:
         colors = self.get_colors(task_id)
+        trip_column_map: dict[str, str] = {}
+        hotels_config: list[dict[str, Any]] = []
         with self._connect(task_id) as conn:
             guests = [dict(r) for r in conn.execute("SELECT * FROM guests WHERE status = 'active' ORDER BY dept, name").fetchall()]
             trips = [dict(r) for r in conn.execute("SELECT * FROM trips ORDER BY trip_date, trip_time, eta, guest_id").fetchall()]
@@ -967,8 +1632,20 @@ class LogisticsStore:
                 tr["route"] = rt
                 tr["remark"] = rk
             transfers = [dict(r) for r in conn.execute("SELECT * FROM transfers ORDER BY depart_time, label").fetchall()]
-            rooms = [dict(r) for r in conn.execute("SELECT * FROM rooms ORDER BY hotel_name, room_no, room_id").fetchall()]
+            rooms = [dict(r) for r in conn.execute("SELECT * FROM rooms ORDER BY rowid").fetchall()]
             meals = [dict(r) for r in conn.execute("SELECT * FROM meals ORDER BY meal_date, meal_slot, table_no").fetchall()]
+            m_col = conn.execute("SELECT value FROM meta WHERE key = 'trip_column_map'").fetchone()
+            if m_col:
+                try:
+                    trip_column_map = json.loads(m_col["value"]) or {}
+                except Exception:
+                    trip_column_map = {}
+            m_hc = conn.execute("SELECT value FROM meta WHERE key = 'hotels_config'").fetchone()
+            if m_hc:
+                try:
+                    hotels_config = json.loads(m_hc["value"]) or []
+                except Exception:
+                    hotels_config = []
 
         for col_list in (transfers, rooms, meals):
             for item in col_list:
@@ -987,24 +1664,61 @@ class LogisticsStore:
             for x in lst
             if x.get("review_state") == "human_edited"
         )
-        arr_set = {t["guest_id"] for t in trips if t["direction"] == "arrival" and t.get("transport_no")}
-        roomed_set = {sl["guest_id"] for rm in rooms for sl in rm["slots"] if sl["type"] == "guest"}
-        picked_set = {sl["guest_id"] for tf in transfers for sl in tf["slots"] if sl["type"] == "guest"}
+        active_guests = [g for g in guests if g.get("attendance_status") != "cancelled"]
+        active_gids = {g["guest_id"] for g in active_guests}
+        arr_set = {t["guest_id"] for t in trips if t["direction"] == "arrival" and t.get("transport_no") and t["guest_id"] in active_gids}
+        roomed_set = {sl["guest_id"] for rm in rooms for sl in rm["slots"] if sl["type"] == "guest" and sl["guest_id"] in active_gids}
+        picked_set = {sl["guest_id"] for tf in transfers for sl in tf["slots"] if sl["type"] == "guest" and sl["guest_id"] in active_gids}
+
+        cancelled_occupied = []
+        for g in guests:
+            if g.get("attendance_status") == "cancelled":
+                gid = g["guest_id"]
+                t_lbls = [tf.get("label") or tf["transfer_id"] for tf in transfers if any(s["type"] == "guest" and s["guest_id"] == gid for s in tf["slots"])]
+                r_lbls = [f"{rm.get('hotel_name', '')} {rm.get('room_no') or rm['room_id']}".strip() for rm in rooms if any(s["type"] == "guest" and s["guest_id"] == gid for s in rm["slots"])]
+                if t_lbls or r_lbls:
+                    cancelled_occupied.append({
+                        "guest_id": gid,
+                        "name": g["name"],
+                        "dept": g.get("dept") or "",
+                        "transfers": t_lbls,
+                        "rooms": r_lbls,
+                    })
+
+        dirty_trips = [tr for tr in trips if tr.get("parse_status") == "dirty" and tr.get("raw_text")]
+        trips_blue = sum(1 for x in (*trips, *transfers) if x.get("review_state") == "agent_pending")
+        rooms_blue = sum(1 for x in rooms if x.get("review_state") == "agent_pending")
+        meals_blue = sum(1 for x in meals if x.get("review_state") == "agent_pending")
+        trips_cf = sum(1 for c in conflicts if c.get("module") in ("trips", "transfers"))
+        rooms_cf = sum(1 for c in conflicts if c.get("module") == "rooms")
+        meals_cf = sum(1 for c in conflicts if c.get("module") == "meals")
 
         return {
             "view": view,
             "colors": colors,
+            "trip_column_map": trip_column_map,
+            "hotels_config": hotels_config,
+            "cancelled_occupied": cancelled_occupied,
+            "dirty_trips_count": len(dirty_trips),
             "counts": {
                 "total_guests": len(guests),
+                "active_guests": len(active_guests),
                 "with_arrival_trip": len(arr_set),
-                "missing_trip": max(0, len(guests) - len(arr_set)),
+                "missing_trip": max(0, len(active_guests) - len(arr_set)),
                 "unassigned_pickup": max(0, len(arr_set - picked_set)),
-                "unassigned_room": max(0, len(guests) - len(roomed_set)),
+                "unassigned_room": max(0, len(active_guests) - len(roomed_set)),
                 "rooms_count": len(rooms),
+                "rooms_checked_in": sum(1 for rm in rooms if int(rm.get("checked_in") or 0)),
                 "meals_count": len(meals),
                 "blue_pending": blue_count,
                 "yellow_locked": yellow_count,
                 "red_conflicts": len(conflicts),
+                "trips_blue_pending": trips_blue,
+                "rooms_blue_pending": rooms_blue,
+                "meals_blue_pending": meals_blue,
+                "trips_conflicts": trips_cf,
+                "rooms_conflicts": rooms_cf,
+                "meals_conflicts": meals_cf,
             },
             "guests": guests,
             "trips": trips,
@@ -1019,6 +1733,33 @@ class LogisticsStore:
         guest_map = {g["guest_id"]: g for g in board["guests"]}
         out_dir.mkdir(parents=True, exist_ok=True)
         exported: list[str] = []
+
+        if kind == "trips":
+            arr_map = {t["guest_id"]: t for t in board["trips"] if t["direction"] == "arrival"}
+            dep_map = {t["guest_id"]: t for t in board["trips"] if t["direction"] == "departure"}
+            st_lbl = {"confirmed": "正常", "delayed": "改签/晚到", "cancelled": "未成行"}
+            rows = [["姓名", "部门", "参会状态", "去程日期", "去程航班/车次", "去程时间", "去程出发-到达", "返程日期", "返程航班/车次", "返程时间", "返程出发-到达", "备注"]]
+            for g in board["guests"]:
+                gid = g["guest_id"]
+                at = arr_map.get(gid, {})
+                dt = dep_map.get(gid, {})
+                rows.append([
+                    g["name"],
+                    g.get("dept") or "",
+                    st_lbl.get(g.get("attendance_status") or "confirmed", "正常"),
+                    at.get("trip_date") or "",
+                    at.get("transport_no") or "",
+                    at.get("trip_time") or "",
+                    at.get("route") or "",
+                    dt.get("trip_date") or "",
+                    dt.get("transport_no") or "",
+                    dt.get("trip_time") or "",
+                    dt.get("route") or "",
+                    at.get("remark") or dt.get("remark") or "",
+                ])
+            p = out_dir / "行程与接送汇总表.xlsx"
+            _write_xlsx_table(p, "行程与接送", rows)
+            exported.append(str(p))
 
         if kind in ("all", "transfers"):
             rows = [["方向", "车次", "发车时间", "上车点", "司机", "电话", "座位", "乘车人（含占位）"]]
@@ -1044,7 +1785,7 @@ class LogisticsStore:
             exported.append(str(p))
 
         if kind in ("all", "rooms"):
-            rows = [["酒店", "房型", "房号", "入住", "退房", "占用", "入住人（含单住占位）", "备注"]]
+            rows = [["酒店", "房型", "房号", "核定床位", "实际占用", "确认入住", "锁定", "参考单价", "入住人（含单住占位）", "备注"]]
             for rm in board["rooms"]:
                 names = [
                     f"{guest_map.get(sl['guest_id'], {}).get('name', sl['guest_id'])}({guest_map.get(sl['guest_id'], {}).get('gender', '')})"
@@ -1052,13 +1793,16 @@ class LogisticsStore:
                     else f"[{sl['label']}]"
                     for sl in rm["slots"]
                 ]
+                max_cap = int(rm["capacity"]) + int(rm.get("extra_cap") or 0)
                 rows.append([
                     rm["hotel_name"],
                     rm["room_type"],
                     rm["room_no"],
-                    rm["check_in"],
-                    rm["check_out"],
-                    f"{len(rm['slots'])}/{rm['capacity']}",
+                    str(max_cap),
+                    str(len(rm["slots"])),
+                    "已入住" if int(rm.get("checked_in") or 0) else "未入住",
+                    "已锁定" if int(rm.get("locked") or 0) else "",
+                    str(rm.get("unit_price") or "") if float(rm.get("unit_price") or 0) > 0 else "",
                     "、".join(names),
                     rm["late_arrival_note"] or rm["source_note"],
                 ])

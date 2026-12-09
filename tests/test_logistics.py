@@ -203,5 +203,96 @@ class LogisticsEngineTests(unittest.TestCase):
             self.assertTrue(Path(p_str).exists())
 
 
+
+    def test_v113_master_trip_preclean_templates_linkage_and_rooms_v2(self) -> None:
+        # 1. Master Excel with messy + clean flight columns (read-only)
+        master2 = self.ws / "黑河总表.xlsx"
+        _write_minimal_xlsx(
+            master2,
+            [
+                ["姓名", "部门", "性别", "手机号", "身份证", "去程时间", "去程航班号", "返程时间", "返程航班号", "备注"],
+                ["陈波", "一部", "男", "13800000001", "110101199001011234", "2026-12-15 14:30 北京-黑河", "CA1635", "2026-12-18 10:00", "CA1636", ""],
+                ["陈波", "二部", "男", "13800000002", "110101199001013456", "12月15日", "CA1635", "", "", "同航班缺时间"],
+                ["赵敏", "一部", "女", "13800000003", "110101199001017781", "15号下午先飞哈尔滨再转车", "待定", "", "", "带小孩"],
+                ["孙丽", "一部", "女", "13800000004", "110101199001013308", "", "", "", "", ""],
+            ],
+        )
+        t2 = self.storage.create_task(title="黑河活动v113", workspace_dir=str(self.ws))
+        tid2 = t2["id"]
+        self.storage.update_task_meta(tid2, master_file=str(master2))
+        self.storage.sync_logistics_guests(tid2)
+
+        # Column-mapped read-only sync & regex pre-clean (F=去程时间, G=去程航班号, H=返程时间, I=返程航班号, J=备注)
+        res_sync = self.storage.sync_logistics_trips_from_master(
+            tid2,
+            column_map={"arr_time_col": "F", "arr_no_col": "G", "dep_time_col": "H", "dep_no_col": "I", "remark_col": "J"},
+        )
+        self.assertGreaterEqual(res_sync["cleaned"], 3)
+        self.assertEqual(res_sync["dirty"], 1)
+
+        # Missing trip (孙丽) must NOT trigger a bogus red conflict
+        board0 = self.storage.get_logistics_board(tid2)
+        self.assertEqual(board0["counts"]["trips_conflicts"], 0)
+        self.assertEqual(board0["dirty_trips_count"], 1)
+
+        # Same-day same-flight template propagation (2026-12-15 / 12-15 align via normalized date)
+        # Set 2nd 陈波 to exact date 2026-12-15 to test template propagation
+        self.storage.upsert_logistics_items(
+            tid2,
+            "trips",
+            [{"trip_id": "trp_arr_二部::陈波", "guest_id": "二部::陈波", "direction": "arrival", "trip_date": "2026-12-15", "transport_no": "CA1635"}],
+            actor="rule",
+        )
+        tpl_res = self.storage.apply_logistics_flight_templates(tid2)
+        self.assertEqual(tpl_res["updated_count"], 1)
+
+        # Multi-hotel config + room v2 actions (check-in, lock, global unique move, rough assign)
+        self.storage.save_logistics_hotels_config(
+            tid2,
+            [
+                {
+                    "id": "h_siji",
+                    "name": "四季酒店",
+                    "billing_mode": "checked_in",
+                    "nights": 2,
+                    "discount": 0.9,
+                    "roomTypes": [
+                        {"id": "rt_king", "name": "大床房", "cap": 1, "count": 2, "unit_price": 420, "order": 1},
+                        {"id": "rt_twin", "name": "标间", "cap": 2, "count": 2, "unit_price": 380, "order": 2},
+                    ],
+                }
+            ],
+        )
+        b_rooms = self.storage.get_logistics_board(tid2)["rooms"]
+        self.assertEqual(len(b_rooms), 4)
+        r0 = b_rooms[0]["room_id"]
+        r1 = b_rooms[1]["room_id"]
+        self.storage.logistics_room_action(tid2, "place_guest", {"room_id": r0, "guest_id": "一部::陈波"})
+        self.storage.logistics_room_action(tid2, "toggle_checkin", {"room_id": r0})
+        self.storage.logistics_room_action(tid2, "toggle_lock", {"room_id": r0})
+        # Moving 一部::陈波 to r1 must auto-remove from r0 (strict global uniqueness)
+        self.storage.logistics_room_action(tid2, "place_guest", {"room_id": r1, "guest_id": "一部::陈波"})
+        b_after_move = self.storage.get_logistics_board(tid2)
+        r0_after = next(x for x in b_after_move["rooms"] if x["room_id"] == r0)
+        self.assertEqual(len(r0_after["slots"]), 0)
+        self.assertEqual(b_after_move["counts"]["rooms_checked_in"], 1)
+
+        # Cross-table linkage: mark 一部::陈波 cancelled -> triggers cancelled_occupied, then 1-click release!
+        self.storage.update_logistics_guest_attendance(tid2, "一部::陈波", "cancelled", release_assignments=False)
+        b_cancel = self.storage.get_logistics_board(tid2)
+        self.assertEqual(len(b_cancel["cancelled_occupied"]), 1)
+        rel = self.storage.update_logistics_guest_attendance(tid2, "一部::陈波", "cancelled", release_assignments=True)
+        self.assertEqual(rel["released_rooms"], 1)
+        b_released = self.storage.get_logistics_board(tid2)
+        self.assertEqual(len(b_released["cancelled_occupied"]), 0)
+        # Original trip record is preserved (audit trail)
+        self.assertTrue(any(t["guest_id"] == "一部::陈波" for t in b_released["trips"]))
+
+        # Single-tab export for trips
+        exp_trips = self.storage.export_logistics_excel(tid2, kind="trips")
+        self.assertEqual(len(exp_trips["exported_paths"]), 1)
+        self.assertTrue(Path(exp_trips["exported_paths"][0]).exists())
+
+
 if __name__ == "__main__":
     unittest.main()

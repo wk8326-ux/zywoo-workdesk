@@ -1,6 +1,11 @@
 import { icon } from '../icons.js';
 import { esc, state } from '../state.js';
 
+const ICON_LOCK_CLOSED = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>`;
+const ICON_LOCK_OPEN = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.6-1.6"/></svg>`;
+const ICON_PLUS_SM = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>`;
+const ICON_CHECK_SM = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
+
 const DEFAULT_COLORS = {
   agent_pending: '#38bdf8',
   human_edited: '#f59e0b',
@@ -11,18 +16,28 @@ function getColors(board) {
   return { ...DEFAULT_COLORS, ...(board?.colors || {}) };
 }
 
-function stateBorderStyle(reviewState, hasConflict, colors) {
-  if (hasConflict) return `border-left: 3px solid ${colors.conflict};`;
-  if (reviewState === 'human_edited') return `border-left: 3px solid ${colors.human_edited};`;
-  if (reviewState === 'agent_pending') return `border-left: 3px solid ${colors.agent_pending};`;
-  return '';
+function getDuplicateNameSet(guests) {
+  const counts = {};
+  for (const g of guests) {
+    const nm = String(g.name || '').trim();
+    if (nm) counts[nm] = (counts[nm] || 0) + 1;
+  }
+  const dups = new Set();
+  for (const [k, v] of Object.entries(counts)) if (v > 1) dups.add(k);
+  return dups;
 }
 
-function stateDot(reviewState, hasConflict, colors, tipText = '') {
-  if (hasConflict) return `<span class="lg-dot" style="background:${colors.conflict}" data-tip="${esc(tipText || '规则检出冲突/异常')}"></span>`;
-  if (reviewState === 'human_edited') return `<span class="lg-dot" style="background:${colors.human_edited}" data-tip="人工微调已锁定"></span>`;
-  if (reviewState === 'agent_pending') return `<span class="lg-dot" style="background:${colors.agent_pending}" data-tip="AGY 刚整理待过目"></span>`;
-  return `<span class="lg-dot is-ok" data-tip="已确认"></span>`;
+function getIdLast4(g) {
+  const raw = String(g?.id_card || '').trim();
+  return raw.length >= 4 ? raw.slice(-4) : '';
+}
+
+function formatGuestDisplay(g, dupSet) {
+  if (!g) return '';
+  const nm = String(g.name || '').trim();
+  if (!dupSet.has(nm)) return nm;
+  const tail = getIdLast4(g);
+  return tail ? `${nm}${tail}` : `${nm}(${g.dept || ''})`;
 }
 
 function buildTransferWechatText(tf, guestMap, tripMap) {
@@ -45,6 +60,49 @@ function buildTransferWechatText(tf, guestMap, tripMap) {
     lines.push(`- ${g.name || sl.guest_id}${extra ? `（${extra}）` : ''}`);
   }
   return lines.join('\n');
+}
+
+function renderLinkageBanner(project, cancelledOccupied) {
+  if (!Array.isArray(cancelledOccupied) || cancelledOccupied.length === 0) return '';
+  return `
+    <div class="lg-linkage-banner">
+      <div class="lg-linkage-head">
+        <span>联动待核实（${cancelledOccupied.length} 人已标为未成行，仍占接机或床位）</span>
+      </div>
+      <div class="lg-linkage-list">
+        ${cancelledOccupied.map((item) => {
+          const occ = [
+            item.transfers?.length ? `接送：${item.transfers.join('、')}` : '',
+            item.rooms?.length ? `住宿：${item.rooms.join('、')}` : '',
+          ].filter(Boolean).join(' · ');
+          return `
+            <div class="lg-linkage-row">
+              <span><strong>${esc(item.name)}</strong>${item.dept ? `（${esc(item.dept)}）` : ''} 仍占 ${esc(occ)}</span>
+              <button type="button" class="btn-secondary btn-xs" data-action="release-cancelled-guest" data-id="${esc(project.id)}" data-gid="${esc(item.guest_id)}">一键移出接机并退房</button>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    </div>
+  `;
+}
+
+function renderExportMenu(project, activeTab) {
+  const labelMap = { trips: '导出行程表', rooms: '导出分房表', meals: '导出排桌表' };
+  const curKind = activeTab === 'trips' ? 'trips' : activeTab === 'rooms' ? 'rooms' : 'meals';
+  const menuOpen = Boolean(state.logisticsExportMenuOpen);
+  return `
+    <div class="lg-export-wrap">
+      <button type="button" class="btn-secondary btn-xs" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="${curKind}" data-tip="仅导出当前板块表格">${icon('external')} <span>${labelMap[activeTab] || '导出'}</span></button>
+      <button type="button" class="btn-secondary btn-xs lg-export-caret" data-action="toggle-logistics-export-menu" data-tip="更多导出选项">▾</button>
+      ${menuOpen ? `
+        <div class="lg-export-menu">
+          <button type="button" class="lg-export-opt" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="${curKind}">仅导出当前：${labelMap[activeTab]}</button>
+          <button type="button" class="lg-export-opt" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="all">导出全套保障汇总（3张表）</button>
+        </div>
+      ` : ''}
+    </div>
+  `;
 }
 
 function renderDomainInputBar(project, activeTab) {
@@ -86,6 +144,458 @@ function renderDomainInputBar(project, activeTab) {
   `;
 }
 
+function getEffectiveHotels(board) {
+  const cfg = Array.isArray(board.hotels_config) ? board.hotels_config : [];
+  if (cfg.length > 0) return cfg;
+  // Backward-compatible fallback if rooms exist before hotel_config was created
+  const rooms = Array.isArray(board.rooms) ? board.rooms : [];
+  if (!rooms.length) return [];
+  const byHotel = new Map();
+  for (const rm of rooms) {
+    const hName = rm.hotel_name || '主酒店';
+    const hid = rm.hotel_id || `legacy_${hName}`;
+    if (!byHotel.has(hid)) {
+      byHotel.set(hid, { id: hid, name: hName, billing_mode: 'checked_in', nights: 1, discount: 1.0, roomTypes: [] });
+    }
+    const h = byHotel.get(hid);
+    const rtName = rm.room_type || '标间';
+    const rtid = rm.room_type_id || `${hid}_${rtName}`;
+    if (!h.roomTypes.some((t) => t.id === rtid)) {
+      h.roomTypes.push({ id: rtid, name: rtName, cap: Number(rm.capacity || 2), count: 0, unit_price: Number(rm.unit_price || 0), order: h.roomTypes.length + 1 });
+    }
+  }
+  return Array.from(byHotel.values());
+}
+
+function getRoomVisualState(rm, guestMap) {
+  const maxCap = Number(rm.capacity || 2) + Number(rm.extra_cap || 0);
+  const slots = Array.isArray(rm.slots) ? rm.slots : [];
+  if (slots.length > maxCap) return 'conflict';
+  const sexes = new Set();
+  for (const sl of slots) {
+    if (sl.type === 'guest') {
+      const g = guestMap[sl.guest_id];
+      if (g && (g.gender === '男' || g.gender === '女')) sexes.add(g.gender);
+    }
+  }
+  const isLocked = Boolean(rm.locked) || rm.review_state === 'human_edited';
+  if (sexes.size > 1 && !isLocked) return 'conflict';
+  const hasPlaceholder = slots.some((sl) => sl.type === 'placeholder');
+  if (isLocked || Number(rm.extra_cap || 0) > 0 || hasPlaceholder) return 'locked';
+  if (slots.length === 0) return 'empty';
+  if (slots.length < maxCap) return 'partial';
+  return 'full';
+}
+
+function renderRoomsV2(project, board, guestMap) {
+  const guests = Array.isArray(board.guests) ? board.guests : [];
+  const rooms = Array.isArray(board.rooms) ? board.rooms : [];
+  const dupSet = getDuplicateNameSet(guests);
+  const hotels = getEffectiveHotels(board);
+  const activeHotelId = state.roomActiveHotelByTask?.[project.id] && hotels.some((h) => h.id === state.roomActiveHotelByTask[project.id])
+    ? state.roomActiveHotelByTask[project.id]
+    : (hotels[0]?.id || '');
+  const activeHotel = hotels.find((h) => h.id === activeHotelId) || null;
+  const poolCollapsed = Boolean(state.roomPoolCollapsedByTask?.[project.id]);
+  const selectedRoomId = state.roomSelectedByTask?.[project.id] || '';
+  const searchQ = (state.roomSearchByTask?.[project.id] || '').trim().toLowerCase();
+  const sexFilter = state.roomSexFilterByTask?.[project.id] || '';
+
+  // Map guest_id -> current location across all rooms
+  const locMap = {};
+  for (const rm of rooms) {
+    for (const sl of (rm.slots || [])) {
+      if (sl.type === 'guest') {
+        locMap[sl.guest_id] = { roomId: rm.room_id, roomNo: rm.room_no || rm.room_id, hotelName: rm.hotel_name || '' };
+      }
+    }
+  }
+
+  const activeGuests = guests.filter((g) => g.attendance_status !== 'cancelled');
+  const unassignedAll = activeGuests.filter((g) => !locMap[g.guest_id]);
+  const unassignedFiltered = unassignedAll.filter((g) => {
+    if (sexFilter && g.gender !== sexFilter) return false;
+    if (searchQ) {
+      const hay = `${g.name}${getIdLast4(g)} ${g.dept || ''}`.toLowerCase();
+      if (!hay.includes(searchQ)) return false;
+    }
+    return true;
+  });
+
+  const hotelRooms = activeHotel
+    ? rooms.filter((r) => (r.hotel_id ? r.hotel_id === activeHotel.id : (r.hotel_name || '主酒店') === activeHotel.name))
+    : [];
+
+  let stEmpty = 0, stPartial = 0, stFull = 0, stLocked = 0, stCheckedIn = 0, totalCap = 0, totalUsed = 0, realGuests = 0;
+  for (const rm of hotelRooms) {
+    const cap = Number(rm.capacity || 2) + Number(rm.extra_cap || 0);
+    const sls = rm.slots || [];
+    totalCap += cap;
+    totalUsed += sls.length;
+    realGuests += sls.filter((s) => s.type === 'guest').length;
+    if (rm.checked_in) stCheckedIn += 1;
+    const vs = getRoomVisualState(rm, guestMap);
+    if (vs === 'empty') stEmpty += 1;
+    else if (vs === 'partial') stPartial += 1;
+    else if (vs === 'full') stFull += 1;
+    else stLocked += 1;
+  }
+
+  const selectedRoom = hotelRooms.find((r) => r.room_id === selectedRoomId) || null;
+
+  const hotelTabsBar = `
+    <div class="lg-toolbar rm2-topbar">
+      <div class="rm2-hotel-tabs">
+        ${hotels.map((h) => {
+          const hRms = rooms.filter((r) => (r.hotel_id ? r.hotel_id === h.id : (r.hotel_name || '主酒店') === h.name));
+          const hCap = hRms.reduce((s, r) => s + Number(r.capacity || 2) + Number(r.extra_cap || 0), 0);
+          return `
+            <button type="button" class="rm2-hotel-tab ${h.id === activeHotelId ? 'is-active' : ''}" data-action="rm2-select-hotel" data-id="${esc(project.id)}" data-hid="${esc(h.id)}">
+              <span>${esc(h.name)}</span>
+              <span class="rm2-hotel-cap tabular">${hRms.length}间·${hCap}人</span>
+            </button>
+          `;
+        }).join('')}
+        <button type="button" class="btn-secondary btn-xs" data-action="rm2-open-hotel-modal" data-id="${esc(project.id)}" data-mode="add">+ 添加酒店</button>
+        ${activeHotel ? `<button type="button" class="btn-ghost-xs" data-action="rm2-open-hotel-modal" data-id="${esc(project.id)}" data-mode="edit" data-hid="${esc(activeHotel.id)}">酒店与房型设置</button>` : ''}
+        ${activeHotel ? `<button type="button" class="btn-ghost-xs" data-action="rm2-open-fee-modal" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}">房费核算</button>` : ''}
+      </div>
+      <div class="lg-toolbar-actions">
+        ${activeHotel ? `
+          <div class="rm2-legend tabular">
+            <span><i class="rm2-sw sw-empty"></i>空房 ${stEmpty}</span>
+            <span><i class="rm2-sw sw-partial"></i>未住满 ${stPartial}</span>
+            <span><i class="rm2-sw sw-full"></i>已满员 ${stFull}</span>
+            <span><i class="rm2-sw sw-locked"></i>锁定 ${stLocked}</span>
+            <span><i class="rm2-sw sw-checkin"></i>已入住 ${stCheckedIn}</span>
+          </div>
+          <button type="button" class="btn-ghost-xs" data-action="rm2-clear-unlocked" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}">清空未锁排房</button>
+          <button type="button" class="btn-primary btn-xs" data-action="rm2-rough-assign" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}">自动粗排</button>
+        ` : ''}
+        ${renderExportMenu(project, 'rooms')}
+      </div>
+    </div>
+  `;
+
+  if (!activeHotel) {
+    return `
+      ${hotelTabsBar}
+      ${renderLinkageBanner(project, board.cancelled_occupied)}
+      <div class="lg-empty">
+        <div class="meta-caption">尚未配置酒店与房型配额。点击上方「+ 添加酒店」输入酒店名称、房型、核定人数与房间数量，即可开始可视化分房。</div>
+      </div>
+    `;
+  }
+
+  const contextBarHtml = selectedRoom ? `
+    <div class="rm2-context-bar is-selected">
+      <div class="rm2-stats tabular">
+        <span>已选中 <strong>${esc(selectedRoom.room_no || selectedRoom.room_id)}</strong></span>
+        <span>${esc(selectedRoom.room_type)} · 核定 ${selectedRoom.capacity}人${Number(selectedRoom.extra_cap || 0) > 0 ? `（加床 +${selectedRoom.extra_cap}）` : ''}</span>
+        <span>${selectedRoom.checked_in ? '已确认入住' : '未确认入住'}</span>
+      </div>
+      <div class="rm2-sel-actions">
+        <button type="button" class="btn-secondary btn-xs" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="add_placeholder" data-rid="${esc(selectedRoom.room_id)}">设为单住占位</button>
+        <button type="button" class="btn-secondary btn-xs" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="extra_bed" data-rid="${esc(selectedRoom.room_id)}">增加床位 (+1)</button>
+        ${Number(selectedRoom.extra_cap || 0) > 0 ? `<button type="button" class="btn-secondary btn-xs" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="reduce_bed" data-rid="${esc(selectedRoom.room_id)}">减少床位 (-1)</button>` : ''}
+        <button type="button" class="btn-secondary btn-xs" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="toggle_checkin" data-rid="${esc(selectedRoom.room_id)}">${selectedRoom.checked_in ? '取消入住确认' : '确认入住'}</button>
+        <button type="button" class="btn-secondary btn-xs" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="toggle_lock" data-rid="${esc(selectedRoom.room_id)}">${selectedRoom.locked ? '解锁房间' : '锁定房间'}</button>
+        <button type="button" class="btn-ghost-danger btn-xs" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="delete_room" data-rid="${esc(selectedRoom.room_id)}">删除房间</button>
+        <button type="button" class="btn-ghost-xs" data-action="rm2-clear-sel" data-id="${esc(project.id)}">取消选中</button>
+      </div>
+    </div>
+  ` : `
+    <div class="rm2-context-bar">
+      <div class="rm2-stats tabular">
+        ${poolCollapsed ? `<button type="button" class="btn-secondary btn-xs" data-action="rm2-toggle-pool" data-id="${esc(project.id)}">展开待分房 (${unassignedAll.length})</button>` : ''}
+        <span><strong>${esc(activeHotel.name)}</strong></span>
+        <span>共 <strong>${hotelRooms.length}</strong> 间</span>
+        <span>总容量 <strong>${totalCap}</strong> 人</span>
+        <span>已入住 <strong>${realGuests}</strong> 人</span>
+        <span>空床 <strong>${Math.max(0, totalCap - totalUsed)}</strong></span>
+        <span>核验入住 <strong>${stCheckedIn}/${hotelRooms.length}</strong> 间</span>
+      </div>
+      <span class="meta-caption">点击房间可选中配置占位/加床/删房 · 卡片右上角 ✓ 核验入住 · + 全局搜人调房</span>
+    </div>
+  `;
+
+  const sortedTypes = [...(activeHotel.roomTypes || [])].sort((a, b) => (a.order || 0) - (b.order || 0));
+
+  // Modals (Picker / Hotel Config / Fee Calculator)
+  let modalsHtml = '';
+  if (state.roomPickerModal && state.roomPickerModal.taskId === project.id) {
+    const pRoom = rooms.find((r) => r.room_id === state.roomPickerModal.roomId);
+    if (pRoom) {
+      const pq = (state.roomPickerModal.query || '').trim().toLowerCase();
+      const candidates = activeGuests.filter((g) => {
+        if (!pq) return true;
+        return `${g.name}${getIdLast4(g)} ${g.dept || ''} ${g.gender || ''}`.toLowerCase().includes(pq);
+      }).sort((a, b) => (locMap[a.guest_id] ? 1 : 0) - (locMap[b.guest_id] ? 1 : 0) || (a.dept || '').localeCompare(b.dept || '', 'zh-CN'));
+      modalsHtml += `
+        <div class="rm2-modal-backdrop" data-action="rm2-close-picker">
+          <div class="rm2-modal rm2-modal-sm" data-stop-prop="1">
+            <div class="rm2-modal-head">
+              <span>调入人员至 ${esc(pRoom.room_no || pRoom.room_id)}</span>
+              <button type="button" class="btn-ghost-xs" data-action="rm2-close-picker">关闭</button>
+            </div>
+            <input type="text" class="rm2-input" id="rm2PickerInput" value="${esc(state.roomPickerModal.query || '')}" placeholder="搜索姓名 / 部门 / 身份证后4位…" />
+            <div class="rm2-picker-list">
+              ${candidates.length ? candidates.map((g) => {
+                const loc = locMap[g.guest_id];
+                const isHere = loc && loc.roomId === pRoom.room_id;
+                const dotCls = g.gender === '男' ? 'male' : 'female';
+                const disp = formatGuestDisplay(g, dupSet);
+                const locTxt = isHere ? '已在本房' : loc ? `调离 ${loc.hotelName} ${loc.roomNo}` : '待分房';
+                return `
+                  <button type="button" class="rm2-picker-item" data-action="rm2-pick-guest" data-id="${esc(project.id)}" data-rid="${esc(pRoom.room_id)}" data-gid="${esc(g.guest_id)}" ${isHere ? 'disabled' : ''}>
+                    <span class="rm2-name-row"><i class="rm2-sex-dot ${dotCls}"></i><span class="tabular">${esc(disp)}</span><span class="meta-caption">${esc(g.dept || '')}</span></span>
+                    <span class="rm2-picker-loc ${loc && !isHere ? 'is-move' : ''}">${esc(locTxt)}</span>
+                  </button>
+                `;
+              }).join('') : `<div class="meta-caption" style="text-align:center;padding:16px 0;">无匹配人员</div>`}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+  }
+
+  if (state.hotelConfigModal && state.hotelConfigModal.taskId === project.id) {
+    const hm = state.hotelConfigModal;
+    const totalCapEst = (hm.types || []).reduce((s, t) => s + (Number(t.cap) || 0) * (Number(t.count) || 0), 0);
+    modalsHtml += `
+      <div class="rm2-modal-backdrop" data-action="rm2-close-hotel-modal">
+        <div class="rm2-modal" data-stop-prop="1">
+          <div class="rm2-modal-head">
+            <span>${hm.mode === 'add' ? '添加酒店与房型配额' : '酒店与房型设置'}</span>
+            <button type="button" class="btn-ghost-xs" data-action="rm2-close-hotel-modal">关闭</button>
+          </div>
+          <div class="rm2-field">
+            <label class="meta-caption">酒店名称</label>
+            <input type="text" class="rm2-input" data-hm-field="name" value="${esc(hm.name || '')}" placeholder="例如：四季酒店" />
+          </div>
+          <div class="rm2-field">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <label class="meta-caption">房型配置（名称 / 人数 / 房间数 / 单价元）</label>
+              <button type="button" class="btn-ghost-xs" data-action="rm2-hm-add-type">+ 新增房型</button>
+            </div>
+            <div class="rm2-hm-grid rm2-hm-head meta-caption">
+              <span>房型名称</span><span>人/间</span><span>房间数</span><span>单价(元)</span><span></span>
+            </div>
+            <div class="rm2-hm-list">
+              ${(hm.types || []).map((t, idx) => `
+                <div class="rm2-hm-grid">
+                  <input type="text" class="rm2-input" data-hm-idx="${idx}" data-hm-tf="name" value="${esc(t.name)}" />
+                  <input type="number" min="1" max="6" class="rm2-input tabular" data-hm-idx="${idx}" data-hm-tf="cap" value="${t.cap}" />
+                  <input type="number" min="1" max="200" class="rm2-input tabular" data-hm-idx="${idx}" data-hm-tf="count" value="${t.count}" />
+                  <input type="number" min="0" step="10" class="rm2-input tabular" data-hm-idx="${idx}" data-hm-tf="unit_price" value="${t.unit_price || 0}" />
+                  <button type="button" class="btn-ghost-xs" data-action="rm2-hm-del-type" data-idx="${idx}">×</button>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+          <div class="rm2-modal-foot">
+            <div style="display:flex;align-items:center;gap:8px;">
+              ${hm.mode === 'edit' ? (
+                hm.confirmDelete
+                  ? `<button type="button" class="btn-ghost-danger btn-xs" data-action="rm2-hm-confirm-del" data-id="${esc(project.id)}">确认删除此酒店？</button>`
+                  : `<button type="button" class="btn-ghost-danger btn-xs" data-action="rm2-hm-arm-del">删除酒店</button>`
+              ) : ''}
+              <span class="meta-caption tabular">可住 <strong>${totalCapEst}</strong> 人</span>
+            </div>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="btn-secondary btn-xs" data-action="rm2-close-hotel-modal">取消</button>
+              <button type="button" class="btn-primary btn-xs" data-action="rm2-hm-save" data-id="${esc(project.id)}">保存配置</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (state.roomFeeModal && state.roomFeeModal.taskId === project.id) {
+    const fm = state.roomFeeModal;
+    const feeHotel = hotels.find((h) => h.id === fm.hotelId) || activeHotel;
+    const fRooms = rooms.filter((r) => (r.hotel_id ? r.hotel_id === feeHotel.id : (r.hotel_name || '主酒店') === feeHotel.name));
+    const mode = fm.billing_mode || 'checked_in';
+    const nights = Math.max(1, Number(fm.nights || 1));
+    const discount = Math.max(0.1, Math.min(1, Number(fm.discount || 1)));
+    let grandTotal = 0;
+    const breakdownRows = (feeHotel.roomTypes || []).map((rt) => {
+      const rtRms = fRooms.filter((r) => (r.room_type_id ? r.room_type_id === rt.id : r.room_type === rt.name));
+      const bookedCnt = rtRms.length;
+      const checkedCnt = rtRms.filter((r) => Boolean(r.checked_in)).length;
+      const billCnt = mode === 'booked' ? bookedCnt : checkedCnt;
+      const price = Number(rt.unit_price || 0);
+      const sub = billCnt * price * nights * discount;
+      grandTotal += sub;
+      return { name: rt.name, price, bookedCnt, checkedCnt, billCnt, sub };
+    });
+
+    modalsHtml += `
+      <div class="rm2-modal-backdrop" data-action="rm2-close-fee-modal">
+        <div class="rm2-modal" data-stop-prop="1">
+          <div class="rm2-modal-head">
+            <span>房费核算 · ${esc(feeHotel.name)}</span>
+            <button type="button" class="btn-ghost-xs" data-action="rm2-close-fee-modal">关闭</button>
+          </div>
+          <div class="rm2-fee-controls">
+            <label class="rm2-field">
+              <span class="meta-caption">计费口径</span>
+              <select class="lg-select" data-fee-field="billing_mode">
+                <option value="checked_in" ${mode === 'checked_in' ? 'selected' : ''}>按实际确认入住房间收费</option>
+                <option value="booked" ${mode === 'booked' ? 'selected' : ''}>按预定全部房间收费</option>
+              </select>
+            </label>
+            <label class="rm2-field">
+              <span class="meta-caption">晚数</span>
+              <input type="number" min="1" max="30" class="rm2-input tabular" data-fee-field="nights" value="${nights}" />
+            </label>
+            <label class="rm2-field">
+              <span class="meta-caption">折扣 (0.1~1)</span>
+              <input type="number" min="0.1" max="1" step="0.05" class="rm2-input tabular" data-fee-field="discount" value="${discount}" />
+            </label>
+          </div>
+          <table class="md-table lg-table tabular">
+            <thead>
+              <tr><th>房型</th><th>单价</th><th>预定</th><th>已入住</th><th>计费间数</th><th>小计(元)</th></tr>
+            </thead>
+            <tbody>
+              ${breakdownRows.map((b) => `
+                <tr>
+                  <td>${esc(b.name)}</td>
+                  <td>${b.price > 0 ? `¥${b.price}` : '未填'}</td>
+                  <td>${b.bookedCnt}</td>
+                  <td>${b.checkedCnt}</td>
+                  <td><strong>${b.billCnt}</strong></td>
+                  <td><strong>¥${b.sub.toFixed(0)}</strong></td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+          <div class="rm2-modal-foot">
+            <span class="tabular" style="font-size:13px;">预计总房费：<strong style="font-size:15px;">¥${grandTotal.toFixed(0)}</strong>（${nights}晚 × ${(discount * 10).toFixed(1)}折）</span>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="btn-secondary btn-xs" data-action="rm2-close-fee-modal">关闭</button>
+              <button type="button" class="btn-primary btn-xs" data-action="rm2-save-fee-settings" data-id="${esc(project.id)}">保存核算口径</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  return `
+    ${hotelTabsBar}
+    ${renderLinkageBanner(project, board.cancelled_occupied)}
+    <div class="rm2-split ${poolCollapsed ? 'is-pool-collapsed' : ''}">
+      ${poolCollapsed ? '' : `
+        <aside class="rm2-pool">
+          <div class="rm2-pool-head">
+            <span>待分房 <strong class="tabular">${unassignedAll.length}</strong></span>
+            <button type="button" class="btn-ghost-xs" data-action="rm2-toggle-pool" data-id="${esc(project.id)}">收起列表</button>
+          </div>
+          <input type="text" class="rm2-input" data-rm2-search-id="${esc(project.id)}" value="${esc(state.roomSearchByTask?.[project.id] || '')}" placeholder="搜姓名 / 部门 / 尾号…" />
+          <div class="rm2-sex-pills">
+            <button type="button" class="lg-pill ${sexFilter === '' ? 'is-active' : ''}" data-action="rm2-sex-filter" data-id="${esc(project.id)}" data-sex="">全部</button>
+            <button type="button" class="lg-pill ${sexFilter === '男' ? 'is-active' : ''}" data-action="rm2-sex-filter" data-id="${esc(project.id)}" data-sex="男">男</button>
+            <button type="button" class="lg-pill ${sexFilter === '女' ? 'is-active' : ''}" data-action="rm2-sex-filter" data-id="${esc(project.id)}" data-sex="女">女</button>
+          </div>
+          <div class="rm2-pool-list" data-rm2-pool-drop="${esc(project.id)}">
+            ${unassignedFiltered.length ? unassignedFiltered.map((g) => {
+              const sexCls = g.gender === '男' ? 'sex-male' : 'sex-female';
+              const dotCls = g.gender === '男' ? 'male' : 'female';
+              const disp = formatGuestDisplay(g, dupSet);
+              return `
+                <div class="rm2-guest-chip ${sexCls}" draggable="true" data-rm2-drag-guest="${esc(g.guest_id)}" data-task-id="${esc(project.id)}">
+                  <div class="rm2-name-row">
+                    <i class="rm2-sex-dot ${dotCls}"></i>
+                    <span class="tabular">${esc(disp)}</span>
+                    ${g.attendance_status === 'delayed' ? '<span class="rm2-late-tag">晚到</span>' : ''}
+                  </div>
+                  <div class="rm2-guest-dept">${esc(g.dept || '')}</div>
+                </div>
+              `;
+            }).join('') : `<div class="meta-caption" style="text-align:center;padding:16px 4px;">已全部入房<br/>可点「收起列表」腾出画布</div>`}
+          </div>
+        </aside>
+      `}
+
+      <div class="rm2-canvas" data-rm2-canvas="${esc(project.id)}">
+        ${contextBarHtml}
+        ${sortedTypes.map((rt) => {
+          const rtRooms = hotelRooms.filter((r) => (r.room_type_id ? r.room_type_id === rt.id : r.room_type === rt.name));
+          const rtCap = rtRooms.reduce((s, r) => s + Number(r.capacity || 2) + Number(r.extra_cap || 0), 0);
+          const rtUsed = rtRooms.reduce((s, r) => s + (r.slots || []).length, 0);
+          return `
+            <div class="rm2-band">
+              <div class="rm2-band-head">
+                <div class="rm2-band-title">
+                  <span>${esc(rt.name)}</span>
+                  <span class="meta-caption tabular">${rt.cap}人/间 · ${rtRooms.length}间 · 已占 ${rtUsed}/${rtCap}${Number(rt.unit_price || 0) > 0 ? ` · ¥${rt.unit_price}/晚` : ''}</span>
+                </div>
+                <button type="button" class="btn-ghost-xs" data-action="rm2-add-one-room" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-hname="${esc(activeHotel.name)}" data-rtid="${esc(rt.id)}" data-rtname="${esc(rt.name)}" data-cap="${rt.cap}" data-price="${rt.unit_price || 0}">+ 新增房间</button>
+              </div>
+              <div class="rm2-grid">
+                ${rtRooms.map((rm) => {
+                  const maxCap = Number(rm.capacity || 2) + Number(rm.extra_cap || 0);
+                  const slots = rm.slots || [];
+                  const emptySlots = Math.max(0, maxCap - slots.length);
+                  const vState = getRoomVisualState(rm, guestMap);
+                  const isDense = maxCap > 2 || slots.length > 2;
+                  const isSel = selectedRoomId === rm.room_id;
+                  const isCheckedIn = Boolean(rm.checked_in);
+                  const isLocked = Boolean(rm.locked);
+                  return `
+                    <div
+                      class="rm2-card state-${vState} ${isSel ? 'is-selected' : ''} ${isCheckedIn ? 'is-checked-in' : ''}"
+                      data-rm2-room-card="${esc(rm.room_id)}"
+                      data-task-id="${esc(project.id)}"
+                    >
+                      <div class="rm2-card-head">
+                        <input type="text" class="rm2-no-input tabular" data-rm2-room-no="${esc(rm.room_id)}" data-task-id="${esc(project.id)}" value="${esc(rm.room_no || rm.room_id)}" />
+                        <div class="rm2-head-btns">
+                          <button type="button" class="rm2-ico-btn ${isCheckedIn ? 'is-checkin' : ''}" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="toggle_checkin" data-rid="${esc(rm.room_id)}" data-tip="${isCheckedIn ? '已确认入住（点击取消）' : '确认实际入住'}">${ICON_CHECK_SM}</button>
+                          <button type="button" class="rm2-ico-btn ${isLocked ? 'is-locked' : ''}" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="toggle_lock" data-rid="${esc(rm.room_id)}" data-tip="${isLocked ? '已锁定（粗排跳过）' : '锁定房间'}">${isLocked ? ICON_LOCK_CLOSED : ICON_LOCK_OPEN}</button>
+                          <button type="button" class="rm2-ico-btn" data-action="rm2-open-picker" data-id="${esc(project.id)}" data-rid="${esc(rm.room_id)}" data-tip="全局搜人调入本房">${ICON_PLUS_SM}</button>
+                        </div>
+                      </div>
+                      <div class="rm2-slots ${isDense ? 'is-dense' : ''}">
+                        ${slots.map((sl, idx) => {
+                          if (sl.type === 'placeholder') {
+                            return `
+                              <div class="rm2-slot-ph">
+                                <span class="rm2-slot-txt">${esc(sl.label || '单住占位')}</span>
+                                <button type="button" class="rm2-slot-x" data-action="rm2-rm-slot" data-id="${esc(project.id)}" data-rid="${esc(rm.room_id)}" data-idx="${idx}">×</button>
+                              </div>
+                            `;
+                          }
+                          const g = guestMap[sl.guest_id] || { name: sl.guest_id, gender: '' };
+                          const sexCls = g.gender === '男' ? 'sex-male' : 'sex-female';
+                          const dotCls = g.gender === '男' ? 'male' : 'female';
+                          const disp = formatGuestDisplay(g, dupSet);
+                          return `
+                            <div class="rm2-slot-guest ${sexCls}" draggable="true" data-rm2-drag-guest="${esc(sl.guest_id)}" data-task-id="${esc(project.id)}">
+                              <span class="rm2-slot-txt"><i class="rm2-sex-dot ${dotCls}"></i><span class="tabular">${esc(disp)}</span></span>
+                              <button type="button" class="rm2-slot-x" data-action="rm2-rm-slot" data-id="${esc(project.id)}" data-rid="${esc(rm.room_id)}" data-idx="${idx}">×</button>
+                            </div>
+                          `;
+                        }).join('')}
+                        ${Array.from({ length: emptySlots }).map(() => `<div class="rm2-slot-empty">空床</div>`).join('')}
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    </div>
+    ${modalsHtml}
+  `;
+}
+
 export function renderLogisticsSubView(project, activeTab) {
   const board = state.logisticsBoards?.[project.id];
   if (!board) {
@@ -102,13 +612,38 @@ export function renderLogisticsSubView(project, activeTab) {
   const guests = Array.isArray(board.guests) ? board.guests : [];
   const trips = Array.isArray(board.trips) ? board.trips : [];
   const transfers = Array.isArray(board.transfers) ? board.transfers : [];
-  const rooms = Array.isArray(board.rooms) ? board.rooms : [];
   const meals = Array.isArray(board.meals) ? board.meals : [];
   const conflicts = Array.isArray(board.conflicts) ? board.conflicts : [];
-  const colorOpen = Boolean(state.logisticsColorOpen);
 
   const guestMap = {};
   for (const g of guests) guestMap[g.guest_id] = g;
+
+  if (guests.length === 0) {
+    return `
+      <section class="lg-panel">
+        <div class="lg-toolbar">
+          <span class="meta-caption">保障台账尚未同步名单</span>
+          <div class="lg-toolbar-actions">
+            <button type="button" class="btn-primary btn-xs" data-action="sync-logistics-guests" data-id="${esc(project.id)}">${icon('refresh')} <span>从主表同步名单</span></button>
+          </div>
+        </div>
+        <div class="lg-empty">
+          <div class="meta-caption">点击右上角「从主表同步名单」导入人员后，即可开始行程清洗与分房。</div>
+        </div>
+        ${renderDomainInputBar(project, activeTab)}
+      </section>
+    `;
+  }
+
+  if (activeTab === 'rooms') {
+    return `
+      <section class="lg-panel rm2-panel">
+        ${renderRoomsV2(project, board, guestMap)}
+        ${renderDomainInputBar(project, 'rooms')}
+      </section>
+    `;
+  }
+
   const arrTripByGuest = {};
   const depTripByGuest = {};
   for (const tr of trips) {
@@ -129,44 +664,6 @@ export function renderLogisticsSubView(project, activeTab) {
     conflictsByTarget[c.target_id].push(c.desc);
   }
 
-  const toolbarHtml = `
-    <div class="lg-toolbar">
-      <div class="lg-legend-group">
-        <button type="button" class="lg-color-trigger" data-action="toggle-logistics-colors" data-tip="点击自定义蓝/黄/红三色标识">
-          <span class="lg-dot" style="background:${colors.agent_pending}"></span><span>AGY待过目 ${counts.blue_pending || 0}</span>
-          <span class="lg-dot" style="background:${colors.human_edited}"></span><span>人工锁定 ${counts.yellow_locked || 0}</span>
-          <span class="lg-dot" style="background:${colors.conflict}"></span><span>规则冲突 ${counts.red_conflicts || 0}</span>
-        </button>
-        ${colorOpen ? `
-          <div class="lg-color-popover">
-            <label class="lg-color-item"><span>AGY 整理</span><input type="color" data-lg-color="agent_pending" data-id="${esc(project.id)}" value="${esc(colors.agent_pending)}" /></label>
-            <label class="lg-color-item"><span>人工微调</span><input type="color" data-lg-color="human_edited" data-id="${esc(project.id)}" value="${esc(colors.human_edited)}" /></label>
-            <label class="lg-color-item"><span>冲突异常</span><input type="color" data-lg-color="conflict" data-id="${esc(project.id)}" value="${esc(colors.conflict)}" /></label>
-          </div>
-        ` : ''}
-      </div>
-      <div class="lg-toolbar-actions">
-        <button type="button" class="btn-secondary btn-xs" data-action="sync-logistics-guests" data-id="${esc(project.id)}" data-tip="从主汇总表直接同步最新人员">${icon('refresh')} <span>同步</span></button>
-        ${(counts.blue_pending || 0) > 0 ? `
-          <button type="button" class="btn-primary btn-xs" data-action="approve-logistics-blue" data-id="${esc(project.id)}" data-tip="一键确认全部 AGY 整理项">${icon('check')} <span>通过 ${counts.blue_pending}</span></button>
-        ` : ''}
-        <button type="button" class="btn-secondary btn-xs" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="all" data-tip="导出派车单/分房表/排桌表 Excel">${icon('external')} <span>导出</span></button>
-      </div>
-    </div>
-  `;
-
-  if (guests.length === 0) {
-    return `
-      <section class="lg-panel">
-        ${toolbarHtml}
-        <div class="lg-empty">
-          <div class="meta-caption">保障台账暂无人员，点击上方「同步」直接从项目主汇总表导入名单。</div>
-        </div>
-        ${renderDomainInputBar(project, activeTab)}
-      </section>
-    `;
-  }
-
   let bodyHtml = '';
 
   if (activeTab === 'trips') {
@@ -175,7 +672,7 @@ export function renderLogisticsSubView(project, activeTab) {
     const deptFilter = state.logisticsDeptFilter?.[project.id] || '';
     const dateFilter = state.logisticsDateFilter?.[project.id] || '';
     const searchQ = (state.logisticsSearch?.[project.id] || '').trim().toLowerCase();
-    const pageSize = Number(state.logisticsPageSize?.[project.id] || 50);
+    const pageSize = Number(state.logisticsPageSize?.[project.id] ?? 50);
     const curPage = Math.max(1, Number(state.logisticsPage?.[project.id] || 1));
 
     const tripMap = dir === 'departure' ? depTripByGuest : arrTripByGuest;
@@ -184,24 +681,22 @@ export function renderLogisticsSubView(project, activeTab) {
     const tfLabel = dir === 'departure' ? '送机' : '接机';
 
     const allDepts = Array.from(new Set(guests.map((g) => g.dept || '').filter(Boolean))).sort();
-    const allDates = Array.from(new Set(
-      Object.values(tripMap).map((tr) => tr.trip_date || '').filter(Boolean)
-    )).sort();
+    const allDates = Array.from(new Set(Object.values(tripMap).map((tr) => tr.trip_date || '').filter(Boolean))).sort();
 
     const rows = guests.map((g) => {
       const tr = tripMap[g.guest_id] || null;
       const tf = tfMap[g.guest_id] || null;
-      const missingTrip = !tr || !tr.transport_no;
-      const missingTransfer = !missingTrip && !tf;
-      const isBlue = g.review_state === 'agent_pending' || tr?.review_state === 'agent_pending';
-      const isYellow = g.review_state === 'human_edited' || tr?.review_state === 'human_edited';
+      const att = g.attendance_status || 'confirmed';
+      const missingTrip = att !== 'cancelled' && (!tr || !tr.transport_no);
+      const missingTransfer = att !== 'cancelled' && !missingTrip && !tf;
+      const isDirty = Boolean(tr && tr.parse_status === 'dirty');
+      const isBlue = tr?.review_state === 'agent_pending';
       const cfMsgs = [
         ...(conflictsByTarget[g.guest_id] || []),
         ...(tf ? (conflictsByTarget[tf.transfer_id] || []) : []),
       ];
       const hasConflict = cfMsgs.length > 0;
-      const rowState = isYellow ? 'human_edited' : (isBlue ? 'agent_pending' : 'confirmed');
-      return { g, tr, tf, missingTrip, missingTransfer, isBlue, hasConflict, cfTip: cfMsgs.join('；'), rowState };
+      return { g, tr, tf, att, missingTrip, missingTransfer, isDirty, isBlue, hasConflict, cfTip: cfMsgs.join('；') };
     });
 
     const filtered = rows.filter((r) => {
@@ -209,10 +704,11 @@ export function renderLogisticsSubView(project, activeTab) {
       if (dateFilter && (r.tr?.trip_date || '') !== dateFilter) return false;
       if (filterKey === 'missing_trip' && !r.missingTrip) return false;
       if (filterKey === 'missing_transfer' && !r.missingTransfer) return false;
-      if (filterKey === 'blue' && !r.isBlue) return false;
+      if (filterKey === 'dirty' && !r.isDirty) return false;
       if (filterKey === 'conflict' && !r.hasConflict) return false;
+      if (filterKey === 'cancelled' && r.att !== 'cancelled') return false;
       if (searchQ) {
-        const hay = `${r.g.name} ${r.g.dept} ${r.tr?.transport_no || ''} ${r.tr?.route || ''} ${r.tr?.remark || ''}`.toLowerCase();
+        const hay = `${r.g.name} ${r.g.dept || ''} ${r.tr?.transport_no || ''} ${r.tr?.route || ''} ${r.tr?.remark || ''}`.toLowerCase();
         if (!hay.includes(searchQ)) return false;
       }
       return true;
@@ -221,13 +717,50 @@ export function renderLogisticsSubView(project, activeTab) {
     const totalFiltered = filtered.length;
     const totalPages = pageSize > 0 ? Math.max(1, Math.ceil(totalFiltered / pageSize)) : 1;
     const safePage = Math.min(curPage, totalPages);
-    const pagedRows = pageSize > 0
-      ? filtered.slice((safePage - 1) * pageSize, safePage * pageSize)
-      : filtered;
-
+    const pagedRows = pageSize > 0 ? filtered.slice((safePage - 1) * pageSize, safePage * pageSize) : filtered;
     const dirTransfers = transfers.filter((t) => (dir === 'departure' ? t.direction === 'dropoff' : t.direction !== 'dropoff'));
 
+    const colMap = { ...(board.trip_column_map || {}), ...(state.logisticsColMapDraft?.[project.id] || {}) };
+    const dirtyCnt = Number(board.dirty_trips_count || 0);
+    const tripsBlue = Number(counts.trips_blue_pending || 0);
+
+    const tripsToolbarHtml = `
+      <div class="lg-toolbar">
+        <div class="lg-toolbar-left">
+          <span class="meta-caption tabular">总计 ${guests.length} 人 · 缺${dirLabel} ${rows.filter((x) => x.missingTrip).length}${counts.trips_conflicts > 0 ? ` · 异常 ${counts.trips_conflicts}` : ''}</span>
+        </div>
+        <div class="lg-toolbar-actions">
+          <button type="button" class="btn-secondary btn-xs" data-action="sync-logistics-guests" data-id="${esc(project.id)}" data-tip="从主表同步最新人员名单">${icon('refresh')} <span>同步名单</span></button>
+          <div class="lg-colmap-wrap">
+            <button type="button" class="btn-secondary btn-xs" data-action="toggle-colmap-popover" data-id="${esc(project.id)}">原表列映射</button>
+            ${state.logisticsColMapOpen ? `
+              <div class="lg-colmap-popover" data-stop-prop="1">
+                <div class="lg-colmap-title">绑定原表列字母（只读原表，绝不修改原表）</div>
+                <div class="lg-colmap-grid">
+                  <label><span>去程时间列</span><input type="text" maxlength="3" class="rm2-input tabular" data-colmap-key="arr_time_col" data-id="${esc(project.id)}" value="${esc(colMap.arr_time_col || '')}" placeholder="如 T" /></label>
+                  <label><span>去程航班列</span><input type="text" maxlength="3" class="rm2-input tabular" data-colmap-key="arr_no_col" data-id="${esc(project.id)}" value="${esc(colMap.arr_no_col || '')}" placeholder="如 U" /></label>
+                  <label><span>返程时间列</span><input type="text" maxlength="3" class="rm2-input tabular" data-colmap-key="dep_time_col" data-id="${esc(project.id)}" value="${esc(colMap.dep_time_col || '')}" placeholder="如 V" /></label>
+                  <label><span>返程航班列</span><input type="text" maxlength="3" class="rm2-input tabular" data-colmap-key="dep_no_col" data-id="${esc(project.id)}" value="${esc(colMap.dep_no_col || '')}" placeholder="如 W" /></label>
+                  <label><span>备注列</span><input type="text" maxlength="3" class="rm2-input tabular" data-colmap-key="remark_col" data-id="${esc(project.id)}" value="${esc(colMap.remark_col || '')}" placeholder="如 Y" /></label>
+                </div>
+                <div class="lg-colmap-foot">
+                  <span class="meta-caption">留空则按表头自动识别</span>
+                  <button type="button" class="btn-primary btn-xs" data-action="sync-trips-from-master" data-id="${esc(project.id)}">读取原表并预清洗</button>
+                </div>
+              </div>
+            ` : ''}
+          </div>
+          <button type="button" class="btn-secondary btn-xs" data-action="apply-flight-templates" data-id="${esc(project.id)}" data-tip="按「同日期+同航班号」自动补齐时间与出发-到达">同航班补齐</button>
+          ${dirtyCnt > 0 ? `<button type="button" class="btn-primary btn-xs" data-action="clean-dirty-trips-agy" data-id="${esc(project.id)}" data-tip="仅把正则未能拆解的少数原始文本发给 AGY 拆解">AGY 清洗未识别 (${dirtyCnt})</button>` : ''}
+          ${tripsBlue > 0 ? `<button type="button" class="btn-secondary btn-xs" data-action="approve-logistics-blue" data-id="${esc(project.id)}" data-kinds="trips,transfers">确认行程更新 (${tripsBlue})</button>` : ''}
+          ${renderExportMenu(project, 'trips')}
+        </div>
+      </div>
+    `;
+
     bodyHtml = `
+      ${tripsToolbarHtml}
+      ${renderLinkageBanner(project, board.cancelled_occupied)}
       <div class="lg-filter-bar">
         <div class="lg-filter-left">
           <div class="lg-dir-switch">
@@ -238,8 +771,9 @@ export function renderLogisticsSubView(project, activeTab) {
             <button type="button" class="lg-pill ${filterKey === 'all' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="all">全部 ${rows.length}</button>
             <button type="button" class="lg-pill ${filterKey === 'missing_trip' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="missing_trip">缺${dirLabel} ${rows.filter((x) => x.missingTrip).length}</button>
             <button type="button" class="lg-pill ${filterKey === 'missing_transfer' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="missing_transfer">未派${tfLabel} ${rows.filter((x) => x.missingTransfer).length}</button>
-            <button type="button" class="lg-pill ${filterKey === 'blue' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="blue">待过目 ${rows.filter((x) => x.isBlue).length}</button>
-            <button type="button" class="lg-pill ${filterKey === 'conflict' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="conflict">有冲突 ${rows.filter((x) => x.hasConflict).length}</button>
+            ${rows.some((x) => x.isDirty) ? `<button type="button" class="lg-pill ${filterKey === 'dirty' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="dirty">待清洗 ${rows.filter((x) => x.isDirty).length}</button>` : ''}
+            ${rows.some((x) => x.hasConflict) ? `<button type="button" class="lg-pill ${filterKey === 'conflict' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="conflict">有异常 ${rows.filter((x) => x.hasConflict).length}</button>` : ''}
+            ${rows.some((x) => x.att === 'cancelled') ? `<button type="button" class="lg-pill ${filterKey === 'cancelled' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="cancelled">未成行 ${rows.filter((x) => x.att === 'cancelled').length}</button>` : ''}
           </div>
         </div>
         <div class="lg-filter-right">
@@ -259,7 +793,7 @@ export function renderLogisticsSubView(project, activeTab) {
         <table class="md-table lg-table is-sticky">
           <thead>
             <tr>
-              <th>状态</th>
+              <th>参会状态</th>
               <th>姓名</th>
               <th>部门</th>
               <th>${dirLabel}日期</th>
@@ -267,21 +801,32 @@ export function renderLogisticsSubView(project, activeTab) {
               <th>时间</th>
               <th>出发-到达</th>
               <th>${tfLabel}安排</th>
-              <th>备注</th>
+              <th>备注 / 原文</th>
             </tr>
           </thead>
           <tbody>
             ${pagedRows.length ? pagedRows.map((r) => `
-              <tr style="${stateBorderStyle(r.rowState, r.hasConflict, colors)}">
-                <td>${stateDot(r.rowState, r.hasConflict, colors, r.cfTip)}</td>
-                <td><strong>${esc(r.g.name)}</strong></td>
+              <tr class="${r.att === 'cancelled' ? 'is-cancelled-row' : ''} ${r.hasConflict ? 'is-conflict-row' : ''}">
+                <td>
+                  <select class="lg-att-select is-${r.att}" data-att-guest="${esc(r.g.guest_id)}" data-id="${esc(project.id)}" title="${esc(r.cfTip || '切换参会状态（未成行将留痕并提示释放接机与床位）')}">
+                    <option value="confirmed" ${r.att === 'confirmed' ? 'selected' : ''}>正常</option>
+                    <option value="delayed" ${r.att === 'delayed' ? 'selected' : ''}>晚到/改签</option>
+                    <option value="cancelled" ${r.att === 'cancelled' ? 'selected' : ''}>未成行</option>
+                  </select>
+                </td>
+                <td>
+                  ${r.hasConflict ? `<span class="lg-dot" style="background:${colors.conflict};margin-right:4px;" data-tip="${esc(r.cfTip)}"></span>` : ''}
+                  <strong>${esc(r.g.name)}</strong>
+                </td>
                 <td>${esc(r.g.dept || '—')}</td>
                 <td class="tabular">${esc(r.tr?.trip_date || '—')}</td>
-                <td class="tabular">${r.tr?.transport_no ? esc(r.tr.transport_no) : '<span class="meta-caption">未填</span>'}</td>
+                <td class="tabular">
+                  ${r.tr?.transport_no ? esc(r.tr.transport_no) : (r.isDirty ? '<span class="lg-dirty-tag">待清洗</span>' : '<span class="meta-caption">未填</span>')}
+                </td>
                 <td class="tabular">${esc(r.tr?.trip_time || '—')}</td>
                 <td>${esc(r.tr?.route || r.tr?.terminal || '—')}</td>
                 <td>${r.tf ? esc(r.tf.label || r.tf.transfer_id) : '<span class="meta-caption">未派车</span>'}</td>
-                <td class="lg-remark-cell">${esc(r.tr?.remark || r.tr?.source_note || '—')}</td>
+                <td class="lg-remark-cell">${esc(r.tr?.remark || r.tr?.raw_text || '—')}</td>
               </tr>
             `).join('') : `<tr><td colspan="9" class="meta-caption" style="text-align:center;padding:16px;">当前筛选条件下暂无人员</td></tr>`}
           </tbody>
@@ -308,23 +853,22 @@ export function renderLogisticsSubView(project, activeTab) {
         <div class="lg-subhead"><span>${tfLabel}车次（${dirTransfers.length}）</span></div>
         <div class="lg-card-grid">
           ${dirTransfers.map((tf) => {
-            const hasCf = Boolean(conflictsByTarget[tf.transfer_id]?.length);
             const wxText = buildTransferWechatText(tf, guestMap, tripMap);
             return `
-              <div class="lg-card" style="${stateBorderStyle(tf.review_state, hasCf, colors)}">
+              <div class="lg-card">
                 <div class="lg-card-head">
-                  <div class="lg-card-title">${stateDot(tf.review_state, hasCf, colors, (conflictsByTarget[tf.transfer_id] || []).join('；'))} <span>${esc(tf.label || tf.transfer_id)}</span></div>
+                  <div class="lg-card-title"><span>${esc(tf.label || tf.transfer_id)}</span></div>
                   <span class="meta-caption tabular">${(tf.slots || []).length}/${tf.capacity}</span>
                 </div>
                 <div class="lg-card-meta">${esc([tf.depart_time, tf.pickup_point, tf.driver_name, tf.driver_phone].filter(Boolean).join(' · ') || '待补充发车信息')}</div>
                 <div class="lg-slot-chips">
                   ${(tf.slots || []).map((sl) => sl.type === 'placeholder'
-                    ? `<span class="lg-slot-chip is-placeholder">${esc(sl.label)}</span>`
+                    ? `<span class="lg-slot-chip is-ph">${esc(sl.label)}</span>`
                     : `<span class="lg-slot-chip">${esc(guestMap[sl.guest_id]?.name || sl.guest_id)}</span>`
                   ).join('')}
                 </div>
                 <div class="lg-card-foot">
-                  <button type="button" class="btn-ghost-xs" data-action="copy-transfer-notice" data-text="${esc(wxText)}">复制通知</button>
+                  <button type="button" class="btn-ghost-xs" data-action="copy-text" data-copy="${esc(wxText)}">复制微信通知</button>
                 </div>
               </div>
             `;
@@ -332,65 +876,45 @@ export function renderLogisticsSubView(project, activeTab) {
         </div>
       ` : ''}
     `;
-  } else if (activeTab === 'rooms') {
-    bodyHtml = `
-      <div class="lg-filter-bar">
-        <span class="meta-caption">已排 ${rooms.length} 间 · 待分房 ${counts.unassigned_room || 0} 人（下一步将单独定制多酒店房型配额与拖拽画布）</span>
-        <button type="button" class="btn-secondary btn-xs" data-action="auto-assign-logistics" data-id="${esc(project.id)}" data-kind="rooms">${icon('sparkles')} <span>粗排</span></button>
-      </div>
-      <div class="lg-card-grid">
-        ${rooms.length ? rooms.map((rm) => {
-          const hasCf = Boolean(conflictsByTarget[rm.room_id]?.length);
-          return `
-            <div class="lg-card" style="${stateBorderStyle(rm.review_state, hasCf, colors)}">
-              <div class="lg-card-head">
-                <div class="lg-card-title">${stateDot(rm.review_state, hasCf, colors)} <span>${esc(rm.hotel_name)} · ${esc(rm.room_no || rm.room_type)}</span></div>
-                <span class="meta-caption tabular">${(rm.slots || []).length}/${rm.capacity}</span>
-              </div>
-              <div class="lg-slot-chips">
-                ${(rm.slots || []).map((sl) => sl.type === 'placeholder'
-                  ? `<span class="lg-slot-chip is-placeholder">${esc(sl.label)}</span>`
-                  : `<span class="lg-slot-chip">${esc(guestMap[sl.guest_id]?.name || sl.guest_id)}</span>`
-                ).join('')}
-              </div>
-              ${rm.source_note ? `<div class="lg-card-meta">${esc(rm.source_note)}</div>` : ''}
-            </div>
-          `;
-        }).join('') : `<div class="meta-caption">尚未排房，可点击右上「粗排」或在下方直接向 AGY 发送合住/单住需求。</div>`}
-      </div>
-    `;
   } else if (activeTab === 'meals') {
     bodyHtml = `
-      <div class="lg-filter-bar">
-        <span class="meta-caption">已排 ${meals.length} 桌（默认 10 人/桌）</span>
-        <button type="button" class="btn-secondary btn-xs" data-action="auto-assign-logistics" data-id="${esc(project.id)}" data-kind="meals">${icon('sparkles')} <span>粗排</span></button>
+      <div class="lg-toolbar">
+        <span class="meta-caption tabular">用餐排桌（${meals.length} 桌）</span>
+        <div class="lg-toolbar-actions">
+          <button type="button" class="btn-secondary btn-xs" data-action="auto-assign-logistics" data-id="${esc(project.id)}" data-kind="meals">自动排桌</button>
+          ${renderExportMenu(project, 'meals')}
+        </div>
       </div>
-      <div class="lg-card-grid">
-        ${meals.length ? meals.map((ml) => {
-          const hasCf = Boolean(conflictsByTarget[ml.meal_id]?.length);
-          return `
-            <div class="lg-card" style="${stateBorderStyle(ml.review_state, hasCf, colors)}">
-              <div class="lg-card-head">
-                <div class="lg-card-title">${stateDot(ml.review_state, hasCf, colors)} <span>${esc(ml.meal_slot)} · ${esc(ml.table_no || ml.meal_id)}</span></div>
-                <span class="meta-caption tabular">${(ml.slots || []).length}/${ml.capacity}</span>
+      ${meals.length === 0 ? `<div class="lg-empty"><div class="meta-caption">尚未排桌，点击上方「自动排桌」按同部门 10 人一桌生成草稿。</div></div>` : `
+        <div class="lg-card-grid">
+          ${meals.map((ml) => {
+            const slots = ml.slots || [];
+            const diets = slots
+              .filter((sl) => sl.type === 'guest' && guestMap[sl.guest_id]?.diet_note)
+              .map((sl) => `${guestMap[sl.guest_id].name}:${guestMap[sl.guest_id].diet_note}`);
+            return `
+              <div class="lg-card">
+                <div class="lg-card-head">
+                  <div class="lg-card-title"><span>${esc(ml.table_no || ml.meal_id)}</span><span class="meta-caption">${esc(ml.meal_slot || '')}</span></div>
+                  <span class="meta-caption tabular">${slots.length}/${ml.capacity}</span>
+                </div>
+                ${diets.length ? `<div class="lg-card-meta">忌口：${esc(diets.join('；'))}</div>` : ''}
+                <div class="lg-slot-chips">
+                  ${slots.map((sl) => sl.type === 'placeholder'
+                    ? `<span class="lg-slot-chip is-ph">${esc(sl.label)}</span>`
+                    : `<span class="lg-slot-chip">${esc(guestMap[sl.guest_id]?.name || sl.guest_id)}</span>`
+                  ).join('')}
+                </div>
               </div>
-              <div class="lg-slot-chips">
-                ${(ml.slots || []).map((sl) => sl.type === 'placeholder'
-                  ? `<span class="lg-slot-chip is-placeholder">${esc(sl.label)}</span>`
-                  : `<span class="lg-slot-chip">${esc(guestMap[sl.guest_id]?.name || sl.guest_id)}</span>`
-                ).join('')}
-              </div>
-              ${ml.source_note ? `<div class="lg-card-meta">${esc(ml.source_note)}</div>` : ''}
-            </div>
-          `;
-        }).join('') : `<div class="meta-caption">尚未排桌，点击右上「粗排」或在下方直接向 AGY 发送排桌/忌口要求。</div>`}
-      </div>
+            `;
+          }).join('')}
+        </div>
+      `}
     `;
   }
 
   return `
     <section class="lg-panel">
-      ${toolbarHtml}
       ${bodyHtml}
       ${renderDomainInputBar(project, activeTab)}
     </section>

@@ -307,12 +307,7 @@ export function renderProjectView() {
         </div>
       </header>
 
-      <nav class="proj-subtabs" role="tablist">
-        <button type="button" class="proj-subtab ${activeSubTab === 'overview' ? 'is-active' : ''}" data-action="set-project-subtab" data-id="${esc(project.id)}" data-subtab="overview">总览与对话</button>
-        <button type="button" class="proj-subtab ${activeSubTab === 'trips' ? 'is-active' : ''}" data-action="set-project-subtab" data-id="${esc(project.id)}" data-subtab="trips">行程与接送${lgCounts && lgCounts.missing_trip > 0 ? `<span class="subtab-cnt tabular">${lgCounts.missing_trip}</span>` : ''}</button>
-        <button type="button" class="proj-subtab ${activeSubTab === 'rooms' ? 'is-active' : ''}" data-action="set-project-subtab" data-id="${esc(project.id)}" data-subtab="rooms">住宿分房${lgCounts && lgCounts.unassigned_room > 0 ? `<span class="subtab-cnt tabular">${lgCounts.unassigned_room}</span>` : ''}</button>
-        <button type="button" class="proj-subtab ${activeSubTab === 'meals' ? 'is-active' : ''}" data-action="set-project-subtab" data-id="${esc(project.id)}" data-subtab="meals">用餐排桌</button>
-      </nav>
+
 
       ${activeSubTab !== 'overview' ? renderLogisticsSubView(project, activeSubTab) : `
       <!-- L2: Master Assets Bar + Hero Delivery Showcase -->
