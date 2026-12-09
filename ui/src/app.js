@@ -1585,6 +1585,19 @@ document.addEventListener('click', async (ev) => {
       break;
     }
 
+    case 'reset-trips-filters': {
+      const tid = target.getAttribute('data-id');
+      if (!tid) return;
+      state.logisticsDeptFilter[tid] = '';
+      state.logisticsDateFilter[tid] = '';
+      state.logisticsAttFilter[tid] = '';
+      state.logisticsFlightFilter[tid] = '';
+      state.logisticsTransferFilter[tid] = '';
+      state.logisticsPage[tid] = 1;
+      render();
+      break;
+    }
+
     case 'toggle-colmap-popover': {
       state.logisticsColMapOpen = !state.logisticsColMapOpen;
       render();
@@ -3452,6 +3465,21 @@ window.addEventListener('focus', () => {
   document.addEventListener('change', async (e) => {
     const el = e.target;
     if (!el || !el.matches) return;
+    if (el.matches('select[data-lg-att-id]')) {
+      const tid = el.getAttribute('data-lg-att-id');
+      if (tid) { state.logisticsAttFilter[tid] = el.value || ''; state.logisticsPage[tid] = 1; render(); }
+      return;
+    }
+    if (el.matches('select[data-lg-flight-id]')) {
+      const tid = el.getAttribute('data-lg-flight-id');
+      if (tid) { state.logisticsFlightFilter[tid] = el.value || ''; state.logisticsPage[tid] = 1; render(); }
+      return;
+    }
+    if (el.matches('select[data-lg-tf-id]')) {
+      const tid = el.getAttribute('data-lg-tf-id');
+      if (tid) { state.logisticsTransferFilter[tid] = el.value || ''; state.logisticsPage[tid] = 1; render(); }
+      return;
+    }
     if (el.matches('select[data-rm2-dept-id]')) {
       const tid = el.getAttribute('data-rm2-dept-id');
       if (tid) {

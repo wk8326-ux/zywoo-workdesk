@@ -292,6 +292,20 @@ export function renderProjectView() {
               </div>
             ` : ''}
           </div>
+          ${(() => {
+            const comp = state.logisticsBoards?.[project.id]?.completeness;
+            if (!comp) return '';
+            const idPct = Number(comp.l2_id_pct ?? comp.l2_pct ?? 0);
+            const l2Tip = `L2 证照信息：身份证 ${idPct}% · 性别/手机综合 ${comp.l2_pct || 0}%${idPct < 99 ? '（建议身份证达 99% 后再全面出 L3 保障表）' : '（已就绪，可展开 L3 保障）'}`;
+            const l3Tip = `L3 保障落地：去程航班 ${comp.l3_trips_pct || 0}% · 住宿分房 ${comp.l3_rooms_pct || 0}%`;
+            return `
+              <div class="proj-comp-strip tabular">
+                <span class="proj-comp-pill" data-tip="L1 基础名单（姓名、部门、身份）：${comp.l1_pct || 0}%">L1 <b>${comp.l1_pct || 0}%</b></span>
+                <span class="proj-comp-pill ${idPct < 99 ? 'is-warn' : 'is-ok'}" data-tip="${esc(l2Tip)}">L2 <b>${comp.l2_pct || 0}%</b></span>
+                <span class="proj-comp-pill" data-tip="${esc(l3Tip)}">L3 <b>${comp.l3_pct || 0}%</b></span>
+              </div>
+            `;
+          })()}
         </div>
 
         <div class="proj-header-right">

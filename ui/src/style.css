@@ -6437,15 +6437,13 @@ html.theme-animating * {
   background: rgba(245, 158, 11, 0.28);
 }
 
-/* Right-edge soft fade-out when sidebar is narrow */
+/* Clean single-line truncation without wrapping or premature fade */
 .sidebar:not(.is-collapsed) .nav-label,
 .sidebar:not(.is-collapsed) .sb-proj-subitem > span:first-child {
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
-  text-overflow: clip;
-  -webkit-mask-image: linear-gradient(to right, #000 84%, transparent 100%);
-  mask-image: linear-gradient(to right, #000 84%, transparent 100%);
+  text-overflow: ellipsis;
 }
 .sb-proj-subnav {
   margin: 4px 0 8px 16px;
@@ -6614,3 +6612,71 @@ html.theme-animating * {
   border: 1px solid var(--border);
 }
 .rm2-field-row { display: flex; align-items: flex-end; gap: 8px; }
+
+/* === v1.1.6: Project Header L1/L2/L3 Pills, Icon Workflow Bar & Inline Header Filters === */
+.proj-comp-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 2px;
+}
+.proj-comp-pill {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-3);
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: default;
+}
+.proj-comp-pill b { color: var(--text-1); font-weight: 600; }
+.proj-comp-pill.is-warn { border-color: rgba(245, 158, 11, 0.35); }
+.proj-comp-pill.is-warn b { color: var(--accent); }
+.proj-comp-pill.is-ok { border-color: rgba(16, 185, 129, 0.35); }
+.proj-comp-pill.is-ok b { color: var(--done); }
+
+.lg-flow-bar { gap: 4px !important; }
+.lg-flow-sep { color: var(--text-3); font-size: 12px; opacity: 0.55; user-select: none; }
+.lg-flow-div { width: 1px; height: 16px; background: var(--border); margin: 0 3px; }
+.lg-ico-step {
+  height: 28px;
+  min-width: 28px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.lg-ico-step:hover, .lg-ico-step.is-active { background: var(--bg-hover); color: var(--text-1); border-color: var(--border-strong); }
+.lg-ico-step.is-accent { color: var(--accent); border-color: rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.08); }
+.lg-ico-step.is-accent:hover { background: rgba(245, 158, 11, 0.16); }
+.lg-ico-step.is-ok { color: var(--done); border-color: rgba(16, 185, 129, 0.4); background: rgba(16, 185, 129, 0.08); }
+.lg-ico-badge { font-size: 11px; font-weight: 600; line-height: 1; }
+.lg-ico-caret { min-width: 20px; padding: 0 4px; margin-left: -1px; border-top-left-radius: 0; border-bottom-left-radius: 0; }
+
+.lg-th-select {
+  appearance: none;
+  -webkit-appearance: none;
+  background: transparent;
+  border: none;
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 4px 2px 0;
+  max-width: 120px;
+}
+.lg-th-select:hover { color: var(--text-1); }
+.lg-th-select:focus { outline: none; }
+.lg-th-select.is-filtered { color: var(--accent); }
+.lg-th-select option { background: var(--bg-card); color: var(--text-1); font-weight: 400; }

@@ -328,7 +328,8 @@ class LogisticsEngineTests(unittest.TestCase):
         self.assertEqual(b1["dirty_arrival_count"], 1)
         self.assertEqual(b1["dirty_departure_count"], 0)
         self.assertEqual(b1["completeness"]["l1_pct"], 100)
-        self.assertGreater(b1["completeness"]["l2_pct"], 0)
+        self.assertGreater(b1["completeness"]["l3_trips_pct"], 0)
+        self.assertIn("l2_id_pct", b1["completeness"])
 
         tr_map = {t["guest_id"]: t for t in b1["trips"] if t["direction"] == "arrival"}
         self.assertEqual(tr_map["公益一部三局::富大鹏"]["transport_no"], "CZ8949")

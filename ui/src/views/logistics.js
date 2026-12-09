@@ -335,6 +335,66 @@ function renderRoomsV2(project, board, guestMap) {
     </div>
   `;
 
+  const renderHotelModalOnly = () => {
+    if (!(state.hotelConfigModal && state.hotelConfigModal.taskId === project.id)) return '';
+    const hm = state.hotelConfigModal;
+    const totalCapEst = (hm.types || []).reduce((s, t) => s + (Number(t.cap) || 0) * (Number(t.count) || 0), 0);
+    return `
+      <div class="rm2-modal-backdrop" data-rm2-backdrop-close="hotel">
+        <div class="rm2-modal" data-stop-prop="1">
+          <div class="rm2-modal-head">
+            <span>${hm.mode === 'add' ? '添加酒店与房型配额' : '酒店与房型设置'}</span>
+            <button type="button" class="btn-ghost-xs" data-action="rm2-close-hotel-modal">关闭</button>
+          </div>
+          <div class="rm2-field-row">
+            <div class="rm2-field" style="flex:1;">
+              <label class="meta-caption">酒店名称</label>
+              <input type="text" class="rm2-input" data-hm-field="name" value="${esc(hm.name || '')}" placeholder="例如：四季酒店" />
+            </div>
+            <div class="rm2-field" style="width:96px;">
+              <label class="meta-caption">入住晚数</label>
+              <input type="number" min="1" max="30" class="rm2-input tabular" data-hm-field="nights" value="${Number(hm.nights || 1)}" />
+            </div>
+          </div>
+          <div class="rm2-field">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <label class="meta-caption">房型配置（名称 / 人数 / 房间数 / 单价元）</label>
+              <button type="button" class="btn-ghost-xs" data-action="rm2-hm-add-type">+ 新增房型</button>
+            </div>
+            <div class="rm2-hm-grid rm2-hm-head meta-caption">
+              <span>房型名称</span><span>人/间</span><span>房间数</span><span>单价(元)</span><span></span>
+            </div>
+            <div class="rm2-hm-list">
+              ${(hm.types || []).map((t, idx) => `
+                <div class="rm2-hm-grid">
+                  <input type="text" class="rm2-input" data-hm-idx="${idx}" data-hm-tf="name" value="${esc(t.name)}" />
+                  <input type="number" min="1" max="6" class="rm2-input tabular" data-hm-idx="${idx}" data-hm-tf="cap" value="${t.cap}" />
+                  <input type="number" min="1" max="200" class="rm2-input tabular" data-hm-idx="${idx}" data-hm-tf="count" value="${t.count}" />
+                  <input type="number" min="0" step="10" class="rm2-input tabular" data-hm-idx="${idx}" data-hm-tf="unit_price" value="${t.unit_price || 0}" />
+                  <button type="button" class="btn-ghost-xs" data-action="rm2-hm-del-type" data-idx="${idx}">×</button>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+          <div class="rm2-modal-foot">
+            <div style="display:flex;align-items:center;gap:8px;">
+              ${hm.mode === 'edit' ? (
+                hm.confirmDelete
+                  ? `<button type="button" class="btn-ghost-danger btn-xs" data-action="rm2-hm-confirm-del" data-id="${esc(project.id)}">确认删除此酒店？</button>`
+                  : `<button type="button" class="btn-ghost-danger btn-xs" data-action="rm2-hm-arm-del">删除酒店</button>`
+              ) : ''}
+              <span class="meta-caption tabular">可住 <strong id="rm2HmCapTotal">${totalCapEst}</strong> 人</span>
+            </div>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="btn-secondary btn-xs" data-action="rm2-close-hotel-modal">取消</button>
+              <button type="button" class="btn-primary btn-xs" data-action="rm2-hm-save" data-id="${esc(project.id)}">保存配置</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  };
+
   if (!activeHotel) {
     return `
       ${hotelTabsBar}
@@ -342,6 +402,7 @@ function renderRoomsV2(project, board, guestMap) {
       <div class="lg-empty">
         <div class="meta-caption">尚未配置酒店与房型配额。点击上方「+ 添加酒店」输入酒店名称、房型、核定人数与房间数量，即可开始可视化分房。</div>
       </div>
+      ${renderHotelModalOnly()}
     `;
   }
 
@@ -419,64 +480,7 @@ function renderRoomsV2(project, board, guestMap) {
     }
   }
 
-  if (state.hotelConfigModal && state.hotelConfigModal.taskId === project.id) {
-    const hm = state.hotelConfigModal;
-    const totalCapEst = (hm.types || []).reduce((s, t) => s + (Number(t.cap) || 0) * (Number(t.count) || 0), 0);
-    modalsHtml += `
-      <div class="rm2-modal-backdrop" data-rm2-backdrop-close="hotel">
-        <div class="rm2-modal" data-stop-prop="1">
-          <div class="rm2-modal-head">
-            <span>${hm.mode === 'add' ? '添加酒店与房型配额' : '酒店与房型设置'}</span>
-            <button type="button" class="btn-ghost-xs" data-action="rm2-close-hotel-modal">关闭</button>
-          </div>
-          <div class="rm2-field-row">
-            <div class="rm2-field" style="flex:1;">
-              <label class="meta-caption">酒店名称</label>
-              <input type="text" class="rm2-input" data-hm-field="name" value="${esc(hm.name || '')}" placeholder="例如：四季酒店" />
-            </div>
-            <div class="rm2-field" style="width:96px;">
-              <label class="meta-caption">入住晚数</label>
-              <input type="number" min="1" max="30" class="rm2-input tabular" data-hm-field="nights" value="${Number(hm.nights || 1)}" />
-            </div>
-          </div>
-          <div class="rm2-field">
-            <div style="display:flex;justify-content:space-between;align-items:center;">
-              <label class="meta-caption">房型配置（名称 / 人数 / 房间数 / 单价元）</label>
-              <button type="button" class="btn-ghost-xs" data-action="rm2-hm-add-type">+ 新增房型</button>
-            </div>
-            <div class="rm2-hm-grid rm2-hm-head meta-caption">
-              <span>房型名称</span><span>人/间</span><span>房间数</span><span>单价(元)</span><span></span>
-            </div>
-            <div class="rm2-hm-list">
-              ${(hm.types || []).map((t, idx) => `
-                <div class="rm2-hm-grid">
-                  <input type="text" class="rm2-input" data-hm-idx="${idx}" data-hm-tf="name" value="${esc(t.name)}" />
-                  <input type="number" min="1" max="6" class="rm2-input tabular" data-hm-idx="${idx}" data-hm-tf="cap" value="${t.cap}" />
-                  <input type="number" min="1" max="200" class="rm2-input tabular" data-hm-idx="${idx}" data-hm-tf="count" value="${t.count}" />
-                  <input type="number" min="0" step="10" class="rm2-input tabular" data-hm-idx="${idx}" data-hm-tf="unit_price" value="${t.unit_price || 0}" />
-                  <button type="button" class="btn-ghost-xs" data-action="rm2-hm-del-type" data-idx="${idx}">×</button>
-                </div>
-              `).join('')}
-            </div>
-          </div>
-          <div class="rm2-modal-foot">
-            <div style="display:flex;align-items:center;gap:8px;">
-              ${hm.mode === 'edit' ? (
-                hm.confirmDelete
-                  ? `<button type="button" class="btn-ghost-danger btn-xs" data-action="rm2-hm-confirm-del" data-id="${esc(project.id)}">确认删除此酒店？</button>`
-                  : `<button type="button" class="btn-ghost-danger btn-xs" data-action="rm2-hm-arm-del">删除酒店</button>`
-              ) : ''}
-              <span class="meta-caption tabular">可住 <strong id="rm2HmCapTotal">${totalCapEst}</strong> 人</span>
-            </div>
-            <div style="display:flex;gap:6px;">
-              <button type="button" class="btn-secondary btn-xs" data-action="rm2-close-hotel-modal">取消</button>
-              <button type="button" class="btn-primary btn-xs" data-action="rm2-hm-save" data-id="${esc(project.id)}">保存配置</button>
-            </div>
-          </div>
-        </div>
-      </div>
-    `;
-  }
+  modalsHtml += renderHotelModalOnly();
 
   if (state.roomFeeModal && state.roomFeeModal.taskId === project.id) {
     const fm = state.roomFeeModal;
@@ -750,7 +754,11 @@ export function renderLogisticsSubView(project, activeTab) {
     const filterKey = state.logisticsFilter?.[project.id] || 'all';
     const deptFilter = state.logisticsDeptFilter?.[project.id] || '';
     const dateFilter = state.logisticsDateFilter?.[project.id] || '';
+    const attFilter = state.logisticsAttFilter?.[project.id] || '';
+    const flightFilter = state.logisticsFlightFilter?.[project.id] || '';
+    const tfFilter = state.logisticsTransferFilter?.[project.id] || '';
     const searchQ = (state.logisticsSearch?.[project.id] || '').trim().toLowerCase();
+    const hasColFilter = Boolean(deptFilter || dateFilter || attFilter || flightFilter || tfFilter);
     const pageSize = Number(state.logisticsPageSize?.[project.id] ?? 50);
     const curPage = Math.max(1, Number(state.logisticsPage?.[project.id] || 1));
 
@@ -782,6 +790,13 @@ export function renderLogisticsSubView(project, activeTab) {
     const filtered = rows.filter((r) => {
       if (deptFilter && (r.g.dept || '') !== deptFilter) return false;
       if (dateFilter && (r.tr?.trip_date || '') !== dateFilter) return false;
+      if (attFilter && r.att !== attFilter) return false;
+      if (flightFilter === 'clean' && !r.tr?.transport_no) return false;
+      if (flightFilter === 'pending_ticket' && !r.isPendingTicket) return false;
+      if (flightFilter === 'dirty' && !r.isDirty) return false;
+      if (flightFilter === 'empty' && (r.tr?.transport_no || r.isDirty || r.isPendingTicket)) return false;
+      if (tfFilter === 'assigned' && !r.tf) return false;
+      if (tfFilter === 'unassigned' && r.tf) return false;
       if (filterKey === 'missing_trip' && !r.missingTrip) return false;
       if (filterKey === 'missing_transfer' && !r.missingTransfer) return false;
       if (filterKey === 'dirty' && !r.isDirty) return false;
@@ -806,29 +821,21 @@ export function renderLogisticsSubView(project, activeTab) {
     const dirtyArr = Number(board.dirty_arrival_count || 0);
     const dirtyDep = Number(board.dirty_departure_count || 0);
     const tripsBlue = Number(counts.trips_blue_pending || 0);
-    const comp = board.completeness || { l1_pct: 0, l2_pct: 0, l3_pct: 0 };
-
-    const completenessHtml = `
-      <div class="lg-completeness-bar tabular">
-        <div class="lg-comp-items">
-          <span class="lg-comp-item"><span>L1 名单</span><i class="lg-comp-track"><b style="width:${comp.l1_pct || 0}%"></b></i><strong>${comp.l1_pct || 0}%</strong></span>
-          <span class="lg-comp-item"><span>L2 行程</span><i class="lg-comp-track"><b style="width:${comp.l2_pct || 0}%"></b></i><strong>${comp.l2_pct || 0}%</strong></span>
-          <span class="lg-comp-item"><span>L3 分房</span><i class="lg-comp-track"><b style="width:${comp.l3_pct || 0}%"></b></i><strong>${comp.l3_pct || 0}%</strong></span>
-        </div>
-        ${(comp.l2_pct || 0) < 80 ? `<span class="lg-comp-hint">行程完备度低于 80%，建议补齐原表后再批量 AGY 清洗（测试期不拦截）</span>` : `<span class="lg-comp-hint is-ready">L2 行程信息较完整，可执行同航班补齐与 AGY 精洗</span>`}
-      </div>
-    `;
-
+    const menuOpen = Boolean(state.logisticsExportMenuOpen);
     const tripsToolbarHtml = `
-      ${completenessHtml}
       <div class="lg-toolbar">
         <div class="lg-toolbar-left">
-          <span class="meta-caption tabular">总计 ${guests.length} 人 · 缺${dirLabel} ${rows.filter((x) => x.missingTrip).length}${counts.trips_conflicts > 0 ? ` · 异常 ${counts.trips_conflicts}` : ''}</span>
+          <div class="lg-dir-switch">
+            <button type="button" class="lg-dir-btn ${dir === 'arrival' ? 'is-active' : ''}" data-action="set-logistics-dir" data-id="${esc(project.id)}" data-dir="arrival">去程</button>
+            <button type="button" class="lg-dir-btn ${dir === 'departure' ? 'is-active' : ''}" data-action="set-logistics-dir" data-id="${esc(project.id)}" data-dir="departure">返程</button>
+          </div>
+          <span class="meta-caption tabular">共 ${guests.length} 人 · 缺${dirLabel} ${rows.filter((x) => x.missingTrip).length}${counts.trips_conflicts > 0 ? ` · 异常 ${counts.trips_conflicts}` : ''}</span>
         </div>
-        <div class="lg-toolbar-actions">
-          <button type="button" class="btn-secondary btn-xs" data-action="sync-logistics-guests" data-id="${esc(project.id)}" data-tip="从主表同步最新人员名单">${icon('refresh')} <span>同步名单</span></button>
+        <div class="lg-toolbar-actions lg-flow-bar">
+          <button type="button" class="lg-ico-step" data-action="sync-logistics-guests" data-id="${esc(project.id)}" data-tip="① 同步名单：从主表读取最新人员（以身份证号为主关联键）">${icon('refresh')}</button>
+          <span class="lg-flow-sep">›</span>
           <div class="lg-colmap-wrap">
-            <button type="button" class="btn-secondary btn-xs" data-action="toggle-colmap-popover" data-id="${esc(project.id)}">原表列映射</button>
+            <button type="button" class="lg-ico-step ${state.logisticsColMapOpen ? 'is-active' : ''}" data-action="toggle-colmap-popover" data-id="${esc(project.id)}" data-tip="② 原表列映射与规则预清洗：只读原表并幂等拆解（绝不修改原表）">${icon('sliders')}</button>
             ${state.logisticsColMapOpen ? `
               <div class="lg-colmap-popover" data-stop-prop="1">
                 <div class="lg-colmap-title">绑定原表列字母（只读原表，绝不修改原表）</div>
@@ -846,10 +853,29 @@ export function renderLogisticsSubView(project, activeTab) {
               </div>
             ` : ''}
           </div>
-          <button type="button" class="btn-secondary btn-xs" data-action="apply-flight-templates" data-id="${esc(project.id)}" data-tip="按「同日期+同航班号」自动补齐时间与出发-到达">同航班补齐</button>
-          ${dirtyCnt > 0 ? `<button type="button" class="btn-primary btn-xs" data-action="clean-dirty-trips-agy" data-id="${esc(project.id)}" data-tip="待清洗：去程 ${dirtyArr} 条 · 返程 ${dirtyDep} 条（不含待出票与已识别）">AGY 清洗未识别 (${dirtyCnt})</button>` : ''}
-          ${tripsBlue > 0 ? `<button type="button" class="btn-secondary btn-xs" data-action="approve-logistics-blue" data-id="${esc(project.id)}" data-kinds="trips,transfers">确认行程更新 (${tripsBlue})</button>` : ''}
-          ${renderExportMenu(project, 'trips')}
+          <span class="lg-flow-sep">›</span>
+          <button type="button" class="lg-ico-step" data-action="apply-flight-templates" data-id="${esc(project.id)}" data-tip="③ 同航班补齐：按「同日期+同航班号」自动补齐时刻与起讫站">${icon('layers')}</button>
+          <span class="lg-flow-sep">›</span>
+          <button type="button" class="lg-ico-step ${dirtyCnt > 0 ? 'is-accent' : ''}" data-action="clean-dirty-trips-agy" data-id="${esc(project.id)}" data-tip="${dirtyCnt > 0 ? `④ AGY 语义清洗：将规则未识别的 ${dirtyCnt} 条（去程 ${dirtyArr} · 返程 ${dirtyDep}）发给 AGY 拆解` : '④ AGY 语义清洗：当前无待清洗项'}">
+            ${icon('zap')}${dirtyCnt > 0 ? `<span class="lg-ico-badge tabular">${dirtyCnt}</span>` : ''}
+          </button>
+          ${tripsBlue > 0 ? `
+            <span class="lg-flow-sep">›</span>
+            <button type="button" class="lg-ico-step is-ok" data-action="approve-logistics-blue" data-id="${esc(project.id)}" data-kinds="trips,transfers" data-tip="⑤ 人工确认通过：确认 ${tripsBlue} 条 AGY 行程更新">
+              ${ICON_CHECK_SM}<span class="lg-ico-badge tabular">${tripsBlue}</span>
+            </button>
+          ` : ''}
+          <span class="lg-flow-sep lg-flow-div"></span>
+          <div class="lg-export-wrap">
+            <button type="button" class="lg-ico-step" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="trips" data-tip="导出行程实体表（含身份证号关联键）">${icon('external')}</button>
+            <button type="button" class="lg-ico-step lg-ico-caret" data-action="toggle-logistics-export-menu" data-tip="更多导出选项">▾</button>
+            ${menuOpen ? `
+              <div class="lg-export-menu">
+                <button type="button" class="lg-export-opt" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="trips">仅导出：行程与接送汇总表</button>
+                <button type="button" class="lg-export-opt" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="all">导出全套保障实体表（3张表）</button>
+              </div>
+            ` : ''}
+          </div>
         </div>
       </div>
     `;
@@ -859,10 +885,6 @@ export function renderLogisticsSubView(project, activeTab) {
       ${renderLinkageBanner(project, board.cancelled_occupied)}
       <div class="lg-filter-bar">
         <div class="lg-filter-left">
-          <div class="lg-dir-switch">
-            <button type="button" class="lg-dir-btn ${dir === 'arrival' ? 'is-active' : ''}" data-action="set-logistics-dir" data-id="${esc(project.id)}" data-dir="arrival">去程</button>
-            <button type="button" class="lg-dir-btn ${dir === 'departure' ? 'is-active' : ''}" data-action="set-logistics-dir" data-id="${esc(project.id)}" data-dir="departure">返程</button>
-          </div>
           <div class="lg-filter-pills">
             <button type="button" class="lg-pill ${filterKey === 'all' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="all">全部 ${rows.length}</button>
             <button type="button" class="lg-pill ${filterKey === 'missing_trip' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="missing_trip">缺${dirLabel} ${rows.filter((x) => x.missingTrip).length}</button>
@@ -870,18 +892,10 @@ export function renderLogisticsSubView(project, activeTab) {
             ${rows.some((x) => x.isDirty) ? `<button type="button" class="lg-pill ${filterKey === 'dirty' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="dirty">待清洗 ${rows.filter((x) => x.isDirty).length}</button>` : ''}
             ${rows.some((x) => x.isPendingTicket) ? `<button type="button" class="lg-pill ${filterKey === 'pending_ticket' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="pending_ticket">待出票 ${rows.filter((x) => x.isPendingTicket).length}</button>` : ''}
             ${rows.some((x) => x.hasConflict) ? `<button type="button" class="lg-pill ${filterKey === 'conflict' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="conflict">有异常 ${rows.filter((x) => x.hasConflict).length}</button>` : ''}
-            ${rows.some((x) => x.att === 'cancelled') ? `<button type="button" class="lg-pill ${filterKey === 'cancelled' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="cancelled">未成行 ${rows.filter((x) => x.att === 'cancelled').length}</button>` : ''}
           </div>
+          ${hasColFilter ? `<button type="button" class="btn-ghost-xs" data-action="reset-trips-filters" data-id="${esc(project.id)}">清空列筛选</button>` : ''}
         </div>
         <div class="lg-filter-right">
-          <select class="lg-select" data-lg-dept-id="${esc(project.id)}">
-            <option value="">全部部门</option>
-            ${allDepts.map((d) => `<option value="${esc(d)}" ${deptFilter === d ? 'selected' : ''}>${esc(d)}</option>`).join('')}
-          </select>
-          <select class="lg-select" data-lg-date-id="${esc(project.id)}">
-            <option value="">全部日期</option>
-            ${allDates.map((d) => `<option value="${esc(d)}" ${dateFilter === d ? 'selected' : ''}>${esc(d)}</option>`).join('')}
-          </select>
           <input type="text" class="lg-search-input" data-lg-search-id="${esc(project.id)}" value="${esc(state.logisticsSearch?.[project.id] || '')}" placeholder="搜姓名 / 航班号 / 备注…" />
         </div>
       </div>
@@ -890,14 +904,45 @@ export function renderLogisticsSubView(project, activeTab) {
         <table class="md-table lg-table is-sticky">
           <thead>
             <tr>
-              <th>参会状态</th>
+              <th>
+                <select class="lg-th-select ${attFilter ? 'is-filtered' : ''}" data-lg-att-id="${esc(project.id)}" title="按参会状态筛选">
+                  <option value="">参会状态 ▾</option>
+                  <option value="confirmed" ${attFilter === 'confirmed' ? 'selected' : ''}>正常</option>
+                  <option value="delayed" ${attFilter === 'delayed' ? 'selected' : ''}>晚到/改签</option>
+                  <option value="cancelled" ${attFilter === 'cancelled' ? 'selected' : ''}>未成行</option>
+                </select>
+              </th>
               <th>姓名</th>
-              <th>部门</th>
-              <th>${dirLabel}日期</th>
-              <th>航班/车次</th>
+              <th>
+                <select class="lg-th-select ${deptFilter ? 'is-filtered' : ''}" data-lg-dept-id="${esc(project.id)}" title="按部门筛选">
+                  <option value="">部门 ▾</option>
+                  ${allDepts.map((d) => `<option value="${esc(d)}" ${deptFilter === d ? 'selected' : ''}>${esc(d)}</option>`).join('')}
+                </select>
+              </th>
+              <th>
+                <select class="lg-th-select ${dateFilter ? 'is-filtered' : ''}" data-lg-date-id="${esc(project.id)}" title="按${dirLabel}日期筛选">
+                  <option value="">${dirLabel}日期 ▾</option>
+                  ${allDates.map((d) => `<option value="${esc(d)}" ${dateFilter === d ? 'selected' : ''}>${esc(d)}</option>`).join('')}
+                </select>
+              </th>
+              <th>
+                <select class="lg-th-select ${flightFilter ? 'is-filtered' : ''}" data-lg-flight-id="${esc(project.id)}" title="按航班状态筛选">
+                  <option value="">航班/车次 ▾</option>
+                  <option value="clean" ${flightFilter === 'clean' ? 'selected' : ''}>已识别</option>
+                  <option value="pending_ticket" ${flightFilter === 'pending_ticket' ? 'selected' : ''}>待出票</option>
+                  <option value="dirty" ${flightFilter === 'dirty' ? 'selected' : ''}>待清洗</option>
+                  <option value="empty" ${flightFilter === 'empty' ? 'selected' : ''}>未填</option>
+                </select>
+              </th>
               <th>时间</th>
               <th>出发-到达</th>
-              <th>${tfLabel}安排</th>
+              <th>
+                <select class="lg-th-select ${tfFilter ? 'is-filtered' : ''}" data-lg-tf-id="${esc(project.id)}" title="按${tfLabel}派车状态筛选">
+                  <option value="">${tfLabel}安排 ▾</option>
+                  <option value="assigned" ${tfFilter === 'assigned' ? 'selected' : ''}>已派车</option>
+                  <option value="unassigned" ${tfFilter === 'unassigned' ? 'selected' : ''}>未派车</option>
+                </select>
+              </th>
               <th>备注 / 原文</th>
             </tr>
           </thead>

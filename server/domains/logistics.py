@@ -487,7 +487,16 @@ class LogisticsStore:
                 ) else 0
                 diet = str(r.get(diet_col, "")).strip() if diet_col else ""
 
-                cur = conn.execute("SELECT review_state FROM guests WHERE guest_id = ?", (gid,)).fetchone()
+                cur = None
+                if len(idv) >= 10:
+                    cur = conn.execute(
+                        "SELECT guest_id, review_state FROM guests WHERE id_card = ? AND id_card != ''",
+                        (idv,),
+                    ).fetchone()
+                    if cur is not None:
+                        gid = cur["guest_id"]
+                if cur is None:
+                    cur = conn.execute("SELECT guest_id, review_state FROM guests WHERE guest_id = ?", (gid,)).fetchone()
                 if cur is None:
                     conn.execute(
                         """
@@ -1837,10 +1846,18 @@ class LogisticsStore:
         dirty_trips = [tr for tr in trips if tr.get("parse_status") == "dirty" and tr.get("raw_text")]
         dirty_arr = sum(1 for tr in dirty_trips if tr.get("direction") != "departure")
         dirty_dep = sum(1 for tr in dirty_trips if tr.get("direction") == "departure")
-        l1_ready = sum(1 for g in guests if g.get("name") and g.get("dept") and (g.get("gender") or g.get("mobile")))
+        l1_ready = sum(1 for g in guests if g.get("name") and g.get("dept"))
         l1_pct = round(l1_ready * 100 / len(guests)) if guests else 0
-        l2_pct = round(len(arr_set) * 100 / len(active_guests)) if active_guests else 0
-        l3_pct = round(len(roomed_set) * 100 / len(active_guests)) if active_guests else 0
+        l2_id_ready = sum(1 for g in active_guests if len(str(g.get("id_card") or "").strip()) >= 10)
+        l2_full_ready = sum(
+            1 for g in active_guests
+            if len(str(g.get("id_card") or "").strip()) >= 10 and g.get("gender") and g.get("mobile")
+        )
+        l2_id_pct = round(l2_id_ready * 100 / len(active_guests)) if active_guests else 0
+        l2_pct = round(l2_full_ready * 100 / len(active_guests)) if active_guests else 0
+        l3_trips_pct = round(len(arr_set) * 100 / len(active_guests)) if active_guests else 0
+        l3_rooms_pct = round(len(roomed_set) * 100 / len(active_guests)) if active_guests else 0
+        l3_pct = round((l3_trips_pct + l3_rooms_pct) / 2) if active_guests else 0
         trips_blue = sum(1 for x in (*trips, *transfers) if x.get("review_state") == "agent_pending")
         rooms_blue = sum(1 for x in rooms if x.get("review_state") == "agent_pending")
         meals_blue = sum(1 for x in meals if x.get("review_state") == "agent_pending")
@@ -1857,7 +1874,7 @@ class LogisticsStore:
             "dirty_trips_count": len(dirty_trips),
             "dirty_arrival_count": dirty_arr,
             "dirty_departure_count": dirty_dep,
-            "completeness": {"l1_pct": l1_pct, "l2_pct": l2_pct, "l3_pct": l3_pct},
+            "completeness": {"l1_pct": l1_pct, "l2_pct": l2_pct, "l2_id_pct": l2_id_pct, "l3_pct": l3_pct, "l3_trips_pct": l3_trips_pct, "l3_rooms_pct": l3_rooms_pct},
             "counts": {
                 "total_guests": len(guests),
                 "active_guests": len(active_guests),
@@ -1896,14 +1913,17 @@ class LogisticsStore:
             arr_map = {t["guest_id"]: t for t in board["trips"] if t["direction"] == "arrival"}
             dep_map = {t["guest_id"]: t for t in board["trips"] if t["direction"] == "departure"}
             st_lbl = {"confirmed": "正常", "delayed": "改签/晚到", "cancelled": "未成行"}
-            rows = [["姓名", "部门", "参会状态", "去程日期", "去程航班/车次", "去程时间", "去程出发-到达", "返程日期", "返程航班/车次", "返程时间", "返程出发-到达", "备注"]]
+            rows = [["关联键(身份证/姓名)", "姓名", "部门", "身份证号", "参会状态", "去程日期", "去程航班/车次", "去程时间", "去程出发-到达", "返程日期", "返程航班/车次", "返程时间", "返程出发-到达", "备注"]]
             for g in board["guests"]:
                 gid = g["guest_id"]
                 at = arr_map.get(gid, {})
                 dt = dep_map.get(gid, {})
+                link_key = str(g.get("id_card") or "").strip() or g["name"]
                 rows.append([
+                    link_key,
                     g["name"],
                     g.get("dept") or "",
+                    g.get("id_card") or "",
                     st_lbl.get(g.get("attendance_status") or "confirmed", "正常"),
                     at.get("trip_date") or "",
                     at.get("transport_no") or "",
