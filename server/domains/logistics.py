@@ -1460,7 +1460,120 @@ class LogisticsStore:
         data = payload or {}
         now = _now_iso()
 
+        def _read_undo_stack(conn: sqlite3.Connection) -> list[list[dict[str, Any]]]:
+            row = conn.execute("SELECT value FROM meta WHERE key = 'room_undo_stack'").fetchone()
+            if not row or not row["value"]:
+                return []
+            try:
+                val = json.loads(row["value"])
+                return val if isinstance(val, list) else []
+            except Exception:
+                return []
+
+        def _push_undo_snapshot(conn: sqlite3.Connection) -> None:
+            snap = [dict(r) for r in conn.execute("SELECT * FROM rooms ORDER BY rowid").fetchall()]
+            stack = _read_undo_stack(conn)
+            stack.append(snap)
+            if len(stack) > 15:
+                stack = stack[-15:]
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('room_undo_stack', ?)",
+                (json.dumps(stack, ensure_ascii=False),),
+            )
+
         with self._connect(task_id) as conn:
+            if act == "undo":
+                stack = _read_undo_stack(conn)
+                if not stack:
+                    return {"status": "empty", "remaining": 0}
+                prev_rooms = stack.pop()
+                conn.execute("DELETE FROM rooms")
+                for rm in prev_rooms:
+                    conn.execute(
+                        """
+                        INSERT INTO rooms(
+                            room_id, hotel_id, room_type_id, hotel_name, room_type, room_no,
+                            capacity, extra_cap, locked, checked_in, unit_price, slots_json,
+                            review_state, source_note, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            rm.get("room_id"),
+                            rm.get("hotel_id", ""),
+                            rm.get("room_type_id", ""),
+                            rm.get("hotel_name", "主酒店"),
+                            rm.get("room_type", "标间"),
+                            rm.get("room_no", ""),
+                            int(rm.get("capacity") or 2),
+                            int(rm.get("extra_cap") or 0),
+                            int(rm.get("locked") or 0),
+                            int(rm.get("checked_in") or 0),
+                            float(rm.get("unit_price") or 0),
+                            rm.get("slots_json") or "[]",
+                            rm.get("review_state") or "confirmed",
+                            rm.get("source_note") or "",
+                            rm.get("updated_at") or now,
+                        ),
+                    )
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES ('room_undo_stack', ?)",
+                    (json.dumps(stack, ensure_ascii=False),),
+                )
+                return {"status": "undone", "remaining": len(stack)}
+
+            if act == "swap_guests":
+                src_gid = str(data.get("source_guest_id") or "").strip()
+                tgt_gid = str(data.get("target_guest_id") or "").strip()
+                tgt_rid = str(data.get("target_room_id") or "").strip()
+                if not src_gid or not tgt_gid:
+                    raise ValueError("缺少交换人员 ID")
+                if src_gid == tgt_gid:
+                    return {"status": "noop"}
+                all_rms = [dict(r) for r in conn.execute("SELECT * FROM rooms ORDER BY rowid").fetchall()]
+                src_loc = None
+                tgt_loc = None
+                for rm in all_rms:
+                    sls = _normalize_slots(rm["slots_json"])
+                    for idx, sl in enumerate(sls):
+                        if sl["type"] == "guest":
+                            if sl["guest_id"] == src_gid:
+                                src_loc = (rm, sls, idx)
+                            if sl["guest_id"] == tgt_gid and (not tgt_rid or rm["room_id"] == tgt_rid):
+                                tgt_loc = (rm, sls, idx)
+                if not tgt_loc:
+                    raise ValueError("目标人员不在房间内，无法互换")
+                _push_undo_snapshot(conn)
+                tgt_rm, tgt_sls, tgt_idx = tgt_loc
+                if src_loc and src_loc[0]["room_id"] == tgt_rm["room_id"]:
+                    src_idx = src_loc[2]
+                    tgt_sls[src_idx], tgt_sls[tgt_idx] = tgt_sls[tgt_idx], tgt_sls[src_idx]
+                    conn.execute(
+                        "UPDATE rooms SET slots_json = ?, updated_at = ? WHERE room_id = ?",
+                        (json.dumps(tgt_sls, ensure_ascii=False), now, tgt_rm["room_id"]),
+                    )
+                    return {"status": "swapped", "mode": "same_room"}
+                tgt_sls[tgt_idx] = {"type": "guest", "guest_id": src_gid}
+                conn.execute(
+                    "UPDATE rooms SET slots_json = ?, updated_at = ? WHERE room_id = ?",
+                    (json.dumps(tgt_sls, ensure_ascii=False), now, tgt_rm["room_id"]),
+                )
+                if src_loc:
+                    src_rm, src_sls, src_idx = src_loc
+                    src_sls[src_idx] = {"type": "guest", "guest_id": tgt_gid}
+                    conn.execute(
+                        "UPDATE rooms SET slots_json = ?, updated_at = ? WHERE room_id = ?",
+                        (json.dumps(src_sls, ensure_ascii=False), now, src_rm["room_id"]),
+                    )
+                    return {"status": "swapped", "mode": "room_to_room", "from_room": src_rm["room_no"] or src_rm["room_id"], "to_room": tgt_rm["room_no"] or tgt_rm["room_id"]}
+                return {"status": "swapped", "mode": "pool_to_room", "to_room": tgt_rm["room_no"] or tgt_rm["room_id"]}
+
+            if act in (
+                "place_guest", "remove_slot", "remove_guest_from_all", "add_placeholder",
+                "extra_bed", "reduce_bed", "toggle_lock", "toggle_checkin",
+                "delete_room", "add_room", "clear_unlocked", "rough_assign",
+            ):
+                _push_undo_snapshot(conn)
+
             if act == "place_guest":
                 gid = str(data.get("guest_id") or "").strip()
                 rid = str(data.get("room_id") or "").strip()
@@ -1804,6 +1917,14 @@ class LogisticsStore:
                     hotels_config = json.loads(m_hc["value"]) or []
                 except Exception:
                     hotels_config = []
+            room_undo_depth = 0
+            m_ud = conn.execute("SELECT value FROM meta WHERE key = 'room_undo_stack'").fetchone()
+            if m_ud and m_ud["value"]:
+                try:
+                    ud_list = json.loads(m_ud["value"])
+                    room_undo_depth = len(ud_list) if isinstance(ud_list, list) else 0
+                except Exception:
+                    room_undo_depth = 0
 
         for col_list in (transfers, rooms, meals):
             for item in col_list:
@@ -1870,6 +1991,7 @@ class LogisticsStore:
             "colors": colors,
             "trip_column_map": trip_column_map,
             "hotels_config": hotels_config,
+            "room_undo_depth": room_undo_depth,
             "cancelled_occupied": cancelled_occupied,
             "dirty_trips_count": len(dirty_trips),
             "dirty_arrival_count": dirty_arr,

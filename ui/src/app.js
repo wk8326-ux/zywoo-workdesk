@@ -623,9 +623,15 @@ document.addEventListener('click', async (ev) => {
     case 'select-project': {
       const pid = target.getAttribute('data-id') || '';
       if (pid) {
+        if (state.activeView === 'project' && state.activeProjectId === pid) {
+          state.sidebarProjectExpanded[pid] = state.sidebarProjectExpanded[pid] === false;
+          render();
+          break;
+        }
         resetProjectTransientViewState();
         state.activeView = 'project';
         state.activeProjectId = pid;
+        state.sidebarProjectExpanded[pid] = true;
         state.mobileNavOpen = false;
         if (state.drawerOpen && state.drawerTaskId !== pid) {
           state.drawerTaskId = pid;
@@ -1839,6 +1845,25 @@ document.addEventListener('click', async (ev) => {
         render();
       } catch (err) {
         showToast(err?.message || '新增房间失败', 'alert');
+      }
+      break;
+    }
+
+    case 'rm2-undo': {
+      const tid = target.getAttribute('data-id');
+      if (!tid) return;
+      try {
+        const res = await callAppTool('app_logistics_room_action', { task_id: tid, action: 'undo', payload: {} });
+        const sc = res?.structuredContent;
+        if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
+        if (sc?.action_result?.status === 'undone') {
+          showToast('已撤回上一步排房操作', 'check');
+        } else {
+          showToast('暂无可撤回的操作', 'alert');
+        }
+        render();
+      } catch (err) {
+        showToast(err?.message || '撤回失败', 'alert');
       }
       break;
     }
@@ -3547,11 +3572,22 @@ window.addEventListener('focus', () => {
   document.addEventListener('dragend', () => {
     rm2DragGuest = null;
     document.querySelectorAll('.rm2-card').forEach((c) => c.classList.remove('is-drag-ready', 'is-snap-hover'));
+    document.querySelectorAll('.rm2-slot-guest.is-swap-target').forEach((s) => s.classList.remove('is-swap-target'));
     document.querySelectorAll('.rm2-pool-list').forEach((p) => p.classList.remove('is-drop-over'));
   });
 
   document.addEventListener('dragover', (e) => {
     if (!rm2DragGuest) return;
+    const targetSlot = e.target?.closest?.('[data-rm2-drop-guest]');
+    document.querySelectorAll('.rm2-slot-guest.is-swap-target').forEach((s) => { if (s !== targetSlot) s.classList.remove('is-swap-target'); });
+    if (targetSlot && targetSlot.getAttribute('data-rm2-drop-guest') !== rm2DragGuest.guestId) {
+      e.preventDefault();
+      targetSlot.classList.add('is-swap-target');
+      const card = targetSlot.closest('[data-rm2-room-card]');
+      document.querySelectorAll('.rm2-card.is-snap-hover').forEach((c) => { if (c !== card) c.classList.remove('is-snap-hover'); });
+      if (card) card.classList.add('is-snap-hover');
+      return;
+    }
     const card = e.target?.closest?.('[data-rm2-room-card]');
     if (card) {
       e.preventDefault();
@@ -3569,11 +3605,35 @@ window.addEventListener('focus', () => {
   document.addEventListener('drop', async (e) => {
     if (!rm2DragGuest) return;
     const { taskId, guestId } = rm2DragGuest;
+    const targetSlot = e.target?.closest?.('[data-rm2-drop-guest]');
     const card = e.target?.closest?.('[data-rm2-room-card]');
     const pool = e.target?.closest?.('[data-rm2-pool-drop]');
     rm2DragGuest = null;
     document.querySelectorAll('.rm2-card').forEach((c) => c.classList.remove('is-drag-ready', 'is-snap-hover'));
+    document.querySelectorAll('.rm2-slot-guest.is-swap-target').forEach((s) => s.classList.remove('is-swap-target'));
     document.querySelectorAll('.rm2-pool-list').forEach((p) => p.classList.remove('is-drop-over'));
+
+    if (targetSlot && taskId && guestId) {
+      const tgtGid = targetSlot.getAttribute('data-rm2-drop-guest');
+      const tgtRid = targetSlot.getAttribute('data-rm2-drop-room');
+      if (tgtGid && tgtGid !== guestId) {
+        e.preventDefault();
+        try {
+          const res = await callAppTool('app_logistics_room_action', {
+            task_id: taskId,
+            action: 'swap_guests',
+            payload: { source_guest_id: guestId, target_guest_id: tgtGid, target_room_id: tgtRid },
+          });
+          const sc = res?.structuredContent;
+          if (sc?.logistics_board) state.logisticsBoards[taskId] = sc.logistics_board;
+          showToast(sc?.action_result?.mode === 'room_to_room' ? '已自动互换两人房间' : '已替换入房（原住人员退回待分房）', 'check');
+          render();
+        } catch (err) {
+          showToast(err?.message || '互换房间失败', 'alert');
+        }
+        return;
+      }
+    }
 
     if (card && taskId && guestId) {
       e.preventDefault();
@@ -3698,3 +3758,24 @@ window.addEventListener('focus', () => {
     if (el) el.style.width = `${w}px`;
   });
 })();
+
+
+/* Rooms Ctrl+Z Undo Shortcut (v1.1.7) */
+document.addEventListener('keydown', async (e) => {
+  if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.key.toLowerCase() !== 'z') return;
+  const tag = (e.target?.tagName || '').toLowerCase();
+  if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) return;
+  if (state.activeView !== 'project' || !state.activeProjectId) return;
+  if (state.projectSubTab?.[state.activeProjectId] !== 'rooms') return;
+  const board = state.logisticsBoards?.[state.activeProjectId];
+  if (!board || !board.room_undo_depth) return;
+  e.preventDefault();
+  try {
+    const res = await callAppTool('app_logistics_room_action', { task_id: state.activeProjectId, action: 'undo', payload: {} });
+    if (res?.structuredContent?.logistics_board) state.logisticsBoards[state.activeProjectId] = res.structuredContent.logistics_board;
+    showToast('已撤回上一步排房操作', 'check');
+    render();
+  } catch (err) {
+    showToast(err?.message || '撤回失败', 'alert');
+  }
+});

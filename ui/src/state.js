@@ -31,6 +31,7 @@ export const state = {
   activeProjectId: '',
   sidebarCollapsed: loadSidebarCollapsed(),
   sidebarWidth: loadSidebarWidth(),
+  sidebarProjectExpanded: {},
   lgSessionExpandedByTask: {},
   projSummaryDefaultExpanded: loadProjSummaryDefaultExpanded(),
   projSummaryExpandedOverride: {}, // taskId -> boolean

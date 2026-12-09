@@ -6417,8 +6417,23 @@ html.theme-animating * {
    ========================================================================== */
 .sidebar { position: sticky; }
 .sidebar.is-collapsed { width: 56px !important; }
-.sidebar.is-collapsed .sb-proj-subnav,
 .sidebar.is-collapsed .sb-resize-handle { display: none !important; }
+.sidebar.is-collapsed .sb-proj-subnav {
+  margin: 2px 0 6px 0;
+  padding: 0;
+  border-left: none;
+  align-items: center;
+  gap: 3px;
+}
+.sidebar.is-collapsed .sb-proj-subitem {
+  width: 34px;
+  height: 28px;
+  padding: 0;
+  justify-content: center;
+}
+.sidebar.is-collapsed .sb-sub-label,
+.sidebar.is-collapsed .sb-sub-badge { display: none !important; }
+.sidebar:not(.is-collapsed) .sb-sub-dot { display: none; }
 .sidebar.is-resizing { transition: none !important; user-select: none; }
 
 .sb-resize-handle {
@@ -6680,3 +6695,47 @@ html.theme-animating * {
 .lg-th-select:focus { outline: none; }
 .lg-th-select.is-filtered { color: var(--accent); }
 .lg-th-select option { background: var(--bg-card); color: var(--text-1); font-weight: 400; }
+
+/* === v1.1.7: Sidebar Subnav Icons, Rooms Swap Highlight & Decluttered Header === */
+.sb-sub-ico {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  color: var(--text-3);
+}
+.sb-proj-subitem.is-active .sb-sub-ico,
+.sb-proj-subitem:hover .sb-sub-ico { color: var(--text-1); }
+.sb-sub-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.sb-sub-dot {
+  position: absolute;
+  top: -2px;
+  right: -3px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.lg-ico-step:disabled { opacity: 0.36; cursor: default; pointer-events: none; }
+.rm2-legend-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--text-2);
+}
+.rm2-legend-inline span { display: inline-flex; align-items: center; gap: 4px; cursor: default; }
+.rm2-slot-guest.is-swap-target {
+  outline: 1.5px solid var(--accent);
+  background: rgba(245, 158, 11, 0.22) !important;
+  transform: scale(1.02);
+}

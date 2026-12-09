@@ -1,6 +1,13 @@
 import { icon } from '../icons.js';
 import { calcCycleProgress, esc, getArchivedProjects, getArchivedQuickTasks, getPendingReviewCount, getProjects, getQuickTasks, getTodoTasks, state } from '../state.js';
 
+const SUB_ICONS = {
+  overview: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>`,
+  trips: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17.8 19.2 16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2z"/></svg>`,
+  rooms: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4v16"/><path d="M2 8h18a2 2 0 0 1 2 2v10"/><path d="M2 17h20"/><path d="M6 8v9"/></svg>`,
+  meals: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 2v7c0 1.1.9 2 2 2h4a2 2 0 0 0 2-2V2"/><path d="M7 2v20"/><path d="M21 15V2v0a5 5 0 0 0-5 5v6c0 1.1.9 2 2 2h3Zm0 0v7"/></svg>`,
+};
+
 export const THEME_PRESETS = [
   { id: 'obsidian', scheme: 'dark', name: '黑曜石 · 战术琥珀', sub: 'Matte Obsidian', bg: '#0e0f11', accent: '#f59e0b' },
   { id: 'cobalt', scheme: 'dark', name: '冷石深灰 · 电钴蓝', sub: 'Deep Slate', bg: '#0b0d11', accent: '#3b82f6' },
@@ -108,15 +115,31 @@ export function renderSidebar() {
             ${icon('archive')}
           </button>
         </div>
-        ${isActive && !collapsed ? (() => {
+        ${isActive && (state.sidebarProjectExpanded?.[p.id] !== false) ? (() => {
           const curSub = state.projectSubTab?.[p.id] || 'overview';
           const lgc = state.logisticsBoards?.[p.id]?.counts;
+          const items = [
+            { key: 'overview', label: '总览与对话', badge: '', hasDot: false },
+            { key: 'trips', label: '行程与接送', badge: lgc && lgc.missing_trip > 0 ? `缺 ${lgc.missing_trip}` : '', hasDot: Boolean(lgc && lgc.missing_trip > 0) },
+            { key: 'rooms', label: '住宿分房', badge: lgc && lgc.unassigned_room > 0 ? `待分 ${lgc.unassigned_room}` : '', hasDot: Boolean(lgc && lgc.unassigned_room > 0) },
+            { key: 'meals', label: '用餐排桌', badge: '', hasDot: false },
+          ];
           return `
             <div class="sb-proj-subnav">
-              <button type="button" class="sb-proj-subitem ${curSub === 'overview' ? 'is-active' : ''}" data-action="set-project-subtab" data-id="${esc(p.id)}" data-subtab="overview"><span>总览与对话</span></button>
-              <button type="button" class="sb-proj-subitem ${curSub === 'trips' ? 'is-active' : ''}" data-action="set-project-subtab" data-id="${esc(p.id)}" data-subtab="trips"><span>行程与接送</span>${lgc && lgc.missing_trip > 0 ? `<span class="sb-sub-badge tabular">缺 ${lgc.missing_trip}</span>` : ''}</button>
-              <button type="button" class="sb-proj-subitem ${curSub === 'rooms' ? 'is-active' : ''}" data-action="set-project-subtab" data-id="${esc(p.id)}" data-subtab="rooms"><span>住宿分房</span>${lgc && lgc.unassigned_room > 0 ? `<span class="sb-sub-badge tabular">待分 ${lgc.unassigned_room}</span>` : ''}</button>
-              <button type="button" class="sb-proj-subitem ${curSub === 'meals' ? 'is-active' : ''}" data-action="set-project-subtab" data-id="${esc(p.id)}" data-subtab="meals"><span>用餐排桌</span></button>
+              ${items.map((it) => `
+                <button
+                  type="button"
+                  class="sb-proj-subitem ${curSub === it.key ? 'is-active' : ''}"
+                  data-action="set-project-subtab"
+                  data-id="${esc(p.id)}"
+                  data-subtab="${it.key}"
+                  data-tip="${collapsed ? esc(it.badge ? `${it.label}（${it.badge}）` : it.label) : ''}"
+                >
+                  <span class="sb-sub-ico">${SUB_ICONS[it.key]}${it.hasDot ? '<i class="sb-sub-dot"></i>' : ''}</span>
+                  <span class="sb-sub-label">${it.label}</span>
+                  ${it.badge ? `<span class="sb-sub-badge tabular">${it.badge}</span>` : ''}
+                </button>
+              `).join('')}
             </div>
           `;
         })() : ''}

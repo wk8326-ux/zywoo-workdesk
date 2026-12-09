@@ -5,6 +5,9 @@ const ICON_LOCK_CLOSED = `<svg width="12" height="12" viewBox="0 0 24 24" fill="
 const ICON_LOCK_OPEN = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.6-1.6"/></svg>`;
 const ICON_PLUS_SM = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>`;
 const ICON_CHECK_SM = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
+const ICON_UNDO = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>`;
+const ICON_CALC = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="2" width="16" height="20" rx="2"/><line x1="8" y1="6" x2="16" y2="6"/><line x1="8" y1="10" x2="8.01" y2="10"/><line x1="12" y1="10" x2="12.01" y2="10"/><line x1="16" y1="10" x2="16.01" y2="10"/><line x1="8" y1="14" x2="8.01" y2="14"/><line x1="12" y1="14" x2="12.01" y2="14"/><line x1="16" y1="14" x2="16.01" y2="14"/><line x1="8" y1="18" x2="16" y2="18"/></svg>`;
+const ICON_CLEAR = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>`;
 
 const DEFAULT_COLORS = {
   agent_pending: '#38bdf8',
@@ -301,36 +304,41 @@ function renderRoomsV2(project, board, guestMap) {
 
   const selectedRoom = hotelRooms.find((r) => r.room_id === selectedRoomId) || null;
 
+  const undoDepth = Number(board.room_undo_depth || 0);
+  const rmExportOpen = Boolean(state.logisticsExportMenuOpen);
   const hotelTabsBar = `
     <div class="lg-toolbar rm2-topbar">
       <div class="rm2-hotel-tabs">
         ${hotels.map((h) => {
           const hRms = rooms.filter((r) => (r.hotel_id ? r.hotel_id === h.id : (r.hotel_name || '主酒店') === h.name));
-          const hCap = hRms.reduce((s, r) => s + Number(r.capacity || 2) + Number(r.extra_cap || 0), 0);
           return `
             <button type="button" class="rm2-hotel-tab ${h.id === activeHotelId ? 'is-active' : ''}" data-action="rm2-select-hotel" data-id="${esc(project.id)}" data-hid="${esc(h.id)}">
               <span>${esc(h.name)}</span>
-              <span class="rm2-hotel-cap tabular">${hRms.length}间·${hCap}人·${h.nights || 1}晚</span>
+              <span class="rm2-hotel-cap tabular">${hRms.length}间·${h.nights || 1}晚</span>
             </button>
           `;
         }).join('')}
-        <button type="button" class="btn-secondary btn-xs" data-action="rm2-open-hotel-modal" data-id="${esc(project.id)}" data-mode="add">+ 添加酒店</button>
-        ${activeHotel ? `<button type="button" class="btn-ghost-xs" data-action="rm2-open-hotel-modal" data-id="${esc(project.id)}" data-mode="edit" data-hid="${esc(activeHotel.id)}">酒店与房型设置</button>` : ''}
-        ${activeHotel ? `<button type="button" class="btn-ghost-xs" data-action="rm2-open-fee-modal" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}">房费核算</button>` : ''}
+        <button type="button" class="lg-ico-step" data-action="rm2-open-hotel-modal" data-id="${esc(project.id)}" data-mode="add" data-tip="添加新酒店与房型配额">${ICON_PLUS_SM}</button>
       </div>
-      <div class="lg-toolbar-actions">
+      <div class="lg-toolbar-actions lg-flow-bar">
         ${activeHotel ? `
-          <div class="rm2-legend tabular">
-            <span><i class="rm2-sw sw-empty"></i>空房 ${stEmpty}</span>
-            <span><i class="rm2-sw sw-partial"></i>未住满 ${stPartial}</span>
-            <span><i class="rm2-sw sw-full"></i>已满员 ${stFull}</span>
-            <span><i class="rm2-sw sw-locked"></i>锁定 ${stLocked}</span>
-            <span><i class="rm2-sw sw-checkin"></i>已入住 ${stCheckedIn}</span>
-          </div>
-          <button type="button" class="btn-ghost-xs" data-action="rm2-clear-unlocked" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}">清空未锁排房</button>
+          <button type="button" class="lg-ico-step" data-action="rm2-open-hotel-modal" data-id="${esc(project.id)}" data-mode="edit" data-hid="${esc(activeHotel.id)}" data-tip="当前酒店与房型设置 / 删除酒店">${icon('sliders')}</button>
+          <button type="button" class="lg-ico-step" data-action="rm2-open-fee-modal" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-tip="房费核算计算器">${ICON_CALC}</button>
+          <span class="lg-flow-sep lg-flow-div"></span>
+          <button type="button" class="lg-ico-step" ${undoDepth === 0 ? 'disabled' : ''} data-action="rm2-undo" data-id="${esc(project.id)}" data-tip="${undoDepth > 0 ? `撤销上一步排房操作（可撤 ${undoDepth} 步 · Ctrl+Z）` : '暂无可撤销的排房操作'}">${ICON_UNDO}</button>
+          <button type="button" class="lg-ico-step" data-action="rm2-clear-unlocked" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-tip="清空当前酒店未锁定房间">${ICON_CLEAR}</button>
           <button type="button" class="btn-primary btn-xs" data-action="rm2-rough-assign" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-tip="${hasPoolFilter ? `仅将左侧已筛选的 ${unassignedFiltered.length} 人粗排进「${esc(activeHotel.name)}」（不跨酒店重排）` : `按男女→部门→客户/工作人员优先将待分房人员粗排进「${esc(activeHotel.name)}」`}">${hasPoolFilter ? `粗排筛选 (${unassignedFiltered.length}人)` : '自动粗排'}</button>
         ` : ''}
-        ${renderExportMenu(project, 'rooms')}
+        <div class="lg-export-wrap">
+          <button type="button" class="lg-ico-step" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="rooms" data-tip="导出当前分房表">${icon('external')}</button>
+          <button type="button" class="lg-ico-step lg-ico-caret" data-action="toggle-logistics-export-menu" data-tip="更多导出选项">▾</button>
+          ${rmExportOpen ? `
+            <div class="lg-export-menu">
+              <button type="button" class="lg-export-opt" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="rooms">仅导出：住宿分房表</button>
+              <button type="button" class="lg-export-opt" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="all">导出全套保障汇总（3张表）</button>
+            </div>
+          ` : ''}
+        </div>
       </div>
     </div>
   `;
@@ -426,16 +434,18 @@ function renderRoomsV2(project, board, guestMap) {
   ` : `
     <div class="rm2-context-bar">
       <div class="rm2-stats tabular">
-        ${poolCollapsed ? `<button type="button" class="btn-secondary btn-xs" data-action="rm2-toggle-pool" data-id="${esc(project.id)}">展开待分房 (${unassignedAll.length})</button>` : ''}
-        <span><strong>${esc(activeHotel.name)}</strong></span>
-        <span>共 <strong>${hotelRooms.length}</strong> 间</span>
-        <span>总容量 <strong>${totalCap}</strong> 床</span>
-        <span>已分房 <strong>${realGuests}</strong> 人</span>
-        ${totalPh > 0 ? `<span>占位 <strong>${totalPh}</strong> 床</span>` : ''}
+        ${poolCollapsed ? `<button type="button" class="btn-secondary btn-xs" data-action="rm2-toggle-pool" data-id="${esc(project.id)}">待分房 (${unassignedAll.length})</button>` : ''}
+        <span>已分 <strong>${realGuests}</strong>/${totalCap}人</span>
+        ${totalPh > 0 ? `<span>占位 <strong>${totalPh}</strong></span>` : ''}
         <span>空床 <strong>${Math.max(0, totalCap - totalUsed)}</strong></span>
-        <span>核验入住 <strong>${stCheckedIn}/${hotelRooms.length}</strong> 间</span>
+        <span>已入住 <strong>${stCheckedIn}</strong>/${hotelRooms.length}间</span>
       </div>
-      <span class="meta-caption">点击房间可选中配置占位/加床/删房 · 卡片右上角 ✓ 核验入住 · + 全局搜人调房</span>
+      <div class="rm2-legend-inline tabular">
+        <span data-tip="空房"><i class="rm2-sw sw-empty"></i>${stEmpty}</span>
+        <span data-tip="未住满"><i class="rm2-sw sw-partial"></i>${stPartial}</span>
+        <span data-tip="已满员"><i class="rm2-sw sw-full"></i>${stFull}</span>
+        <span data-tip="锁定 / 占位 / 加床"><i class="rm2-sw sw-locked"></i>${stLocked}</span>
+      </div>
     </div>
   `;
 
@@ -658,7 +668,7 @@ function renderRoomsV2(project, board, guestMap) {
                           const dotCls = g.gender === '男' ? 'male' : 'female';
                           const disp = formatGuestDisplay(g, dupSet);
                           return `
-                            <div class="rm2-slot-guest ${sexCls}" draggable="true" data-rm2-drag-guest="${esc(sl.guest_id)}" data-task-id="${esc(project.id)}">
+                            <div class="rm2-slot-guest ${sexCls}" draggable="true" data-rm2-drag-guest="${esc(sl.guest_id)}" data-rm2-drop-guest="${esc(sl.guest_id)}" data-rm2-drop-room="${esc(rm.room_id)}" data-task-id="${esc(project.id)}">
                               <span class="rm2-slot-txt"><i class="rm2-sex-dot ${dotCls}"></i>${renderRoleBadge(g)}<span class="tabular">${esc(disp)}</span></span>
                               <button type="button" class="rm2-slot-x" data-action="rm2-rm-slot" data-id="${esc(project.id)}" data-rid="${esc(rm.room_id)}" data-idx="${idx}">×</button>
                             </div>

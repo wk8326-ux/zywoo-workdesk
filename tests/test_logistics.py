@@ -445,5 +445,55 @@ class LogisticsEngineTests(unittest.TestCase):
         self.assertEqual(len(full_rooms), 4)
         self.assertEqual(len(single_rooms), 1)
 
+    def test_v117_rooms_swap_when_full_and_undo(self) -> None:
+        master5 = self.ws / "黑河互换_v117.xlsx"
+        _write_minimal_xlsx(
+            master5,
+            [
+                ["姓名", "部门", "性别"],
+                ["甲A", "一部", "男"],
+                ["乙B", "一部", "男"],
+                ["丙C", "一部", "男"],
+                ["丁D", "一部", "男"],
+            ],
+        )
+        t5 = self.storage.create_task(title="黑河互换v117", workspace_dir=str(self.ws))
+        tid5 = t5["id"]
+        self.storage.update_task_meta(tid5, master_file=str(master5))
+        self.storage.sync_logistics_guests(tid5)
+        self.storage.save_logistics_hotels_config(
+            tid5,
+            [{"id": "h1", "name": "四季酒店", "nights": 2, "roomTypes": [{"id": "rt1", "name": "标间", "cap": 2, "count": 2, "unit_price": 400, "order": 1}]}],
+        )
+        rms = self.storage.get_logistics_board(tid5)["rooms"]
+        r1, r2 = rms[0]["room_id"], rms[1]["room_id"]
+        self.storage.logistics_room_action(tid5, "place_guest", {"room_id": r1, "guest_id": "一部::甲A"})
+        self.storage.logistics_room_action(tid5, "place_guest", {"room_id": r1, "guest_id": "一部::乙B"})
+        self.storage.logistics_room_action(tid5, "place_guest", {"room_id": r2, "guest_id": "一部::丙C"})
+        self.storage.logistics_room_action(tid5, "place_guest", {"room_id": r2, "guest_id": "一部::丁D"})
+
+        # Hotel is 100% full; drag 丙C onto 乙B -> swap rooms!
+        sw = self.storage.logistics_room_action(
+            tid5,
+            "swap_guests",
+            {"source_guest_id": "一部::丙C", "target_guest_id": "一部::乙B", "target_room_id": r1},
+        )
+        self.assertEqual(sw["status"], "swapped")
+        self.assertEqual(sw["mode"], "room_to_room")
+
+        b_sw = self.storage.get_logistics_board(tid5)
+        rm_map = {r["room_id"]: [sl["guest_id"] for sl in r["slots"]] for r in b_sw["rooms"]}
+        self.assertEqual(rm_map[r1], ["一部::甲A", "一部::丙C"])
+        self.assertEqual(rm_map[r2], ["一部::乙B", "一部::丁D"])
+        self.assertGreater(b_sw["room_undo_depth"], 0)
+
+        # Undo restores original [甲A, 乙B] and [丙C, 丁D]
+        ud = self.storage.logistics_room_action(tid5, "undo", {})
+        self.assertEqual(ud["status"], "undone")
+        b_ud = self.storage.get_logistics_board(tid5)
+        rm_map2 = {r["room_id"]: [sl["guest_id"] for sl in r["slots"]] for r in b_ud["rooms"]}
+        self.assertEqual(rm_map2[r1], ["一部::甲A", "一部::乙B"])
+        self.assertEqual(rm_map2[r2], ["一部::丙C", "一部::丁D"])
+
 if __name__ == "__main__":
     unittest.main()
