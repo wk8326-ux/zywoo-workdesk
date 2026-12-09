@@ -95,7 +95,7 @@ def _col_letter_to_idx(letter: str) -> int | None:
 
 
 def _hash_raw_trip(t_raw: str, n_raw: str, rk_raw: str) -> str:
-    payload = f"{str(t_raw or '').strip()}||{str(n_raw or '').strip()}||{str(rk_raw or '').strip()}"
+    payload = f"v2||{str(t_raw or '').strip()}||{str(n_raw or '').strip()}||{str(rk_raw or '').strip()}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
@@ -1669,9 +1669,13 @@ class LogisticsStore:
         fetch_remote: bool = True,
         nocache: bool = False,
     ) -> dict[str, Any]:
-        """Three-stage auto-fill: (1) in-table same-flight template -> (2) local SQLite cache -> (3) CF Worker + 12306."""
+        """Authoritative standardization pipeline:
+        (0) Self-heal legacy dirty rows via regex extraction (date + flight/train code -> clean)
+        (1) Authoritative lookup in local SQLite cache & remote CF Worker / 12306 -> uniformly standardize time & route
+        (2) In-table same-flight template fallback only when remote source is unavailable or unmatched
+        """
         now = _now_iso()
-        templates: dict[tuple[str, str, str], dict[str, str]] = {}
+        healed_dirty = 0
         table_updated = 0
         cache_hits = 0
         worker_fetched = 0
@@ -1687,64 +1691,39 @@ class LogisticsStore:
         enable_12306 = bool(worker_cfg.get("enable_12306", True))
         insecure_ssl = bool(worker_cfg.get("insecure_ssl", True))
 
-        # Stage 1: In-table self-healing & seed valid single-leg rows into global cache
-        seed_entries: list[dict[str, Any]] = []
+        # Stage 0: Self-heal legacy dirty rows & normalize parse_status whenever transport_no is present
         with self._connect(task_id) as conn:
             trips = [dict(r) for r in conn.execute("SELECT * FROM trips").fetchall()]
             for tr in trips:
-                no = str(tr.get("transport_no") or "").strip().upper()
-                dt = str(tr.get("trip_date") or "").strip()
-                if not no or not dt:
-                    continue
-                key = (tr["direction"], dt, no)
-                slot = templates.setdefault(key, {"trip_time": "", "route": ""})
-                t_val = str(tr.get("trip_time") or "").strip()
-                r_val = str(tr.get("route") or tr.get("terminal") or "").strip()
-                if t_val and not slot["trip_time"]:
-                    slot["trip_time"] = t_val
-                if r_val and not slot["route"]:
-                    slot["route"] = r_val
-                codes = _split_transport_codes(no)
-                if len(codes) == 1 and t_val and r_val:
-                    seed_entries.append({
-                        "trip_date": dt,
-                        "transport_no": codes[0][1],
-                        "transport_type": codes[0][0],
-                        "trip_time": t_val,
-                        "route": r_val,
-                        "is_estimated": 0,
-                        "source": "table_template",
-                    })
-
-            valid_templates = {k: v for k, v in templates.items() if v["trip_time"] or v["route"]}
-            for tr in trips:
                 if tr.get("review_state") == "human_edited":
                     continue
-                no = str(tr.get("transport_no") or "").strip().upper()
-                dt = str(tr.get("trip_date") or "").strip()
-                tpl = valid_templates.get((tr["direction"], dt, no))
-                if not tpl:
-                    continue
-                cur_t = str(tr.get("trip_time") or "").strip()
-                cur_r = str(tr.get("route") or tr.get("terminal") or "").strip()
-                new_time = cur_t or tpl["trip_time"]
-                new_route = cur_r or tpl["route"]
-                if new_time != cur_t or new_route != cur_r:
-                    new_eta = f"{dt} {new_time}".strip()
+                cur_no = str(tr.get("transport_no") or "").strip()
+                cur_dt = str(tr.get("trip_date") or "").strip()
+                cur_ps = str(tr.get("parse_status") or "").strip()
+                raw_src = str(tr.get("raw_text") or tr.get("remark") or "").strip()
+                if not cur_no and raw_src:
+                    parsed = _parse_raw_trip_cell(cur_dt, raw_src, str(tr.get("remark") or ""))
+                    if parsed["transport_no"]:
+                        new_dt = cur_dt or parsed["trip_date"]
+                        new_no = parsed["transport_no"]
+                        conn.execute(
+                            "UPDATE trips SET trip_date = ?, transport_no = ?, parse_status = 'clean', updated_at = ? WHERE trip_id = ?",
+                            (new_dt, new_no, now, tr["trip_id"]),
+                        )
+                        tr["trip_date"] = new_dt
+                        tr["transport_no"] = new_no
+                        tr["parse_status"] = "clean"
+                        healed_dirty += 1
+                elif cur_no and cur_ps == "dirty":
                     conn.execute(
-                        "UPDATE trips SET trip_time = ?, route = ?, terminal = ?, eta = ?, updated_at = ? WHERE trip_id = ?",
-                        (new_time, new_route, new_route, new_eta, now, tr["trip_id"]),
+                        "UPDATE trips SET parse_status = 'clean', updated_at = ? WHERE trip_id = ?",
+                        (now, tr["trip_id"]),
                     )
-                    tr["trip_time"] = new_time
-                    tr["route"] = new_route
-                    tr["terminal"] = new_route
-                    table_updated += 1
+                    tr["parse_status"] = "clean"
+                    healed_dirty += 1
 
-        if seed_entries:
-            self._upsert_schedule_cache(seed_entries)
-
-        # Stage 2: Collect remaining incomplete trips & check global SQLite cache
-        incomplete_rows: list[tuple[dict[str, Any], str, list[tuple[str, str]]]] = []
+        # Stage 1: Collect ALL non-human_edited rows with (trip_date, transport_no) for authoritative standardization
+        target_rows: list[tuple[dict[str, Any], str, list[tuple[str, str]]]] = []
         needed_keys: set[tuple[str, str]] = set()
         key_kind: dict[tuple[str, str], str] = {}
         for tr in trips:
@@ -1752,23 +1731,26 @@ class LogisticsStore:
                 continue
             dt = str(tr.get("trip_date") or "").strip()
             no = str(tr.get("transport_no") or "").strip()
-            cur_t = str(tr.get("trip_time") or "").strip()
-            cur_r = str(tr.get("route") or tr.get("terminal") or "").strip()
-            if not dt or not no or (cur_t and cur_r):
+            if not dt or not no:
                 continue
             legs = _split_transport_codes(no)
             if not legs:
                 continue
-            incomplete_rows.append((tr, dt, legs))
+            target_rows.append((tr, dt, legs))
             for knd, cd in legs:
                 needed_keys.add((dt, cd))
                 key_kind[(dt, cd)] = knd
 
-        cache_map: dict[tuple[str, str], dict[str, Any]] = {} if nocache else self._get_schedule_cache_map(needed_keys)
-        cache_hits = len(cache_map)
+        # Only treat worker / 12306 / manual / agent entries as authoritative (never let messy table_template block Worker!)
+        raw_cache_map: dict[tuple[str, str], dict[str, Any]] = {} if nocache else self._get_schedule_cache_map(needed_keys)
+        auth_cache_map: dict[tuple[str, str], dict[str, Any]] = {
+            k: v for k, v in raw_cache_map.items()
+            if str(v.get("source") or "") != "table_template"
+        }
+        cache_hits = len(auth_cache_map)
 
-        # Stage 3: Remote lookup for cache misses (flights -> CF Worker, trains -> 12306)
-        missing_keys = [k for k in sorted(needed_keys) if k not in cache_map]
+        # Remote lookup for all keys lacking an authoritative schedule
+        missing_keys = [k for k in sorted(needed_keys) if k not in auth_cache_map]
         if fetch_remote and missing_keys:
             flight_items = [{"date": dt, "code": cd} for (dt, cd) in missing_keys if key_kind.get((dt, cd)) == "flight"]
             train_items = [(dt, cd) for (dt, cd) in missing_keys if key_kind.get((dt, cd)) == "train"]
@@ -1807,7 +1789,7 @@ class LogisticsStore:
                                 "source": f"worker:{r.get('source') or 'flightstats'}",
                             }
                             fetched_entries.append(entry)
-                            cache_map[(dt_r, cd_r)] = entry
+                            auth_cache_map[(dt_r, cd_r)] = entry
                             worker_fetched += 1
                 except Exception as exc:
                     worker_error = str(exc)
@@ -1835,26 +1817,27 @@ class LogisticsStore:
                             "source": "12306",
                         }
                         fetched_entries.append(entry)
-                        cache_map[(dt_t, cd_t)] = entry
+                        auth_cache_map[(dt_t, cd_t)] = entry
                         train_fetched += 1
 
             if fetched_entries:
                 self._upsert_schedule_cache(fetched_entries)
 
         for dt_k, cd_k in missing_keys:
-            if (dt_k, cd_k) not in cache_map:
+            if (dt_k, cd_k) not in auth_cache_map:
                 unmatched_codes.append(f"{dt_k} {cd_k}")
 
-        # Stage 4: Fill resolved cache entries back into trips table
-        if incomplete_rows and cache_map:
+        # Apply authoritative Worker / 12306 standard schedules uniformly (overwriting inconsistent raw time/route!)
+        if target_rows and auth_cache_map:
             with self._connect(task_id) as conn:
-                for tr, dt, legs in incomplete_rows:
+                for tr, dt, legs in target_rows:
                     leg_times: list[str] = []
                     leg_routes: list[str] = []
+                    all_hit = True
                     any_hit = False
                     any_est = False
                     for _, cd in legs:
-                        info = cache_map.get((dt, cd))
+                        info = auth_cache_map.get((dt, cd))
                         if info:
                             any_hit = True
                             if info.get("trip_time"):
@@ -1863,32 +1846,81 @@ class LogisticsStore:
                                 leg_routes.append(str(info["route"]))
                             if info.get("is_estimated"):
                                 any_est = True
+                        else:
+                            all_hit = False
                     if not any_hit:
                         continue
                     cur_t = str(tr.get("trip_time") or "").strip()
                     cur_r = str(tr.get("route") or tr.get("terminal") or "").strip()
-                    new_time = cur_t or " / ".join(leg_times)
-                    new_route = cur_r or " / ".join(leg_routes)
+                    std_time = " / ".join(leg_times)
+                    std_route = " / ".join(leg_routes)
+                    # Authoritative overwrite when all legs matched; otherwise fill missing
+                    new_time = (std_time or cur_t) if all_hit else (cur_t or std_time)
+                    new_route = (std_route or cur_r) if all_hit else (cur_r or std_route)
                     cur_rk = str(tr.get("remark") or "").strip()
                     new_rk = cur_rk
                     if any_est and "参考时刻" not in cur_rk:
                         new_rk = f"{cur_rk} [参考时刻]".strip() if cur_rk else "[参考时刻]"
-                    if new_time != cur_t or new_route != cur_r or new_rk != cur_rk:
+                    if new_time != cur_t or new_route != cur_r or new_rk != cur_rk or tr.get("parse_status") == "dirty":
                         new_eta = f"{dt} {new_time}".strip()
-                        new_ps = "clean" if (new_time and new_route) else str(tr.get("parse_status") or "clean")
                         conn.execute(
-                            "UPDATE trips SET trip_time = ?, route = ?, terminal = ?, eta = ?, remark = ?, parse_status = ?, updated_at = ? WHERE trip_id = ?",
-                            (new_time, new_route, new_route, new_eta, new_rk, new_ps, now, tr["trip_id"]),
+                            "UPDATE trips SET trip_time = ?, route = ?, terminal = ?, eta = ?, remark = ?, parse_status = 'clean', updated_at = ? WHERE trip_id = ?",
+                            (new_time, new_route, new_route, new_eta, new_rk, now, tr["trip_id"]),
                         )
+                        tr["trip_time"] = new_time
+                        tr["route"] = new_route
+                        tr["terminal"] = new_route
+                        tr["parse_status"] = "clean"
                         remote_updated += 1
+
+        # Stage 2: Fallback in-table template propagation ONLY for rows still lacking time/route
+        templates: dict[tuple[str, str, str], dict[str, str]] = {}
+        for tr in trips:
+            no = str(tr.get("transport_no") or "").strip().upper()
+            dt = str(tr.get("trip_date") or "").strip()
+            if not no or not dt:
+                continue
+            slot = templates.setdefault((tr["direction"], dt, no), {"trip_time": "", "route": ""})
+            t_val = str(tr.get("trip_time") or "").strip()
+            r_val = str(tr.get("route") or tr.get("terminal") or "").strip()
+            if t_val and not slot["trip_time"]:
+                slot["trip_time"] = t_val
+            if r_val and not slot["route"]:
+                slot["route"] = r_val
+        valid_templates = {k: v for k, v in templates.items() if v["trip_time"] or v["route"]}
+
+        if valid_templates:
+            with self._connect(task_id) as conn:
+                for tr in trips:
+                    if tr.get("review_state") == "human_edited":
+                        continue
+                    no = str(tr.get("transport_no") or "").strip().upper()
+                    dt = str(tr.get("trip_date") or "").strip()
+                    tpl = valid_templates.get((tr["direction"], dt, no))
+                    if not tpl:
+                        continue
+                    cur_t = str(tr.get("trip_time") or "").strip()
+                    cur_r = str(tr.get("route") or tr.get("terminal") or "").strip()
+                    if cur_t and cur_r:
+                        continue
+                    new_time = cur_t or tpl["trip_time"]
+                    new_route = cur_r or tpl["route"]
+                    if new_time != cur_t or new_route != cur_r:
+                        new_eta = f"{dt} {new_time}".strip()
+                        conn.execute(
+                            "UPDATE trips SET trip_time = ?, route = ?, terminal = ?, eta = ?, updated_at = ? WHERE trip_id = ?",
+                            (new_time, new_route, new_route, new_eta, now, tr["trip_id"]),
+                        )
+                        table_updated += 1
 
         return {
             "templates_found": len(valid_templates),
+            "healed_dirty": healed_dirty,
             "table_updated": table_updated,
             "cache_hits": cache_hits,
             "worker_fetched": worker_fetched,
             "train_fetched": train_fetched,
-            "updated_count": table_updated + remote_updated,
+            "updated_count": healed_dirty + remote_updated + table_updated,
             "unmatched_codes": unmatched_codes[:20],
             "worker_configured": bool(worker_url),
             "worker_error": worker_error,
@@ -2603,7 +2635,7 @@ class LogisticsStore:
                         "rooms": r_lbls,
                     })
 
-        dirty_trips = [tr for tr in trips if tr.get("parse_status") == "dirty" and tr.get("raw_text")]
+        dirty_trips = [tr for tr in trips if tr.get("parse_status") == "dirty" and tr.get("raw_text") and not str(tr.get("transport_no") or "").strip()]
         dirty_arr = sum(1 for tr in dirty_trips if tr.get("direction") != "departure")
         dirty_dep = sum(1 for tr in dirty_trips if tr.get("direction") == "departure")
         l1_ready = sum(1 for g in guests if g.get("name") and g.get("dept"))

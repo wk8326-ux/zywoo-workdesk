@@ -553,8 +553,8 @@ class LogisticsEngineTests(unittest.TestCase):
 
         with patch.object(lg_mod, "_call_flight_worker_batch", side_effect=_fake_batch):
             res1 = store.apply_flight_templates(tid, fetch_remote=True)
-        # Note: t3 seeded CZ8949 as table template for t1, while CA1643 & EU2795 came from Worker!
-        self.assertEqual(res1["worker_fetched"], 2)
+        # Worker authoritatively fetches CZ8949 + CA1643 + EU2795 (t3 is human_edited so untouched)
+        self.assertEqual(res1["worker_fetched"], 3)
         self.assertEqual(res1["updated_count"], 2)
         self.assertEqual(len(calls), 1)
 
@@ -615,6 +615,71 @@ class LogisticsEngineTests(unittest.TestCase):
         store.room_action(tid, "undo", {})
         b3 = store.get_board(tid)
         self.assertTrue(all(not rm["locked"] for rm in b3["rooms"] if rm["room_type"] == "大床房"))
+
+
+
+    def test_v1110_authoritative_worker_standardizes_inconsistent_routes_and_heals_dirty(self) -> None:
+        from unittest.mock import patch
+        from domains import logistics as lg_mod
+
+        store = self.storage.logistics
+        tid = "task_v1110"
+        store.upsert_items(
+            tid,
+            "guests",
+            [
+                {"guest_id": "g1", "name": "甲", "dept": "一部", "gender": "男"},
+                {"guest_id": "g2", "name": "乙", "dept": "一部", "gender": "女"},
+                {"guest_id": "g3", "name": "丙", "dept": "一部", "gender": "男"},
+            ],
+            actor="human",
+        )
+        # Seed inconsistent routes ("大兴-瑷珲" vs "大兴机场-瑷珲机场") and a legacy dirty row with raw_text containing CZ8949
+        with store._connect(tid) as conn:
+            now = "2026-12-08T00:00:00Z"
+            conn.execute(
+                "INSERT INTO trips(trip_id, guest_id, direction, trip_date, transport_no, trip_time, route, remark, raw_text, parse_status, review_state, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("t1", "g1", "arrival", "2026-12-25", "CZ8949", "17:35", "大兴-瑷珲", "", "2026-12-25 CZ8949 大兴-瑷珲", "dirty", "confirmed", now),
+            )
+            conn.execute(
+                "INSERT INTO trips(trip_id, guest_id, direction, trip_date, transport_no, trip_time, route, remark, raw_text, parse_status, review_state, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("t2", "g2", "arrival", "2026-12-25", "CZ8949", "17:35", "大兴机场-瑷珲机场", "", "2026-12-25 CZ8949 大兴机场-瑷珲机场", "clean", "confirmed", now),
+            )
+            conn.execute(
+                "INSERT INTO trips(trip_id, guest_id, direction, trip_date, transport_no, trip_time, route, remark, raw_text, parse_status, review_state, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("t3", "g3", "arrival", "2026-12-25", "", "17:35", "", "", "2026-12-25 南航CZ8949大兴17:35-黑河", "dirty", "confirmed", now),
+            )
+
+        store.save_worker_config("https://demo.workers.dev", "tok", "", False, True)
+
+        def _fake_batch(url, token, items, proxy_url="", nocache=False, insecure_ssl=True):
+            return [
+                {
+                    "ok": True,
+                    "code": "CZ8949",
+                    "date": "2026-12-25",
+                    "airline": "南方航空",
+                    "dep_time": "17:35",
+                    "arr_time": "20:35",
+                    "dep_station": "北京大兴",
+                    "arr_station": "黑河瑷珲",
+                    "is_estimated": False,
+                    "source": "flightstats",
+                }
+            ]
+
+        with patch.object(lg_mod, "_call_flight_worker_batch", side_effect=_fake_batch):
+            res = store.apply_flight_templates(tid, fetch_remote=True)
+
+        self.assertEqual(res["healed_dirty"], 2)
+        self.assertEqual(res["worker_fetched"], 1)
+        board = store.get_board(tid)
+        self.assertEqual(board["dirty_trips_count"], 0)
+        for tr in board["trips"]:
+            self.assertEqual(tr["transport_no"], "CZ8949")
+            self.assertEqual(tr["trip_time"], "17:35-20:35")
+            self.assertEqual(tr["route"], "北京大兴-黑河瑷珲")
+            self.assertEqual(tr["parse_status"], "clean")
 
 
 if __name__ == "__main__":

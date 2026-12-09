@@ -7091,21 +7091,21 @@ ${e.links.map(a=>`- ${a}`).join(`
                       <div class="audit-ok-quiet">\u6821\u9A8C\u901A\u8FC7\uFF0C\u672C\u8F6E\u65E0\u5F02\u5E38\u9879</div>
                     `:`
                       <div class="audit-ex-list">
-                        ${z.map((W,ie)=>{let K=tf(W,j),le=`${e.id}::${g}::${W.id||ie}`,He=!!s.auditRawExpanded[le];return`
+                        ${z.map((W,ie)=>{let G=tf(W,j),le=`${e.id}::${g}::${W.id||ie}`,He=!!s.auditRawExpanded[le];return`
                             <div class="audit-ex-card">
                               <div class="audit-ex-top">
                                 <div class="audit-ex-who">
-                                  <span class="audit-ex-name">${c(K.title)}</span>
-                                  ${K.dept?`<span class="audit-ex-dot">\xB7</span><span class="audit-ex-dept">${c(K.dept)}</span>`:""}
-                                  ${K.count>1?`<span class="audit-ex-cnt tabular">${K.count}${K.unit}</span>`:""}
+                                  <span class="audit-ex-name">${c(G.title)}</span>
+                                  ${G.dept?`<span class="audit-ex-dot">\xB7</span><span class="audit-ex-dept">${c(G.dept)}</span>`:""}
+                                  ${G.count>1?`<span class="audit-ex-cnt tabular">${G.count}${G.unit}</span>`:""}
                                 </div>
-                                <span class="audit-pill is-${c(K.tagType)}">
-                                  ${K.choice?v("checkSm"):v("alert")}
-                                  <span>${c(K.tag)}${K.choice&&K.choice!==K.tag?` \xB7 ${c(K.choice.length>14?`${K.choice.slice(0,14)}\u2026`:K.choice)}`:""}</span>
+                                <span class="audit-pill is-${c(G.tagType)}">
+                                  ${G.choice?v("checkSm"):v("alert")}
+                                  <span>${c(G.tag)}${G.choice&&G.choice!==G.tag?` \xB7 ${c(G.choice.length>14?`${G.choice.slice(0,14)}\u2026`:G.choice)}`:""}</span>
                                 </span>
                               </div>
                               <div class="audit-ex-sub">
-                                <span class="audit-ex-meta">${c(K.meta)}</span>
+                                <span class="audit-ex-meta">${c(G.meta)}</span>
                                 <button
                                   type="button"
                                   class="btn-ghost-xs"
@@ -7117,8 +7117,8 @@ ${e.links.map(a=>`- ${a}`).join(`
                               </div>
                               ${He?`
                                 <div class="audit-ex-raw">
-                                  <div>${c(K.fullText)}</div>
-                                  ${K.choice?`<div class="audit-ex-raw-choice">\u4EBA\u5DE5\u51B3\u8BAE\uFF1A${c(K.choice)}</div>`:""}
+                                  <div>${c(G.fullText)}</div>
+                                  ${G.choice?`<div class="audit-ex-raw-choice">\u4EBA\u5DE5\u51B3\u8BAE\uFF1A${c(G.choice)}</div>`:""}
                                 </div>
                               `:""}
                             </div>
@@ -7912,7 +7912,7 @@ ${e.links.map(a=>`- ${a}`).join(`
         </button>
       </div>
     </div>
-  `}function ld(e){return e?Number(e.is_staff||0)===1?'<span class="rm2-role-tag is-staff" title="\u5DE5\u4F5C\u4EBA\u5458">\u5DE5</span>':'<span class="rm2-role-tag is-client" title="\u5BA2\u6237">\u5BA2</span>':""}function Zt(e){let r=Array.isArray(e.hotels_config)?e.hotels_config:[];if(r.length>0)return r;let a=Array.isArray(e.rooms)?e.rooms:[];if(!a.length)return[];let n=new Map;for(let t of a){let i=t.hotel_name||"\u4E3B\u9152\u5E97",o=t.hotel_id||`legacy_${i}`;n.has(o)||n.set(o,{id:o,name:i,billing_mode:"checked_in",nights:1,discount:1,roomTypes:[]});let l=n.get(o),d=t.room_type||"\u6807\u95F4",u=t.room_type_id||`${o}_${d}`;l.roomTypes.some(m=>m.id===u)||l.roomTypes.push({id:u,name:d,cap:Number(t.capacity||2),count:0,unit_price:Number(t.unit_price||0),order:l.roomTypes.length+1})}return Array.from(n.values())}function lf(e,r){let a=Number(e.capacity||2)+Number(e.extra_cap||0),n=Array.isArray(e.slots)?e.slots:[];if(n.length>a)return"conflict";let t=new Set;for(let l of n)if(l.type==="guest"){let d=r[l.guest_id];d&&(d.gender==="\u7537"||d.gender==="\u5973")&&t.add(d.gender)}let i=!!e.locked||e.review_state==="human_edited";if(t.size>1&&!i)return"conflict";let o=n.some(l=>l.type==="placeholder");return i||Number(e.extra_cap||0)>0||o?"locked":n.length===0?"empty":n.length<a?"partial":"full"}function ly(e,r,a){let n=Array.isArray(r.guests)?r.guests:[],t=Array.isArray(r.rooms)?r.rooms:[],i=iy(n),o=Zt(r),l=s.roomActiveHotelByTask?.[e.id]&&o.some(I=>I.id===s.roomActiveHotelByTask[e.id])?s.roomActiveHotelByTask[e.id]:o[0]?.id||"",d=o.find(I=>I.id===l)||null,u=!!s.roomPoolCollapsedByTask?.[e.id],m=s.roomSelectedByTask?.[e.id]||"",f=(s.roomSearchByTask?.[e.id]||"").trim().toLowerCase(),h=s.roomSexFilterByTask?.[e.id]||"",y=s.roomDeptFilterByTask?.[e.id]||"",g=s.roomRoleFilterByTask?.[e.id]||"",_={};for(let I of t)for(let J of I.slots||[])J.type==="guest"&&(_[J.guest_id]={roomId:I.room_id,roomNo:I.room_no||I.room_id,hotelName:I.hotel_name||""});let j=n.filter(I=>I.attendance_status!=="cancelled"),T=j.filter(I=>!_[I.guest_id]),z=Array.from(new Set(T.map(I=>I.dept||"").filter(Boolean))).sort(),P=!!(h||y||g||f),E=T.filter(I=>!(h&&I.gender!==h||y&&(I.dept||"")!==y||g==="staff"&&Number(I.is_staff||0)!==1||g==="client"&&Number(I.is_staff||0)===1||f&&!`${I.name}${dd(I)} ${I.dept||""}`.toLowerCase().includes(f))),Q=d?t.filter(I=>I.hotel_id?I.hotel_id===d.id:(I.hotel_name||"\u4E3B\u9152\u5E97")===d.name):[],de=0,ae=0,ue=0,Fe=0,ee=0,tt=0,Re=0,Ve=0,Ge=0;for(let I of Q){let J=Number(I.capacity||2)+Number(I.extra_cap||0),pe=I.slots||[];tt+=J,Re+=pe.length,Ve+=pe.filter(te=>te.type==="guest").length,Ge+=pe.filter(te=>te.type==="placeholder").length,I.checked_in&&(ee+=1);let V=lf(I,a);V==="empty"?de+=1:V==="partial"?ae+=1:V==="full"?ue+=1:Fe+=1}let Ue=Array.isArray(s.roomSelectedIdsByTask?.[e.id])&&s.roomSelectedIdsByTask[e.id].length?s.roomSelectedIdsByTask[e.id]:m?[m]:[],W=new Set(Q.map(I=>I.room_id)),ie=Ue.filter(I=>W.has(I)),K=new Set(ie),le=ie.length===1&&Q.find(I=>I.room_id===ie[0])||null,He=Number(r.room_undo_depth||0),M=!!s.logisticsExportMenuOpen,ne=`
+  `}function ld(e){return e?Number(e.is_staff||0)===1?'<span class="rm2-role-tag is-staff" title="\u5DE5\u4F5C\u4EBA\u5458">\u5DE5</span>':'<span class="rm2-role-tag is-client" title="\u5BA2\u6237">\u5BA2</span>':""}function Zt(e){let r=Array.isArray(e.hotels_config)?e.hotels_config:[];if(r.length>0)return r;let a=Array.isArray(e.rooms)?e.rooms:[];if(!a.length)return[];let n=new Map;for(let t of a){let i=t.hotel_name||"\u4E3B\u9152\u5E97",o=t.hotel_id||`legacy_${i}`;n.has(o)||n.set(o,{id:o,name:i,billing_mode:"checked_in",nights:1,discount:1,roomTypes:[]});let l=n.get(o),d=t.room_type||"\u6807\u95F4",u=t.room_type_id||`${o}_${d}`;l.roomTypes.some(m=>m.id===u)||l.roomTypes.push({id:u,name:d,cap:Number(t.capacity||2),count:0,unit_price:Number(t.unit_price||0),order:l.roomTypes.length+1})}return Array.from(n.values())}function lf(e,r){let a=Number(e.capacity||2)+Number(e.extra_cap||0),n=Array.isArray(e.slots)?e.slots:[];if(n.length>a)return"conflict";let t=new Set;for(let l of n)if(l.type==="guest"){let d=r[l.guest_id];d&&(d.gender==="\u7537"||d.gender==="\u5973")&&t.add(d.gender)}let i=!!e.locked||e.review_state==="human_edited";if(t.size>1&&!i)return"conflict";let o=n.some(l=>l.type==="placeholder");return i||Number(e.extra_cap||0)>0||o?"locked":n.length===0?"empty":n.length<a?"partial":"full"}function ly(e,r,a){let n=Array.isArray(r.guests)?r.guests:[],t=Array.isArray(r.rooms)?r.rooms:[],i=iy(n),o=Zt(r),l=s.roomActiveHotelByTask?.[e.id]&&o.some(I=>I.id===s.roomActiveHotelByTask[e.id])?s.roomActiveHotelByTask[e.id]:o[0]?.id||"",d=o.find(I=>I.id===l)||null,u=!!s.roomPoolCollapsedByTask?.[e.id],m=s.roomSelectedByTask?.[e.id]||"",f=(s.roomSearchByTask?.[e.id]||"").trim().toLowerCase(),h=s.roomSexFilterByTask?.[e.id]||"",y=s.roomDeptFilterByTask?.[e.id]||"",g=s.roomRoleFilterByTask?.[e.id]||"",_={};for(let I of t)for(let J of I.slots||[])J.type==="guest"&&(_[J.guest_id]={roomId:I.room_id,roomNo:I.room_no||I.room_id,hotelName:I.hotel_name||""});let j=n.filter(I=>I.attendance_status!=="cancelled"),T=j.filter(I=>!_[I.guest_id]),z=Array.from(new Set(T.map(I=>I.dept||"").filter(Boolean))).sort(),P=!!(h||y||g||f),E=T.filter(I=>!(h&&I.gender!==h||y&&(I.dept||"")!==y||g==="staff"&&Number(I.is_staff||0)!==1||g==="client"&&Number(I.is_staff||0)===1||f&&!`${I.name}${dd(I)} ${I.dept||""}`.toLowerCase().includes(f))),Q=d?t.filter(I=>I.hotel_id?I.hotel_id===d.id:(I.hotel_name||"\u4E3B\u9152\u5E97")===d.name):[],de=0,ae=0,ue=0,Fe=0,ee=0,tt=0,Re=0,Ve=0,Ge=0;for(let I of Q){let J=Number(I.capacity||2)+Number(I.extra_cap||0),pe=I.slots||[];tt+=J,Re+=pe.length,Ve+=pe.filter(te=>te.type==="guest").length,Ge+=pe.filter(te=>te.type==="placeholder").length,I.checked_in&&(ee+=1);let V=lf(I,a);V==="empty"?de+=1:V==="partial"?ae+=1:V==="full"?ue+=1:Fe+=1}let Ue=Array.isArray(s.roomSelectedIdsByTask?.[e.id])&&s.roomSelectedIdsByTask[e.id].length?s.roomSelectedIdsByTask[e.id]:m?[m]:[],W=new Set(Q.map(I=>I.room_id)),ie=Ue.filter(I=>W.has(I)),G=new Set(ie),le=ie.length===1&&Q.find(I=>I.room_id===ie[0])||null,He=Number(r.room_undo_depth||0),M=!!s.logisticsExportMenuOpen,ne=`
     <div class="lg-toolbar rm2-topbar">
       <div class="rm2-hotel-tabs">
         ${o.map(I=>{let J=t.filter(pe=>pe.hotel_id?pe.hotel_id===I.id:(pe.hotel_name||"\u4E3B\u9152\u5E97")===I.name);return`
@@ -8056,16 +8056,16 @@ ${e.links.map(a=>`- ${a}`).join(`
             </div>
             <input type="text" class="rm2-input" id="rm2PickerInput" value="${c(s.roomPickerModal.query||"")}" placeholder="\u641C\u7D22\u59D3\u540D / \u90E8\u95E8 / \u8EAB\u4EFD\u8BC1\u540E4\u4F4D\u2026" />
             <div class="rm2-picker-list">
-              ${pe.length?pe.map(V=>{let te=_[V.guest_id],Z=te&&te.roomId===I.room_id,ke=V.gender==="\u7537"?"male":"female",S=sd(V,i),G=Z?"\u5DF2\u5728\u672C\u623F":te?`\u8C03\u79BB ${te.hotelName} ${te.roomNo}`:"\u5F85\u5206\u623F";return`
+              ${pe.length?pe.map(V=>{let te=_[V.guest_id],Z=te&&te.roomId===I.room_id,ke=V.gender==="\u7537"?"male":"female",S=sd(V,i),K=Z?"\u5DF2\u5728\u672C\u623F":te?`\u8C03\u79BB ${te.hotelName} ${te.roomNo}`:"\u5F85\u5206\u623F";return`
                   <button type="button" class="rm2-picker-item" data-action="rm2-pick-guest" data-id="${c(e.id)}" data-rid="${c(I.room_id)}" data-gid="${c(V.guest_id)}" ${Z?"disabled":""}>
                     <span class="rm2-name-row"><i class="rm2-sex-dot ${ke}"></i>${ld(V)}<span class="tabular">${c(S)}</span><span class="meta-caption">${c(V.dept||"")}</span></span>
-                    <span class="rm2-picker-loc ${te&&!Z?"is-move":""}">${c(G)}</span>
+                    <span class="rm2-picker-loc ${te&&!Z?"is-move":""}">${c(K)}</span>
                   </button>
                 `}).join(""):'<div class="meta-caption" style="text-align:center;padding:16px 0;">\u65E0\u5339\u914D\u4EBA\u5458</div>'}
             </div>
           </div>
         </div>
-      `}}if(We+=Ie(),s.roomFeeModal&&s.roomFeeModal.taskId===e.id){let I=s.roomFeeModal,J=o.find(G=>G.id===I.hotelId)||d,pe=t.filter(G=>G.hotel_id?G.hotel_id===J.id:(G.hotel_name||"\u4E3B\u9152\u5E97")===J.name),V=I.billing_mode||"checked_in",te=Math.max(1,Number(I.nights||1)),Z=Math.max(.1,Math.min(1,Number(I.discount||1))),ke=0,S=(J.roomTypes||[]).map(G=>{let De=pe.filter(rt=>rt.room_type_id?rt.room_type_id===G.id:rt.room_type===G.name),mt=De.length,zt=De.filter(rt=>!!rt.checked_in).length,ft=V==="booked"?mt:zt,gt=Number(G.unit_price||0),Ye=ft*gt*te*Z;return ke+=Ye,{name:G.name,price:gt,bookedCnt:mt,checkedCnt:zt,billCnt:ft,sub:Ye}});We+=`
+      `}}if(We+=Ie(),s.roomFeeModal&&s.roomFeeModal.taskId===e.id){let I=s.roomFeeModal,J=o.find(K=>K.id===I.hotelId)||d,pe=t.filter(K=>K.hotel_id?K.hotel_id===J.id:(K.hotel_name||"\u4E3B\u9152\u5E97")===J.name),V=I.billing_mode||"checked_in",te=Math.max(1,Number(I.nights||1)),Z=Math.max(.1,Math.min(1,Number(I.discount||1))),ke=0,S=(J.roomTypes||[]).map(K=>{let De=pe.filter(rt=>rt.room_type_id?rt.room_type_id===K.id:rt.room_type===K.name),mt=De.length,zt=De.filter(rt=>!!rt.checked_in).length,ft=V==="booked"?mt:zt,gt=Number(K.unit_price||0),Ye=ft*gt*te*Z;return ke+=Ye,{name:K.name,price:gt,bookedCnt:mt,checkedCnt:zt,billCnt:ft,sub:Ye}});We+=`
       <div class="rm2-modal-backdrop" data-rm2-backdrop-close="fee">
         <div class="rm2-modal" data-stop-prop="1">
           <div class="rm2-modal-head">
@@ -8094,14 +8094,14 @@ ${e.links.map(a=>`- ${a}`).join(`
               <tr><th>\u623F\u578B</th><th>\u5355\u4EF7</th><th>\u9884\u5B9A</th><th>\u5DF2\u5165\u4F4F</th><th>\u8BA1\u8D39\u95F4\u6570</th><th>\u5C0F\u8BA1(\u5143)</th></tr>
             </thead>
             <tbody>
-              ${S.map(G=>`
+              ${S.map(K=>`
                 <tr>
-                  <td>${c(G.name)}</td>
-                  <td>${G.price>0?`\xA5${G.price}`:"\u672A\u586B"}</td>
-                  <td>${G.bookedCnt}</td>
-                  <td>${G.checkedCnt}</td>
-                  <td><strong>${G.billCnt}</strong></td>
-                  <td><strong>\xA5${G.sub.toFixed(0)}</strong></td>
+                  <td>${c(K.name)}</td>
+                  <td>${K.price>0?`\xA5${K.price}`:"\u672A\u586B"}</td>
+                  <td>${K.bookedCnt}</td>
+                  <td>${K.checkedCnt}</td>
+                  <td><strong>${K.billCnt}</strong></td>
+                  <td><strong>\xA5${K.sub.toFixed(0)}</strong></td>
                 </tr>
               `).join("")}
             </tbody>
@@ -8174,7 +8174,7 @@ ${e.links.map(a=>`- ${a}`).join(`
                 </div>
               </div>
               <div class="rm2-grid">
-                ${J.map(Z=>{let ke=Number(Z.capacity||2)+Number(Z.extra_cap||0),S=Z.slots||[],G=Math.max(0,ke-S.length),De=lf(Z,a),mt=ke>2||S.length>2,zt=K.has(Z.room_id),ft=!!Z.checked_in,gt=!!Z.locked;return`
+                ${J.map(Z=>{let ke=Number(Z.capacity||2)+Number(Z.extra_cap||0),S=Z.slots||[],K=Math.max(0,ke-S.length),De=lf(Z,a),mt=ke>2||S.length>2,zt=G.has(Z.room_id),ft=!!Z.checked_in,gt=!!Z.locked;return`
                     <div
                       class="rm2-card state-${De} ${zt?"is-selected":""} ${ft?"is-checked-in":""}"
                       data-rm2-room-card="${c(Z.room_id)}"
@@ -8200,7 +8200,7 @@ ${e.links.map(a=>`- ${a}`).join(`
                               <button type="button" class="rm2-slot-x" data-action="rm2-rm-slot" data-id="${c(e.id)}" data-rid="${c(Z.room_id)}" data-idx="${rt}">\xD7</button>
                             </div>
                           `}).join("")}
-                        ${Array.from({length:G}).map(()=>'<div class="rm2-slot-empty">\u7A7A\u5E8A</div>').join("")}
+                        ${Array.from({length:K}).map(()=>'<div class="rm2-slot-empty">\u7A7A\u5E8A</div>').join("")}
                       </div>
                     </div>
                   `}).join("")}
@@ -8233,7 +8233,7 @@ ${e.links.map(a=>`- ${a}`).join(`
         ${ly(e,a,m)}
         ${cd(e,"rooms")}
       </section>
-    `;let f={},h={};for(let T of o)T.direction==="departure"?h[T.guest_id]=T:f[T.guest_id]=T;let y={},g={};for(let T of l){let z=T.direction==="dropoff"?g:y;for(let P of T.slots||[])P.type==="guest"&&(z[P.guest_id]=T)}let _={};for(let T of u)_[T.target_id]||(_[T.target_id]=[]),_[T.target_id].push(T.desc);let j="";if(r==="trips"){let T=s.logisticsTripsDir?.[e.id]||"arrival",z=s.logisticsFilter?.[e.id]||"all",P=s.logisticsDeptFilter?.[e.id]||"",E=s.logisticsDateFilter?.[e.id]||"",Q=s.logisticsAttFilter?.[e.id]||"",de=s.logisticsFlightFilter?.[e.id]||"",ae=s.logisticsTransferFilter?.[e.id]||"",ue=(s.logisticsSearch?.[e.id]||"").trim().toLowerCase(),Fe=!!(P||E||Q||de||ae),ee=Number(s.logisticsPageSize?.[e.id]??50),tt=Math.max(1,Number(s.logisticsPage?.[e.id]||1)),Re=T==="departure"?h:f,Ve=T==="departure"?g:y,Ge=T==="departure"?"\u8FD4\u7A0B":"\u53BB\u7A0B",Ue=T==="departure"?"\u9001\u673A":"\u63A5\u673A",W=Array.from(new Set(i.map(S=>S.dept||"").filter(Boolean))).sort(),ie=Array.from(new Set(Object.values(Re).map(S=>S.trip_date||"").filter(Boolean))).sort(),K=i.map(S=>{let G=Re[S.guest_id]||null,De=Ve[S.guest_id]||null,mt=S.attendance_status||"confirmed",zt=mt!=="cancelled"&&(!G||!G.transport_no),ft=mt!=="cancelled"&&!zt&&!De,gt=!!(G&&G.parse_status==="dirty"),Ye=!!(G&&G.parse_status==="pending_ticket"&&!G.transport_no),rt=G?.review_state==="agent_pending",It=[..._[S.guest_id]||[],...De?_[De.transfer_id]||[]:[]],Li=It.length>0;return{g:S,tr:G,tf:De,att:mt,missingTrip:zt,missingTransfer:ft,isDirty:gt,isPendingTicket:Ye,isBlue:rt,hasConflict:Li,cfTip:It.join("\uFF1B")}}),le=K.filter(S=>!(P&&(S.g.dept||"")!==P||E&&(S.tr?.trip_date||"")!==E||Q&&S.att!==Q||de==="clean"&&!S.tr?.transport_no||de==="pending_ticket"&&!S.isPendingTicket||de==="dirty"&&!S.isDirty||de==="empty"&&(S.tr?.transport_no||S.isDirty||S.isPendingTicket)||ae==="assigned"&&!S.tf||ae==="unassigned"&&S.tf||z==="missing_trip"&&!S.missingTrip||z==="missing_transfer"&&!S.missingTransfer||z==="dirty"&&!S.isDirty||z==="pending_ticket"&&!S.isPendingTicket||z==="conflict"&&!S.hasConflict||z==="cancelled"&&S.att!=="cancelled"||ue&&!`${S.g.name} ${S.g.dept||""} ${S.tr?.transport_no||""} ${S.tr?.route||""} ${S.tr?.remark||""}`.toLowerCase().includes(ue))),He=le.length,M=ee>0?Math.max(1,Math.ceil(He/ee)):1,ne=Math.min(tt,M),Ie=ee>0?le.slice((ne-1)*ee,ne*ee):le,Oe=l.filter(S=>T==="departure"?S.direction==="dropoff":S.direction!=="dropoff"),Qe={...a.trip_column_map||{},...s.logisticsColMapDraft?.[e.id]||{}},We=Number(a.dirty_trips_count||0),I=Number(a.dirty_arrival_count||0),J=Number(a.dirty_departure_count||0),pe=Number(t.trips_blue_pending||0),V=!!s.logisticsExportMenuOpen,te=a.worker_config||{worker_url:"",has_token:!1,configured:!1,proxy_url:"http://127.0.0.1:10808",enable_12306:!0,cache_count:0},Z=s.logisticsWorkerDraft||{worker_url:te.worker_url||"",worker_token:"",proxy_url:te.proxy_url??"http://127.0.0.1:10808",enable_12306:te.enable_12306!==!1,insecure_ssl:te.insecure_ssl!==!1};j=`
+    `;let f={},h={};for(let T of o)T.direction==="departure"?h[T.guest_id]=T:f[T.guest_id]=T;let y={},g={};for(let T of l){let z=T.direction==="dropoff"?g:y;for(let P of T.slots||[])P.type==="guest"&&(z[P.guest_id]=T)}let _={};for(let T of u)_[T.target_id]||(_[T.target_id]=[]),_[T.target_id].push(T.desc);let j="";if(r==="trips"){let T=s.logisticsTripsDir?.[e.id]||"arrival",z=s.logisticsFilter?.[e.id]||"all",P=s.logisticsDeptFilter?.[e.id]||"",E=s.logisticsDateFilter?.[e.id]||"",Q=s.logisticsAttFilter?.[e.id]||"",de=s.logisticsFlightFilter?.[e.id]||"",ae=s.logisticsTransferFilter?.[e.id]||"",ue=(s.logisticsSearch?.[e.id]||"").trim().toLowerCase(),Fe=!!(P||E||Q||de||ae),ee=Number(s.logisticsPageSize?.[e.id]??50),tt=Math.max(1,Number(s.logisticsPage?.[e.id]||1)),Re=T==="departure"?h:f,Ve=T==="departure"?g:y,Ge=T==="departure"?"\u8FD4\u7A0B":"\u53BB\u7A0B",Ue=T==="departure"?"\u9001\u673A":"\u63A5\u673A",W=Array.from(new Set(i.map(S=>S.dept||"").filter(Boolean))).sort(),ie=Array.from(new Set(Object.values(Re).map(S=>S.trip_date||"").filter(Boolean))).sort(),G=i.map(S=>{let K=Re[S.guest_id]||null,De=Ve[S.guest_id]||null,mt=S.attendance_status||"confirmed",zt=mt!=="cancelled"&&(!K||!K.transport_no),ft=mt!=="cancelled"&&!zt&&!De,gt=!!(K&&K.parse_status==="dirty"&&!K.transport_no),Ye=!!(K&&K.parse_status==="pending_ticket"&&!K.transport_no),rt=K?.review_state==="agent_pending",It=[..._[S.guest_id]||[],...De?_[De.transfer_id]||[]:[]],Li=It.length>0;return{g:S,tr:K,tf:De,att:mt,missingTrip:zt,missingTransfer:ft,isDirty:gt,isPendingTicket:Ye,isBlue:rt,hasConflict:Li,cfTip:It.join("\uFF1B")}}),le=G.filter(S=>!(P&&(S.g.dept||"")!==P||E&&(S.tr?.trip_date||"")!==E||Q&&S.att!==Q||de==="clean"&&!S.tr?.transport_no||de==="pending_ticket"&&!S.isPendingTicket||de==="dirty"&&!S.isDirty||de==="empty"&&(S.tr?.transport_no||S.isDirty||S.isPendingTicket)||ae==="assigned"&&!S.tf||ae==="unassigned"&&S.tf||z==="missing_trip"&&!S.missingTrip||z==="missing_transfer"&&!S.missingTransfer||z==="dirty"&&!S.isDirty||z==="pending_ticket"&&!S.isPendingTicket||z==="conflict"&&!S.hasConflict||z==="cancelled"&&S.att!=="cancelled"||ue&&!`${S.g.name} ${S.g.dept||""} ${S.tr?.transport_no||""} ${S.tr?.route||""} ${S.tr?.remark||""}`.toLowerCase().includes(ue))),He=le.length,M=ee>0?Math.max(1,Math.ceil(He/ee)):1,ne=Math.min(tt,M),Ie=ee>0?le.slice((ne-1)*ee,ne*ee):le,Oe=l.filter(S=>T==="departure"?S.direction==="dropoff":S.direction!=="dropoff"),Qe={...a.trip_column_map||{},...s.logisticsColMapDraft?.[e.id]||{}},We=Number(a.dirty_trips_count||0),I=Number(a.dirty_arrival_count||0),J=Number(a.dirty_departure_count||0),pe=Number(t.trips_blue_pending||0),V=!!s.logisticsExportMenuOpen,te=a.worker_config||{worker_url:"",has_token:!1,configured:!1,proxy_url:"http://127.0.0.1:10808",enable_12306:!0,cache_count:0},Z=s.logisticsWorkerDraft||{worker_url:te.worker_url||"",worker_token:"",proxy_url:te.proxy_url??"http://127.0.0.1:10808",enable_12306:te.enable_12306!==!1,insecure_ssl:te.insecure_ssl!==!1};j=`
       ${`
       <div class="lg-toolbar">
         <div class="lg-toolbar-left">
@@ -8241,7 +8241,7 @@ ${e.links.map(a=>`- ${a}`).join(`
             <button type="button" class="lg-dir-btn ${T==="arrival"?"is-active":""}" data-action="set-logistics-dir" data-id="${c(e.id)}" data-dir="arrival">\u53BB\u7A0B</button>
             <button type="button" class="lg-dir-btn ${T==="departure"?"is-active":""}" data-action="set-logistics-dir" data-id="${c(e.id)}" data-dir="departure">\u8FD4\u7A0B</button>
           </div>
-          <span class="meta-caption tabular">\u5171 ${i.length} \u4EBA \xB7 \u7F3A${Ge} ${K.filter(S=>S.missingTrip).length}${t.trips_conflicts>0?` \xB7 \u5F02\u5E38 ${t.trips_conflicts}`:""}</span>
+          <span class="meta-caption tabular">\u5171 ${i.length} \u4EBA \xB7 \u7F3A${Ge} ${G.filter(S=>S.missingTrip).length}${t.trips_conflicts>0?` \xB7 \u5F02\u5E38 ${t.trips_conflicts}`:""}</span>
         </div>
         <div class="lg-toolbar-actions lg-flow-bar">
           <button type="button" class="lg-ico-step" data-action="sync-logistics-guests" data-id="${c(e.id)}" data-tip="\u2460 \u540C\u6B65\u540D\u5355\uFF1A\u4ECE\u4E3B\u8868\u8BFB\u53D6\u6700\u65B0\u4EBA\u5458\uFF08\u4EE5\u8EAB\u4EFD\u8BC1\u53F7\u4E3A\u4E3B\u5173\u8054\u952E\uFF09">${v("refresh")}</button>
@@ -8334,12 +8334,12 @@ ${e.links.map(a=>`- ${a}`).join(`
       <div class="lg-filter-bar">
         <div class="lg-filter-left">
           <div class="lg-filter-pills">
-            <button type="button" class="lg-pill ${z==="all"?"is-active":""}" data-action="set-logistics-filter" data-id="${c(e.id)}" data-filter="all">\u5168\u90E8 ${K.length}</button>
-            <button type="button" class="lg-pill ${z==="missing_trip"?"is-active":""}" data-action="set-logistics-filter" data-id="${c(e.id)}" data-filter="missing_trip">\u7F3A${Ge} ${K.filter(S=>S.missingTrip).length}</button>
-            <button type="button" class="lg-pill ${z==="missing_transfer"?"is-active":""}" data-action="set-logistics-filter" data-id="${c(e.id)}" data-filter="missing_transfer">\u672A\u6D3E${Ue} ${K.filter(S=>S.missingTransfer).length}</button>
-            ${K.some(S=>S.isDirty)?`<button type="button" class="lg-pill ${z==="dirty"?"is-active":""}" data-action="set-logistics-filter" data-id="${c(e.id)}" data-filter="dirty">\u5F85\u6E05\u6D17 ${K.filter(S=>S.isDirty).length}</button>`:""}
-            ${K.some(S=>S.isPendingTicket)?`<button type="button" class="lg-pill ${z==="pending_ticket"?"is-active":""}" data-action="set-logistics-filter" data-id="${c(e.id)}" data-filter="pending_ticket">\u5F85\u51FA\u7968 ${K.filter(S=>S.isPendingTicket).length}</button>`:""}
-            ${K.some(S=>S.hasConflict)?`<button type="button" class="lg-pill ${z==="conflict"?"is-active":""}" data-action="set-logistics-filter" data-id="${c(e.id)}" data-filter="conflict">\u6709\u5F02\u5E38 ${K.filter(S=>S.hasConflict).length}</button>`:""}
+            <button type="button" class="lg-pill ${z==="all"?"is-active":""}" data-action="set-logistics-filter" data-id="${c(e.id)}" data-filter="all">\u5168\u90E8 ${G.length}</button>
+            <button type="button" class="lg-pill ${z==="missing_trip"?"is-active":""}" data-action="set-logistics-filter" data-id="${c(e.id)}" data-filter="missing_trip">\u7F3A${Ge} ${G.filter(S=>S.missingTrip).length}</button>
+            <button type="button" class="lg-pill ${z==="missing_transfer"?"is-active":""}" data-action="set-logistics-filter" data-id="${c(e.id)}" data-filter="missing_transfer">\u672A\u6D3E${Ue} ${G.filter(S=>S.missingTransfer).length}</button>
+            ${G.some(S=>S.isDirty)?`<button type="button" class="lg-pill ${z==="dirty"?"is-active":""}" data-action="set-logistics-filter" data-id="${c(e.id)}" data-filter="dirty">\u5F85\u6E05\u6D17 ${G.filter(S=>S.isDirty).length}</button>`:""}
+            ${G.some(S=>S.isPendingTicket)?`<button type="button" class="lg-pill ${z==="pending_ticket"?"is-active":""}" data-action="set-logistics-filter" data-id="${c(e.id)}" data-filter="pending_ticket">\u5F85\u51FA\u7968 ${G.filter(S=>S.isPendingTicket).length}</button>`:""}
+            ${G.some(S=>S.hasConflict)?`<button type="button" class="lg-pill ${z==="conflict"?"is-active":""}" data-action="set-logistics-filter" data-id="${c(e.id)}" data-filter="conflict">\u6709\u5F02\u5E38 ${G.filter(S=>S.hasConflict).length}</button>`:""}
           </div>
           ${Fe?`<button type="button" class="btn-ghost-xs" data-action="reset-trips-filters" data-id="${c(e.id)}">\u6E05\u7A7A\u5217\u7B5B\u9009</button>`:""}
         </div>
@@ -8442,7 +8442,7 @@ ${e.links.map(a=>`- ${a}`).join(`
       ${Oe.length>0?`
         <div class="lg-subhead"><span>${Ue}\u8F66\u6B21\uFF08${Oe.length}\uFF09</span></div>
         <div class="lg-card-grid">
-          ${Oe.map(S=>{let G=oy(S,m,Re);return`
+          ${Oe.map(S=>{let K=oy(S,m,Re);return`
               <div class="lg-card">
                 <div class="lg-card-head">
                   <div class="lg-card-title"><span>${c(S.label||S.transfer_id)}</span></div>
@@ -8453,7 +8453,7 @@ ${e.links.map(a=>`- ${a}`).join(`
                   ${(S.slots||[]).map(De=>De.type==="placeholder"?`<span class="lg-slot-chip is-ph">${c(De.label)}</span>`:`<span class="lg-slot-chip">${c(m[De.guest_id]?.name||De.guest_id)}</span>`).join("")}
                 </div>
                 <div class="lg-card-foot">
-                  <button type="button" class="btn-ghost-xs" data-action="copy-text" data-copy="${c(G)}">\u590D\u5236\u5FAE\u4FE1\u901A\u77E5</button>
+                  <button type="button" class="btn-ghost-xs" data-action="copy-text" data-copy="${c(K)}">\u590D\u5236\u5FAE\u4FE1\u901A\u77E5</button>
                 </div>
               </div>
             `}).join("")}
@@ -8526,7 +8526,7 @@ ${e.links.map(a=>`- ${a}`).join(`
           <button type="button" class="btn-primary" data-action="open-new-project">${v("plus")} <span>\u65B0\u5EFA</span></button>
         </div>
       </div>
-    `;let r=e.status==="running",a=Ym(e.playbook_id),n=Pi(e.start_at,e.due_at),t=ef(e),i=t[0]||null,o=(e.linked_tables||[]).length,l=Array.isArray(e.timeline)?e.timeline:[],d=l.filter(M=>!M.merged),u=l.filter(M=>M.merged),m=!!s.projTimelineExpanded?.[e.id],f=m?u:u.slice(-5),h=Math.max(0,u.length-f.length),y=my([...f,...d]).reverse(),g=s.drafts.projectNoteDrafts[e.id]||"",_=s.drafts.projectStagedFiles[e.id]||[],j=s.drafts.projectOptimisticFiles[e.id]||[],T=!!g.trim()||_.length>0,z=Array.isArray(e.conflicts)?e.conflicts:[],P=Array.isArray(e.passive_gaps)?e.passive_gaps:[],E=Array.isArray(e.pending_resolutions)?e.pending_resolutions:[],Q=e.running_started_at?Date.parse(e.running_started_at):0,de=Q?Math.max(0,Math.floor((Date.now()-Q)/1e3)):0,ae=r&&e.dispatch_ack==="queued",ue=ae&&de>=180,Fe=pd[e.project_stage]?e.project_stage:"L1",ee=pd[Fe],tt=s.stageMenuOpenId===e.id,Re=!!s.passiveGapsExpanded?.[e.id],Ve=s.projectSubTab?.[e.id]||"overview",Ge=s.logisticsBoards?.[e.id]?.counts||null,Ue=s.drawerOpen&&s.drawerTaskId===e.id,W=uy(e),ie=py(e,W),K=Object.prototype.hasOwnProperty.call(s.projSummaryExpandedOverride||{},e.id)?!!s.projSummaryExpandedOverride[e.id]:!0,le=!!s.projSummaryDefaultExpanded,He=e.doorbell_online?`${e.doorbell_label||e.session_label||"\u4E13\u5C5E\u4F1A\u8BDD"}\u5728\u7EBF\u5F85\u547D\u4E2D`:"\u4E13\u5C5E\u4F1A\u8BDD\u79BB\u7EBF \xB7 \u70B9\u51FB\u590D\u5236\u63A5\u5165\u6307\u4EE4";return`
+    `;let r=e.status==="running",a=Ym(e.playbook_id),n=Pi(e.start_at,e.due_at),t=ef(e),i=t[0]||null,o=(e.linked_tables||[]).length,l=Array.isArray(e.timeline)?e.timeline:[],d=l.filter(M=>!M.merged),u=l.filter(M=>M.merged),m=!!s.projTimelineExpanded?.[e.id],f=m?u:u.slice(-5),h=Math.max(0,u.length-f.length),y=my([...f,...d]).reverse(),g=s.drafts.projectNoteDrafts[e.id]||"",_=s.drafts.projectStagedFiles[e.id]||[],j=s.drafts.projectOptimisticFiles[e.id]||[],T=!!g.trim()||_.length>0,z=Array.isArray(e.conflicts)?e.conflicts:[],P=Array.isArray(e.passive_gaps)?e.passive_gaps:[],E=Array.isArray(e.pending_resolutions)?e.pending_resolutions:[],Q=e.running_started_at?Date.parse(e.running_started_at):0,de=Q?Math.max(0,Math.floor((Date.now()-Q)/1e3)):0,ae=r&&e.dispatch_ack==="queued",ue=ae&&de>=180,Fe=pd[e.project_stage]?e.project_stage:"L1",ee=pd[Fe],tt=s.stageMenuOpenId===e.id,Re=!!s.passiveGapsExpanded?.[e.id],Ve=s.projectSubTab?.[e.id]||"overview",Ge=s.logisticsBoards?.[e.id]?.counts||null,Ue=s.drawerOpen&&s.drawerTaskId===e.id,W=uy(e),ie=py(e,W),G=Object.prototype.hasOwnProperty.call(s.projSummaryExpandedOverride||{},e.id)?!!s.projSummaryExpandedOverride[e.id]:!0,le=!!s.projSummaryDefaultExpanded,He=e.doorbell_online?`${e.doorbell_label||e.session_label||"\u4E13\u5C5E\u4F1A\u8BDD"}\u5728\u7EBF\u5F85\u547D\u4E2D`:"\u4E13\u5C5E\u4F1A\u8BDD\u79BB\u7EBF \xB7 \u70B9\u51FB\u590D\u5236\u63A5\u5165\u6307\u4EE4";return`
     <div class="view-page project-page">
       ${r?'<div class="run-progress-bar"></div>':""}
 
@@ -8669,7 +8669,7 @@ ${e.links.map(a=>`- ${a}`).join(`
             </div>
 
             <div
-              class="hero-summary ${K?"is-expanded":""}"
+              class="hero-summary ${G?"is-expanded":""}"
               data-action="toggle-proj-summary"
               data-id="${c(e.id)}"
             >${Lt(ie.text)}</div>

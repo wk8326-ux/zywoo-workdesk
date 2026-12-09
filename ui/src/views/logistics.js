@@ -818,7 +818,7 @@ export function renderLogisticsSubView(project, activeTab) {
       const att = g.attendance_status || 'confirmed';
       const missingTrip = att !== 'cancelled' && (!tr || !tr.transport_no);
       const missingTransfer = att !== 'cancelled' && !missingTrip && !tf;
-      const isDirty = Boolean(tr && tr.parse_status === 'dirty');
+      const isDirty = Boolean(tr && tr.parse_status === 'dirty' && !tr.transport_no);
       const isPendingTicket = Boolean(tr && tr.parse_status === 'pending_ticket' && !tr.transport_no);
       const isBlue = tr?.review_state === 'agent_pending';
       const cfMsgs = [
