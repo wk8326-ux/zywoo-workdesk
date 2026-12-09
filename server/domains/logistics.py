@@ -271,8 +271,15 @@ def _build_leg_candidates(info: dict[str, Any] | None) -> list[dict[str, Any] | 
         key = (cand["dep_station"], cand["arr_station"], cand["dep_time"], cand["arr_time"])
         if key not in seen:
             seen.add(key)
+            cand["key"] = f"{cand['dep_station']}|{cand['arr_station']}|{cand['dep_time']}|{cand['arr_time']}"
             cands.append(cand)
 
+    first_dep_st = str(segs[0].get("dep_station") or segs[0].get("dep_iata") or "").strip() if len(segs) >= 2 else ""
+    last_arr_st = str(segs[-1].get("arr_station") or segs[-1].get("arr_iata") or "").strip() if len(segs) >= 2 else ""
+    first_dep_tm = str(segs[0].get("dep_time") or "").strip() if len(segs) >= 2 else ""
+    last_arr_tm = str(segs[-1].get("arr_time") or "").strip() if len(segs) >= 2 else ""
+
+    is_active_full = (len(segs) < 2) or (dep_st == first_dep_st and arr_st == last_arr_st)
     _add({
         "dep_iata": full_dep_iata,
         "arr_iata": full_arr_iata,
@@ -282,10 +289,24 @@ def _build_leg_candidates(info: dict[str, Any] | None) -> list[dict[str, Any] | 
         "arr_time": arr_tm,
         "trip_time": trip_time,
         "route": route,
-        "is_full": True,
+        "is_full": is_active_full,
     })
 
     if len(segs) >= 2:
+        full_time = f"{first_dep_tm}-{last_arr_tm}" if first_dep_tm and last_arr_tm else first_dep_tm
+        full_route = f"{first_dep_st}-{last_arr_st}" if first_dep_st and last_arr_st else (first_dep_st or last_arr_st)
+        if full_time or full_route:
+            _add({
+                "dep_iata": str(segs[0].get("dep_iata") or "").strip().upper(),
+                "arr_iata": str(segs[-1].get("arr_iata") or "").strip().upper(),
+                "dep_station": first_dep_st,
+                "arr_station": last_arr_st,
+                "dep_time": first_dep_tm,
+                "arr_time": last_arr_tm,
+                "trip_time": full_time,
+                "route": full_route,
+                "is_full": True,
+            })
         for s in segs:
             s_dep_tm = str(s.get("dep_time") or "").strip()
             s_arr_tm = str(s.get("arr_time") or "").strip()
@@ -825,15 +846,20 @@ class LogisticsStore:
                     is_estimated INTEGER NOT NULL DEFAULT 0,
                     source TEXT NOT NULL DEFAULT '',
                     segments_json TEXT NOT NULL DEFAULT '',
+                    selected_segment_key TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (trip_date, transport_no)
                 );
                 """
             )
-            try:
-                conn.execute("ALTER TABLE transport_schedule_cache ADD COLUMN segments_json TEXT NOT NULL DEFAULT ''")
-            except sqlite3.OperationalError:
-                pass
+            for _col_ddl in (
+                "ALTER TABLE transport_schedule_cache ADD COLUMN segments_json TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE transport_schedule_cache ADD COLUMN selected_segment_key TEXT NOT NULL DEFAULT ''",
+            ):
+                try:
+                    conn.execute(_col_ddl)
+                except sqlite3.OperationalError:
+                    pass
             yield conn
             conn.commit()
         except Exception:
@@ -841,6 +867,67 @@ class LogisticsStore:
             raise
         finally:
             conn.close()
+
+    def list_cached_schedules(self) -> list[dict[str, Any]]:
+        with self._connect_cache() as conn:
+            raw_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM transport_schedule_cache WHERE source != 'table_template' ORDER BY updated_at DESC"
+                ).fetchall()
+            ]
+            override_rows = {
+                r["key"]: r["value"]
+                for r in conn.execute("SELECT key, value FROM worker_settings WHERE key LIKE 'flight_seg_override:%'").fetchall()
+            }
+
+        by_code: dict[str, dict[str, Any]] = {}
+        for r in raw_rows:
+            code = str(r.get("transport_no") or "").strip().upper()
+            if not code:
+                continue
+            cands = _build_leg_candidates(r)
+            prev = by_code.get(code)
+            if prev is None or len(cands) > len(prev["_cands"]):
+                r["_cands"] = cands
+                by_code[code] = r
+
+        items: list[dict[str, Any]] = []
+        for code, r in by_code.items():
+            cands = r.get("_cands") or []
+            active_key = f"{str(r.get('dep_station') or '').strip()}|{str(r.get('arr_station') or '').strip()}|{str(r.get('dep_time') or '').strip()}|{str(r.get('arr_time') or '').strip()}"
+            sel_key = str(r.get("selected_segment_key") or "").strip()
+            has_override = f"flight_seg_override:{code}" in override_rows
+            confirmed = bool(sel_key or has_override)
+            is_multi = len(cands) > 1
+            items.append({
+                "transport_no": code,
+                "transport_type": str(r.get("transport_type") or "flight"),
+                "airline": str(r.get("airline") or ""),
+                "trip_date": str(r.get("trip_date") or ""),
+                "route": str(r.get("route") or ""),
+                "trip_time": str(r.get("trip_time") or ""),
+                "active_key": active_key,
+                "confirmed": confirmed,
+                "is_multi": is_multi,
+                "needs_review": bool(is_multi and not confirmed),
+                "candidates": [
+                    {
+                        "key": c.get("key") or "",
+                        "dep_station": c.get("dep_station") or "",
+                        "arr_station": c.get("arr_station") or "",
+                        "dep_time": c.get("dep_time") or "",
+                        "arr_time": c.get("arr_time") or "",
+                        "route": c.get("route") or "",
+                        "trip_time": c.get("trip_time") or "",
+                        "is_full": bool(c.get("is_full")),
+                    }
+                    for c in cands
+                ],
+            })
+
+        items.sort(key=lambda x: (0 if x["needs_review"] else (1 if x["is_multi"] else 2), x["transport_no"]))
+        return items
 
     def get_worker_config(self, *, include_secret: bool = False) -> dict[str, Any]:
         with self._connect_cache() as conn:
@@ -853,6 +940,8 @@ class LogisticsStore:
             proxy = "http://127.0.0.1:10808"
         enable_12306 = str(rows.get("enable_12306", "1")) != "0"
         insecure_ssl = str(rows.get("insecure_ssl", "1")) != "0"
+        cached_flights = self.list_cached_schedules()
+        multi_pending = sum(1 for x in cached_flights if x.get("needs_review"))
         cfg: dict[str, Any] = {
             "worker_url": url,
             "has_token": bool(tok),
@@ -861,6 +950,8 @@ class LogisticsStore:
             "enable_12306": enable_12306,
             "insecure_ssl": insecure_ssl,
             "cache_count": int(cache_cnt or 0),
+            "cached_flights": cached_flights,
+            "multi_pending_count": int(multi_pending),
         }
         if include_secret:
             cfg["worker_token"] = tok
@@ -923,6 +1014,10 @@ class LogisticsStore:
         now = _now_iso()
         saved = 0
         with self._connect_cache() as conn:
+            override_rows = {
+                r["key"]: r["value"]
+                for r in conn.execute("SELECT key, value FROM worker_settings WHERE key LIKE 'flight_seg_override:%'").fetchall()
+            }
             for e in entries:
                 dt = str(e.get("trip_date") or "").strip()
                 no = str(e.get("transport_no") or "").strip().upper()
@@ -940,13 +1035,30 @@ class LogisticsStore:
                 if segs_val is None and isinstance(e.get("segments"), list):
                     segs_val = json.dumps(e.get("segments") or [], ensure_ascii=False)
                 segs_json = str(segs_val or "").strip()
+                sel_key = str(e.get("selected_segment_key") or "").strip()
+
+                ov_raw = override_rows.get(f"flight_seg_override:{no}")
+                if ov_raw and not sel_key:
+                    try:
+                        ov = json.loads(ov_raw)
+                        if isinstance(ov, dict) and (ov.get("route") or ov.get("trip_time")):
+                            dep_tm = str(ov.get("dep_time") or dep_tm).strip()
+                            arr_tm = str(ov.get("arr_time") or arr_tm).strip()
+                            dep_st = str(ov.get("dep_station") or dep_st).strip()
+                            arr_st = str(ov.get("arr_station") or arr_st).strip()
+                            trip_time = f"{dep_tm}-{arr_tm}" if dep_tm and arr_tm else dep_tm
+                            route = f"{dep_st}-{arr_st}" if dep_st and arr_st else (dep_st or arr_st)
+                            sel_key = str(ov.get("key") or f"{dep_st}|{arr_st}|{dep_tm}|{arr_tm}")
+                    except Exception:
+                        pass
+
                 conn.execute(
                     """
                     INSERT INTO transport_schedule_cache(
                         trip_date, transport_no, transport_type, airline,
                         dep_time, arr_time, dep_station, arr_station,
-                        route, trip_time, is_estimated, source, segments_json, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        route, trip_time, is_estimated, source, segments_json, selected_segment_key, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(trip_date, transport_no) DO UPDATE SET
                         transport_type = excluded.transport_type,
                         airline = CASE WHEN excluded.airline != '' THEN excluded.airline ELSE transport_schedule_cache.airline END,
@@ -959,6 +1071,7 @@ class LogisticsStore:
                         is_estimated = excluded.is_estimated,
                         source = excluded.source,
                         segments_json = CASE WHEN excluded.segments_json != '' THEN excluded.segments_json ELSE transport_schedule_cache.segments_json END,
+                        selected_segment_key = CASE WHEN excluded.selected_segment_key != '' THEN excluded.selected_segment_key ELSE transport_schedule_cache.selected_segment_key END,
                         updated_at = excluded.updated_at
                     """,
                     (
@@ -975,11 +1088,245 @@ class LogisticsStore:
                         1 if e.get("is_estimated") else 0,
                         str(e.get("source") or ""),
                         segs_json,
+                        sel_key,
                         now,
                     ),
                 )
                 saved += 1
         return saved
+
+    def select_flight_segment(
+        self,
+        task_id: str,
+        transport_no: str,
+        dep_station: str,
+        arr_station: str,
+        dep_time: str,
+        arr_time: str,
+    ) -> dict[str, Any]:
+        code = str(transport_no or "").strip().upper()
+        if not code:
+            raise ValueError("缺少航班/车次编号")
+        dep_st = str(dep_station or "").strip()
+        arr_st = str(arr_station or "").strip()
+        dep_tm = str(dep_time or "").strip()
+        arr_tm = str(arr_time or "").strip()
+        trip_time = f"{dep_tm}-{arr_tm}" if dep_tm and arr_tm else dep_tm
+        route = f"{dep_st}-{arr_st}" if dep_st and arr_st else (dep_st or arr_st)
+        sel_key = f"{dep_st}|{arr_st}|{dep_tm}|{arr_tm}"
+        now = _now_iso()
+
+        override_payload = json.dumps(
+            {
+                "key": sel_key,
+                "dep_station": dep_st,
+                "arr_station": arr_st,
+                "dep_time": dep_tm,
+                "arr_time": arr_tm,
+                "route": route,
+                "trip_time": trip_time,
+            },
+            ensure_ascii=False,
+        )
+        with self._connect_cache() as conn:
+            conn.execute(
+                "INSERT INTO worker_settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (f"flight_seg_override:{code}", override_payload),
+            )
+            conn.execute(
+                """
+                UPDATE transport_schedule_cache
+                SET dep_time = ?, arr_time = ?, dep_station = ?, arr_station = ?,
+                    route = ?, trip_time = ?, selected_segment_key = ?, updated_at = ?
+                WHERE UPPER(transport_no) = ?
+                """,
+                (dep_tm, arr_tm, dep_st, arr_st, route, trip_time, sel_key, now, code),
+            )
+
+        updated_trips = 0
+        if task_id:
+            with self._connect(task_id) as conn:
+                rows = conn.execute("SELECT trip_id, trip_date, transport_no, review_state FROM trips").fetchall()
+                for tr in rows:
+                    if tr["review_state"] == "human_edited":
+                        continue
+                    legs = _split_transport_codes(str(tr["transport_no"] or ""))
+                    if len(legs) == 1 and legs[0][1] == code:
+                        dt = str(tr["trip_date"] or "").strip()
+                        eta = f"{dt} {trip_time}".strip() if trip_time else dt
+                        conn.execute(
+                            """
+                            UPDATE trips
+                            SET trip_time = ?, eta = ?, route = ?, parse_status = 'clean', updated_at = ?
+                            WHERE trip_id = ?
+                            """,
+                            (trip_time, eta, route, now, tr["trip_id"]),
+                        )
+                        updated_trips += 1
+
+        return {
+            "transport_no": code,
+            "route": route,
+            "trip_time": trip_time,
+            "updated_trips": updated_trips,
+            "worker_config": self.get_worker_config(include_secret=False),
+        }
+
+    def refresh_cached_flight(
+        self,
+        task_id: str,
+        transport_no: str,
+        trip_date: str = "",
+    ) -> dict[str, Any]:
+        code = str(transport_no or "").strip().upper()
+        if not code:
+            raise ValueError("缺少航班/车次编号")
+        dt = str(trip_date or "").strip()
+        with self._connect_cache() as conn:
+            if not dt:
+                row = conn.execute(
+                    "SELECT trip_date FROM transport_schedule_cache WHERE UPPER(transport_no) = ? ORDER BY updated_at DESC LIMIT 1",
+                    (code,),
+                ).fetchone()
+                if row:
+                    dt = str(row["trip_date"] or "").strip()
+        if not dt and task_id:
+            with self._connect(task_id) as conn:
+                for tr in conn.execute("SELECT trip_date, transport_no FROM trips").fetchall():
+                    legs = _split_transport_codes(str(tr["transport_no"] or ""))
+                    if any(cd == code for _, cd in legs) and str(tr["trip_date"] or "").strip():
+                        dt = str(tr["trip_date"]).strip()
+                        break
+        if not dt:
+            dt = datetime.now().strftime("%Y-%m-%d")
+
+        cfg = self.get_worker_config(include_secret=True)
+        legs_parsed = _split_transport_codes(code)
+        kind = legs_parsed[0][0] if legs_parsed else "flight"
+
+        entry: dict[str, Any] | None = None
+        if kind == "train":
+            if not cfg.get("enable_12306", True):
+                raise RuntimeError("未启用 12306 本地直连")
+            r_t = _lookup_train_12306(code, dt)
+            if not (r_t and r_t.get("ok")):
+                raise RuntimeError(f"12306 未查询到 {code}（{dt}）")
+            dep_tm = str(r_t.get("dep_time") or "").strip()
+            arr_tm = str(r_t.get("arr_time") or "").strip()
+            dep_st = str(r_t.get("dep_station") or "").strip()
+            arr_st = str(r_t.get("arr_station") or "").strip()
+            entry = {
+                "trip_date": dt,
+                "transport_no": code,
+                "transport_type": "train",
+                "airline": "铁路12306",
+                "dep_time": dep_tm,
+                "arr_time": arr_tm,
+                "dep_station": dep_st,
+                "arr_station": arr_st,
+                "trip_time": f"{dep_tm}-{arr_tm}" if dep_tm and arr_tm else dep_tm,
+                "route": f"{dep_st}-{arr_st}" if dep_st and arr_st else (dep_st or arr_st),
+                "is_estimated": 0,
+                "source": "12306",
+                "segments_json": "",
+            }
+        else:
+            worker_url = str(cfg.get("worker_url") or "").strip()
+            if not worker_url:
+                raise RuntimeError("请先配置 Cloudflare 航班 Worker 地址")
+            batch_res = _call_flight_worker_batch(
+                worker_url,
+                str(cfg.get("worker_token") or ""),
+                [{"date": dt, "code": code}],
+                proxy_url=str(cfg.get("proxy_url") or ""),
+                nocache=True,
+                insecure_ssl=bool(cfg.get("insecure_ssl", True)),
+            )
+            r = next((x for x in batch_res if x.get("ok")), None)
+            if not r:
+                err_msg = str(batch_res[0].get("error") if batch_res else "") or f"Worker 未查到 {code}（{dt}）"
+                raise RuntimeError(err_msg)
+            dep_tm = str(r.get("dep_time") or "").strip()
+            arr_tm = str(r.get("arr_time") or "").strip()
+            dep_st = str(r.get("dep_station") or "").strip()
+            arr_st = str(r.get("arr_station") or "").strip()
+            segs = r.get("segments") if isinstance(r.get("segments"), list) else []
+            entry = {
+                "trip_date": dt,
+                "transport_no": code,
+                "transport_type": "flight",
+                "airline": str(r.get("airline") or ""),
+                "dep_time": dep_tm,
+                "arr_time": arr_tm,
+                "dep_station": dep_st,
+                "arr_station": arr_st,
+                "trip_time": f"{dep_tm}-{arr_tm}" if dep_tm and arr_tm else dep_tm,
+                "route": f"{dep_st}-{arr_st}" if dep_st and arr_st else (dep_st or arr_st),
+                "is_estimated": 1 if r.get("is_estimated") else 0,
+                "source": f"worker:{r.get('source') or 'flightstats'}",
+                "segments": segs,
+                "segments_json": json.dumps(segs, ensure_ascii=False),
+            }
+
+        self._upsert_schedule_cache([entry])
+        now = _now_iso()
+        with self._connect_cache() as conn:
+            fresh_row = conn.execute(
+                "SELECT * FROM transport_schedule_cache WHERE trip_date = ? AND transport_no = ?",
+                (dt, code),
+            ).fetchone()
+            if fresh_row:
+                fr = dict(fresh_row)
+                conn.execute(
+                    """
+                    UPDATE transport_schedule_cache
+                    SET dep_time = ?, arr_time = ?, dep_station = ?, arr_station = ?,
+                        route = ?, trip_time = ?, segments_json = ?, updated_at = ?
+                    WHERE UPPER(transport_no) = ?
+                    """,
+                    (
+                        fr["dep_time"],
+                        fr["arr_time"],
+                        fr["dep_station"],
+                        fr["arr_station"],
+                        fr["route"],
+                        fr["trip_time"],
+                        fr["segments_json"],
+                        now,
+                        code,
+                    ),
+                )
+                entry = fr
+
+        updated_trips = 0
+        if task_id and entry:
+            with self._connect(task_id) as conn:
+                rows = conn.execute("SELECT trip_id, trip_date, transport_no, review_state FROM trips").fetchall()
+                for tr in rows:
+                    if tr["review_state"] == "human_edited":
+                        continue
+                    legs = _split_transport_codes(str(tr["transport_no"] or ""))
+                    if len(legs) == 1 and legs[0][1] == code:
+                        t_dt = str(tr["trip_date"] or "").strip()
+                        t_tm = str(entry.get("trip_time") or "").strip()
+                        t_rt = str(entry.get("route") or "").strip()
+                        eta = f"{t_dt} {t_tm}".strip() if t_tm else t_dt
+                        conn.execute(
+                            "UPDATE trips SET trip_time = ?, eta = ?, route = ?, parse_status = 'clean', updated_at = ? WHERE trip_id = ?",
+                            (t_tm, eta, t_rt, now, tr["trip_id"]),
+                        )
+                        updated_trips += 1
+
+        cands = _build_leg_candidates(entry)
+        return {
+            "transport_no": code,
+            "trip_date": dt,
+            "route": str((entry or {}).get("route") or ""),
+            "trip_time": str((entry or {}).get("trip_time") or ""),
+            "candidates_count": len(cands),
+            "updated_trips": updated_trips,
+            "worker_config": self.get_worker_config(include_secret=False),
+        }
 
     def _get_schedule_cache_map(self, keys: set[tuple[str, str]]) -> dict[tuple[str, str], dict[str, Any]]:
         if not keys:

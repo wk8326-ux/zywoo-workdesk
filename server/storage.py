@@ -2811,6 +2811,36 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
             insecure_ssl=insecure_ssl,
         )
 
+    def select_logistics_flight_segment(
+        self,
+        task_id: str,
+        transport_no: str,
+        dep_station: str,
+        arr_station: str,
+        dep_time: str,
+        arr_time: str,
+    ) -> dict[str, Any]:
+        return self.logistics.select_flight_segment(
+            task_id=task_id,
+            transport_no=transport_no,
+            dep_station=dep_station,
+            arr_station=arr_station,
+            dep_time=dep_time,
+            arr_time=arr_time,
+        )
+
+    def refresh_logistics_cached_flight(
+        self,
+        task_id: str,
+        transport_no: str,
+        trip_date: str = "",
+    ) -> dict[str, Any]:
+        return self.logistics.refresh_cached_flight(
+            task_id=task_id,
+            transport_no=transport_no,
+            trip_date=trip_date,
+        )
+
     def update_logistics_guest_attendance(
         self,
         task_id: str,

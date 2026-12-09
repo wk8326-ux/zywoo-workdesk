@@ -881,6 +881,50 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
         except Exception as exc:
             return _error_result(str(exc))
 
+    @mcp.tool(name="app_select_flight_segment", meta=APP_ONLY_META)
+    def app_select_flight_segment(
+        task_id: str,
+        transport_no: str,
+        dep_station: str,
+        arr_station: str,
+        dep_time: str,
+        arr_time: str,
+    ) -> types.CallToolResult:
+        try:
+            res = storage.select_logistics_flight_segment(
+                task_id=task_id,
+                transport_no=transport_no,
+                dep_station=dep_station,
+                arr_station=arr_station,
+                dep_time=dep_time,
+                arr_time=arr_time,
+            )
+            payload: dict[str, Any] = {"segment_result": res}
+            if task_id:
+                payload["logistics_board"] = storage.get_logistics_board(task_id)
+            return _ok_result("flight_segment_selected", payload)
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_refresh_cached_flight", meta=APP_ONLY_META)
+    def app_refresh_cached_flight(
+        task_id: str,
+        transport_no: str,
+        trip_date: str = "",
+    ) -> types.CallToolResult:
+        try:
+            res = storage.refresh_logistics_cached_flight(
+                task_id=task_id,
+                transport_no=transport_no,
+                trip_date=trip_date,
+            )
+            payload: dict[str, Any] = {"refresh_result": res}
+            if task_id:
+                payload["logistics_board"] = storage.get_logistics_board(task_id)
+            return _ok_result("cached_flight_refreshed", payload)
+        except Exception as exc:
+            return _error_result(str(exc))
+
     @mcp.tool(name="app_update_guest_attendance", meta=APP_ONLY_META)
     def app_update_guest_attendance(
         task_id: str,

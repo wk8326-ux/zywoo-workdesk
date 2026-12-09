@@ -1708,6 +1708,59 @@ document.addEventListener('click', async (ev) => {
       break;
     }
 
+    case 'select-flight-segment': {
+      const tid = target.getAttribute('data-id') || '';
+      const code = target.getAttribute('data-code') || '';
+      if (!code) break;
+      try {
+        const res = await callAppTool('app_select_flight_segment', {
+          task_id: tid,
+          transport_no: code,
+          dep_station: target.getAttribute('data-dep-st') || '',
+          arr_station: target.getAttribute('data-arr-st') || '',
+          dep_time: target.getAttribute('data-dep-tm') || '',
+          arr_time: target.getAttribute('data-arr-tm') || '',
+        });
+        const sc = res?.structuredContent;
+        if (sc?.logistics_board && tid) state.logisticsBoards[tid] = sc.logistics_board;
+        const sr = sc?.segment_result || {};
+        const cnt = Number(sr.updated_trips || 0);
+        showToast(`${code} 已统一为 ${sr.route || ''}（${sr.trip_time || ''}）${cnt > 0 ? `，同步更新 ${cnt} 条行程` : ''}`, 'check');
+        render();
+      } catch (err) {
+        showToast(err?.message || '设置航班默认航段失败', 'alert');
+      }
+      break;
+    }
+
+    case 'refresh-cached-flight': {
+      const tid = target.getAttribute('data-id') || '';
+      const code = target.getAttribute('data-code') || '';
+      const dt = target.getAttribute('data-date') || '';
+      if (!code || state.logisticsRefreshingFlight) break;
+      state.logisticsRefreshingFlight = code;
+      render();
+      try {
+        const res = await callAppTool('app_refresh_cached_flight', {
+          task_id: tid,
+          transport_no: code,
+          trip_date: dt,
+        });
+        const sc = res?.structuredContent;
+        if (sc?.logistics_board && tid) state.logisticsBoards[tid] = sc.logistics_board;
+        const rr = sc?.refresh_result || {};
+        const cands = Number(rr.candidates_count || 0);
+        const cnt = Number(rr.updated_trips || 0);
+        showToast(`${code} 已重抓：识别到 ${cands} 个航段${cnt > 0 ? `，同步更新 ${cnt} 条行程` : ''}`, 'check');
+      } catch (err) {
+        showToast(err?.message || `重抓 ${code} 失败`, 'alert');
+      } finally {
+        state.logisticsRefreshingFlight = '';
+        render();
+      }
+      break;
+    }
+
     case 'apply-flight-templates': {
       const tid = target.getAttribute('data-id');
       if (!tid || state.logisticsApplyingTemplates) return;

@@ -852,5 +852,96 @@ class LogisticsEngineTests(unittest.TestCase):
         self.assertEqual(tmap["t_direct"]["trip_time"], "08:20-13:50")
         self.assertEqual(tmap["t_direct"]["route"], "上海浦东 T1-黑河瑷珲")
 
+    def test_v1117_cached_multi_segment_review_select_and_refresh(self) -> None:
+        from unittest.mock import patch
+        task_id = self.storage.create_task(title="多航段核对测试", workspace_dir=str(self.tmp.name))["id"]
+
+        self.storage.save_logistics_worker_config(
+            worker_url="https://mock.workers.dev",
+            worker_token="tok",
+            proxy_url="",
+            enable_12306=True,
+            insecure_ssl=True,
+        )
+        # Seed a single-leg CZ6658 trip + a second CZ6658 trip + a connecting trip that must stay untouched
+        with self.storage.logistics._connect(task_id) as conn:
+            conn.execute(
+                "INSERT INTO guests(guest_id, name, dept, updated_at) VALUES('g1', '尹逊路', '六局', '2026-12-09T00:00:00Z'), ('g2', '张三', '六局', '2026-12-09T00:00:00Z'), ('g3', '李四', '六局', '2026-12-09T00:00:00Z')"
+            )
+            conn.execute(
+                """
+                INSERT INTO trips(trip_id, guest_id, direction, trip_date, transport_no, trip_time, eta, route, parse_status, review_state, updated_at)
+                VALUES
+                    ('t1', 'g1', 'departure', '2026-11-26', 'CZ6658', '12:20-13:30', '2026-11-26 12:20-13:30', '黑河瑷珲-哈尔滨太平', 'clean', 'auto', '2026-12-09T00:00:00Z'),
+                    ('t2', 'g2', 'departure', '2026-12-26', 'CZ6658', '12:20-13:30', '2026-12-26 12:20-13:30', '黑河瑷珲-哈尔滨太平', 'clean', 'auto', '2026-12-09T00:00:00Z'),
+                    ('t3', 'g3', 'departure', '2026-12-26', 'CZ6658 / CA1644', '12:20-13:30 / 15:00-17:00', '2026-12-26 12:20-13:30', '黑河瑷珲-哈尔滨太平 / 哈尔滨太平-北京首都', 'clean', 'auto', '2026-12-09T00:00:00Z')
+                """
+            )
+
+        # Seed legacy single-segment cache for CZ6658
+        self.storage.logistics._upsert_schedule_cache([{
+            "trip_date": "2026-11-26",
+            "transport_no": "CZ6658",
+            "transport_type": "flight",
+            "airline": "南方航空",
+            "dep_time": "12:20",
+            "arr_time": "13:30",
+            "dep_station": "黑河瑷珲",
+            "arr_station": "哈尔滨太平",
+            "source": "worker:flightstats",
+            "segments": [],
+        }])
+
+        # 1. Force refresh CZ6658 from Worker -> returns 2 segments (HEK->HRB, HRB->PKX)
+        mock_worker_resp = [{
+            "ok": True,
+            "code": "CZ6658",
+            "date": "2026-11-26",
+            "airline": "南方航空",
+            "dep_time": "12:20",
+            "arr_time": "16:50",
+            "dep_station": "黑河瑷珲",
+            "arr_station": "北京大兴",
+            "segments": [
+                {"dep_iata": "HEK", "arr_iata": "HRB", "dep_station": "黑河瑷珲", "arr_station": "哈尔滨太平", "dep_time": "12:20", "arr_time": "13:30"},
+                {"dep_iata": "HRB", "arr_iata": "PKX", "dep_station": "哈尔滨太平", "arr_station": "北京大兴", "dep_time": "14:30", "arr_time": "16:50"},
+            ],
+            "source": "flightstats",
+        }]
+        with patch("domains.logistics._call_flight_worker_batch", return_value=mock_worker_resp):
+            ref = self.storage.refresh_logistics_cached_flight(task_id, "CZ6658", "2026-11-26")
+
+        self.assertEqual(ref["candidates_count"], 3)
+        self.assertEqual(ref["updated_trips"], 2)
+        cfg = ref["worker_config"]
+        self.assertEqual(cfg["multi_pending_count"], 1)
+        cz = next(x for x in cfg["cached_flights"] if x["transport_no"] == "CZ6658")
+        self.assertTrue(cz["needs_review"])
+        self.assertEqual(len(cz["candidates"]), 3)
+
+        # 2. User selects through-flight 黑河瑷珲->北京大兴 12:20-16:50 -> unifies single-leg trips & marks confirmed
+        sel = self.storage.select_logistics_flight_segment(
+            task_id,
+            "CZ6658",
+            dep_station="黑河瑷珲",
+            arr_station="北京大兴",
+            dep_time="12:20",
+            arr_time="16:50",
+        )
+        self.assertEqual(sel["updated_trips"], 2)
+        self.assertEqual(sel["worker_config"]["multi_pending_count"], 0)
+        cz2 = next(x for x in sel["worker_config"]["cached_flights"] if x["transport_no"] == "CZ6658")
+        self.assertTrue(cz2["confirmed"])
+        self.assertEqual(len(cz2["candidates"]), 3)
+
+        # Verify single-leg trips updated, connecting trip untouched
+        with self.storage.logistics._connect(task_id) as conn:
+            rows = {r["trip_id"]: dict(r) for r in conn.execute("SELECT * FROM trips").fetchall()}
+        self.assertEqual(rows["t1"]["route"], "黑河瑷珲-北京大兴")
+        self.assertEqual(rows["t1"]["trip_time"], "12:20-16:50")
+        self.assertEqual(rows["t2"]["route"], "黑河瑷珲-北京大兴")
+        self.assertIn("CA1644", rows["t3"]["transport_no"])
+        self.assertEqual(rows["t3"]["route"], "黑河瑷珲-哈尔滨太平 / 哈尔滨太平-北京首都")
+
 if __name__ == "__main__":
     unittest.main()

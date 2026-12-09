@@ -864,7 +864,9 @@ export function renderLogisticsSubView(project, activeTab) {
     const dirtyDep = Number(board.dirty_departure_count || 0);
     const tripsBlue = Number(counts.trips_blue_pending || 0);
     const menuOpen = Boolean(state.logisticsExportMenuOpen);
-    const workerCfg = board.worker_config || { worker_url: '', has_token: false, configured: false, proxy_url: 'http://127.0.0.1:10808', enable_12306: true, cache_count: 0 };
+    const workerCfg = board.worker_config || { worker_url: '', has_token: false, configured: false, proxy_url: 'http://127.0.0.1:10808', enable_12306: true, cache_count: 0, cached_flights: [], multi_pending_count: 0 };
+    const cachedFlights = Array.isArray(workerCfg.cached_flights) ? workerCfg.cached_flights : [];
+    const multiPending = Number(workerCfg.multi_pending_count || 0);
     const workerDraft = state.logisticsWorkerDraft || {
       worker_url: workerCfg.worker_url || '',
       worker_token: '',
@@ -906,8 +908,8 @@ export function renderLogisticsSubView(project, activeTab) {
           <span class="lg-flow-sep">›</span>
           <button type="button" class="lg-ico-step ${state.logisticsApplyingTemplates ? 'is-active' : ''}" ${state.logisticsApplyingTemplates ? 'disabled' : ''} data-action="apply-flight-templates" data-id="${esc(project.id)}" data-tip="③ 一键补齐航班/车次：表内自愈 → 本地库 → Worker 抓航班 + 12306 抓高铁">${state.logisticsApplyingTemplates ? icon('loader') : icon('layers')}</button>
           <div class="lg-worker-wrap">
-            <button type="button" class="lg-ico-step ${state.logisticsWorkerConfigOpen ? 'is-active' : ''}" data-action="toggle-worker-config" data-id="${esc(project.id)}" data-tip="${workerCfg.configured ? `航班 Worker 已配置 · 本地库已缓存 ${workerCfg.cache_count || 0} 条` : `配置 Cloudflare 航班 Worker（本地库已缓存 ${workerCfg.cache_count || 0} 条）`}">
-              ${ICON_CLOUD}${workerCfg.configured ? '<i class="lg-worker-dot"></i>' : ''}
+            <button type="button" class="lg-ico-step ${state.logisticsWorkerConfigOpen ? 'is-active' : ''}" data-action="toggle-worker-config" data-id="${esc(project.id)}" data-tip="${workerCfg.configured ? `航班 Worker 已配置 · 本地库已缓存 ${workerCfg.cache_count || 0} 条${multiPending > 0 ? ` · ${multiPending} 个多航段待核对` : ''}` : `配置 Cloudflare 航班 Worker（本地库已缓存 ${workerCfg.cache_count || 0} 条）`}">
+              ${ICON_CLOUD}${workerCfg.configured ? `<i class="lg-worker-dot ${multiPending > 0 ? 'is-warn' : ''}"></i>` : ''}
             </button>
             ${state.logisticsWorkerConfigOpen ? `
               <div class="lg-colmap-popover lg-worker-popover" data-stop-prop="1">
@@ -941,6 +943,56 @@ export function renderLogisticsSubView(project, activeTab) {
                     <button type="button" class="btn-primary btn-xs" data-action="save-worker-config" data-id="${esc(project.id)}">保存</button>
                   </div>
                 </div>
+                ${cachedFlights.length > 0 ? `
+                  <div class="lg-cache-sec">
+                    <div class="lg-cache-sec-head">
+                      <span>已识别航班与多航段核对</span>
+                      ${multiPending > 0
+                        ? `<span class="lg-cache-pill is-warn tabular">${multiPending} 个多航段待核对</span>`
+                        : `<span class="meta-caption tabular">共 ${cachedFlights.length} 个航班/车次</span>`}
+                    </div>
+                    <div class="lg-cache-list">
+                      ${cachedFlights.map((cf) => {
+                        const cands = Array.isArray(cf.candidates) ? cf.candidates : [];
+                        const isRef = state.logisticsRefreshingFlight === cf.transport_no;
+                        return `
+                          <div class="lg-cache-item ${cf.needs_review ? 'is-review' : ''}">
+                            <div class="lg-cache-head">
+                              <div class="lg-cache-id">
+                                <span class="lg-cache-code tabular">${esc(cf.transport_no)}</span>
+                                ${cf.airline ? `<span class="lg-cache-airline">${esc(cf.airline)}</span>` : ''}
+                                ${cf.needs_review
+                                  ? '<span class="lg-cache-pill is-warn">多航段待核对</span>'
+                                  : (cf.is_multi && cf.confirmed ? '<span class="lg-cache-pill is-ok">已统一</span>' : '')}
+                              </div>
+                              <button type="button" class="lg-cache-ref-btn ${isRef ? 'is-spin' : ''}" ${isRef ? 'disabled' : ''} data-action="refresh-cached-flight" data-id="${esc(project.id)}" data-code="${esc(cf.transport_no)}" data-date="${esc(cf.trip_date || '')}" data-tip="强制重抓此航班（绕过缓存拉齐多航段）">${isRef ? icon('loader') : icon('refresh')}</button>
+                            </div>
+                            ${cands.length > 1 ? `
+                              <div class="lg-cache-cands">
+                                ${cands.map((c) => {
+                                  const isSel = c.key === cf.active_key;
+                                  return `
+                                    <button type="button" class="lg-cache-cand ${isSel ? 'is-selected' : ''}" data-action="select-flight-segment" data-id="${esc(project.id)}" data-code="${esc(cf.transport_no)}" data-dep-st="${esc(c.dep_station || '')}" data-arr-st="${esc(c.arr_station || '')}" data-dep-tm="${esc(c.dep_time || '')}" data-arr-tm="${esc(c.arr_time || '')}">
+                                      <i class="lg-cache-radio"></i>
+                                      <span class="lg-cache-tm tabular">${esc(c.trip_time || '—')}</span>
+                                      <span class="lg-cache-rt">${esc(c.route || '—')}</span>
+                                      ${c.is_full ? '<span class="lg-cache-tag">全程</span>' : ''}
+                                    </button>
+                                  `;
+                                }).join('')}
+                              </div>
+                            ` : `
+                              <div class="lg-cache-single">
+                                <span class="lg-cache-tm tabular">${esc(cf.trip_time || '—')}</span>
+                                <span class="lg-cache-rt">${esc(cf.route || '—')}</span>
+                              </div>
+                            `}
+                          </div>
+                        `;
+                      }).join('')}
+                    </div>
+                  </div>
+                ` : ''}
               </div>
             ` : ''}
           </div>
