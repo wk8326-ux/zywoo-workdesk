@@ -1885,11 +1885,20 @@ document.addEventListener('click', async (ev) => {
       break;
     }
 
+    case 'rm2-filter-reset': {
+      const tid = target.getAttribute('data-id');
+      if (!tid) return;
+      state.roomSexFilterByTask[tid] = '';
+      state.roomRoleFilterByTask[tid] = '';
+      render();
+      break;
+    }
+
     case 'rm2-sex-filter': {
       const tid = target.getAttribute('data-id');
       const sex = target.getAttribute('data-sex') || '';
       if (!tid) return;
-      state.roomSexFilterByTask[tid] = sex;
+      state.roomSexFilterByTask[tid] = state.roomSexFilterByTask[tid] === sex ? '' : sex;
       render();
       break;
     }
@@ -1898,8 +1907,26 @@ document.addEventListener('click', async (ev) => {
       const tid = target.getAttribute('data-id');
       const role = target.getAttribute('data-role') || '';
       if (!tid) return;
-      state.roomRoleFilterByTask[tid] = role;
+      state.roomRoleFilterByTask[tid] = state.roomRoleFilterByTask[tid] === role ? '' : role;
       render();
+      break;
+    }
+
+    case 'rm2-locate-guest': {
+      const tid = target.getAttribute('data-id');
+      const hid = target.getAttribute('data-hid');
+      const rid = target.getAttribute('data-rid');
+      if (!tid || !rid) return;
+      if (hid && state.roomActiveHotelByTask[tid] !== hid) {
+        state.roomActiveHotelByTask[tid] = hid;
+      }
+      state.roomSelectedByTask[tid] = rid;
+      state.roomSelectedIdsByTask[tid] = [rid];
+      render();
+      requestAnimationFrame(() => {
+        const cardEl = document.querySelector(`[data-rm2-room-card="${rid}"]`);
+        if (cardEl) cardEl.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+      });
       break;
     }
 
@@ -3633,6 +3660,16 @@ window.addEventListener('focus', () => {
   let lastHoverCard = null;
   let lastSwapSlot = null;
   let lastPoolOver = null;
+  let rm2DragHotel = null;
+  let rm2DragHotelEl = null;
+  let lastHotelOver = null;
+  let lastHotelSide = '';
+
+  function clearRm2HotelDragVisuals() {
+    if (rm2DragHotelEl) { rm2DragHotelEl.classList.remove('is-dragging'); rm2DragHotelEl = null; }
+    if (lastHotelOver) { lastHotelOver.classList.remove('is-drop-before', 'is-drop-after'); lastHotelOver = null; }
+    lastHotelSide = '';
+  }
 
   function clearRm2DragVisuals() {
     if (rm2DragEl) { rm2DragEl.classList.remove('is-dragging'); rm2DragEl = null; }
@@ -3640,6 +3677,7 @@ window.addEventListener('focus', () => {
     if (lastSwapSlot) { lastSwapSlot.classList.remove('is-swap-target'); lastSwapSlot = null; }
     if (lastPoolOver) { lastPoolOver.classList.remove('is-drop-over'); lastPoolOver = null; }
     document.querySelectorAll('.rm2-card.is-drag-ready').forEach((c) => c.classList.remove('is-drag-ready'));
+    clearRm2HotelDragVisuals();
   }
 
   function clearRm2Selection(tid) {
@@ -3791,10 +3829,50 @@ window.addEventListener('focus', () => {
     if (el.matches('input[data-rm2-search-id]')) {
       const tid = el.getAttribute('data-rm2-search-id');
       if (tid) {
-        state.roomSearchByTask[tid] = el.value;
+        const rawVal = el.value;
+        state.roomSearchByTask[tid] = rawVal;
+        const q = rawVal.trim().toLowerCase();
+        let autoLocateRid = '';
+        if (q) {
+          const board = state.logisticsBoards?.[tid];
+          if (board) {
+            const guests = Array.isArray(board.guests) ? board.guests : [];
+            const rooms = Array.isArray(board.rooms) ? board.rooms : [];
+            const hotels = getEffectiveHotels(board);
+            const locMap = {};
+            for (const rm of rooms) {
+              const rmHid = rm.hotel_id || (hotels.find((h) => h.name === (rm.hotel_name || '主酒店'))?.id || '');
+              for (const sl of (rm.slots || [])) {
+                if (sl.type === 'guest') locMap[sl.guest_id] = { roomId: rm.room_id, hotelId: rmHid };
+              }
+            }
+            const activeG = guests.filter((g) => g.attendance_status !== 'cancelled');
+            const matchesGuest = (g) => {
+              const tail = String(g?.id_card || '').trim().slice(-4);
+              return `${g.name || ''}${tail} ${g.dept || ''}`.toLowerCase().includes(q);
+            };
+            const poolHit = activeG.some((g) => !locMap[g.guest_id] && matchesGuest(g));
+            if (!poolHit) {
+              const seatedHit = activeG.find((g) => locMap[g.guest_id] && matchesGuest(g));
+              if (seatedHit) {
+                const loc = locMap[seatedHit.guest_id];
+                if (loc.hotelId && state.roomActiveHotelByTask[tid] !== loc.hotelId) {
+                  state.roomActiveHotelByTask[tid] = loc.hotelId;
+                }
+                autoLocateRid = loc.roomId;
+              }
+            }
+          }
+        }
         render();
         const ref = document.querySelector(`input[data-rm2-search-id="${tid}"]`);
         if (ref) { ref.focus(); ref.setSelectionRange(ref.value.length, ref.value.length); }
+        if (autoLocateRid) {
+          requestAnimationFrame(() => {
+            const cardEl = document.querySelector(`[data-rm2-room-card="${autoLocateRid}"]`);
+            if (cardEl) cardEl.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+          });
+        }
       }
       return;
     }
@@ -3913,6 +3991,22 @@ window.addEventListener('focus', () => {
   });
 
   document.addEventListener('dragstart', (e) => {
+    const hotelBtn = e.target?.closest?.('[data-rm2-drag-hotel]');
+    if (hotelBtn) {
+      rm2DragHotel = {
+        taskId: hotelBtn.getAttribute('data-task-id'),
+        hotelId: hotelBtn.getAttribute('data-rm2-drag-hotel'),
+      };
+      rm2DragHotelEl = hotelBtn;
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', rm2DragHotel.hotelId || '');
+      }
+      requestAnimationFrame(() => {
+        if (rm2DragHotelEl) rm2DragHotelEl.classList.add('is-dragging');
+      });
+      return;
+    }
     const chip = e.target?.closest?.('[data-rm2-drag-guest]');
     if (!chip) return;
     rm2DragGuest = {
@@ -3932,10 +4026,32 @@ window.addEventListener('focus', () => {
 
   document.addEventListener('dragend', () => {
     rm2DragGuest = null;
+    rm2DragHotel = null;
     clearRm2DragVisuals();
   });
 
   document.addEventListener('dragover', (e) => {
+    if (rm2DragHotel) {
+      const targetHotel = e.target?.closest?.('[data-rm2-drag-hotel]');
+      if (targetHotel && targetHotel.getAttribute('data-rm2-drag-hotel') !== rm2DragHotel.hotelId) {
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+        const rect = targetHotel.getBoundingClientRect();
+        const side = e.clientX < rect.left + rect.width / 2 ? 'before' : 'after';
+        if (lastHotelOver && lastHotelOver !== targetHotel) {
+          lastHotelOver.classList.remove('is-drop-before', 'is-drop-after');
+        }
+        targetHotel.classList.toggle('is-drop-before', side === 'before');
+        targetHotel.classList.toggle('is-drop-after', side === 'after');
+        lastHotelOver = targetHotel;
+        lastHotelSide = side;
+      } else if (lastHotelOver) {
+        lastHotelOver.classList.remove('is-drop-before', 'is-drop-after');
+        lastHotelOver = null;
+        lastHotelSide = '';
+      }
+      return;
+    }
     if (!rm2DragGuest) return;
     const targetSlot = e.target?.closest?.('[data-rm2-drop-guest]');
     const validSwap = targetSlot && targetSlot.getAttribute('data-rm2-drop-guest') !== rm2DragGuest.guestId ? targetSlot : null;
@@ -3991,6 +4107,41 @@ window.addEventListener('focus', () => {
   });
 
   document.addEventListener('drop', async (e) => {
+    if (rm2DragHotel) {
+      const { taskId, hotelId } = rm2DragHotel;
+      const targetHotel = e.target?.closest?.('[data-rm2-drag-hotel]');
+      const side = lastHotelSide || 'before';
+      rm2DragHotel = null;
+      clearRm2HotelDragVisuals();
+      if (targetHotel && taskId && hotelId) {
+        const tgtHid = targetHotel.getAttribute('data-rm2-drag-hotel');
+        if (tgtHid && tgtHid !== hotelId) {
+          e.preventDefault();
+          const board = state.logisticsBoards?.[taskId];
+          if (!board) return;
+          const cfg = JSON.parse(JSON.stringify(getEffectiveHotels(board)));
+          const fromIdx = cfg.findIndex((h) => h.id === hotelId);
+          const toIdxRaw = cfg.findIndex((h) => h.id === tgtHid);
+          if (fromIdx >= 0 && toIdxRaw >= 0 && fromIdx !== toIdxRaw) {
+            const [moved] = cfg.splice(fromIdx, 1);
+            let insertIdx = cfg.findIndex((h) => h.id === tgtHid);
+            if (side === 'after') insertIdx += 1;
+            cfg.splice(insertIdx, 0, moved);
+            board.hotels_config = cfg;
+            render();
+            try {
+              const res = await callAppTool('app_save_hotels_config', { task_id: taskId, hotels_config: cfg, sync_rooms: false });
+              if (res?.structuredContent?.logistics_board) state.logisticsBoards[taskId] = res.structuredContent.logistics_board;
+              showToast('已调整酒店排序', 'check');
+              render();
+            } catch (err) {
+              showToast(err?.message || '酒店排序保存失败', 'alert');
+            }
+          }
+        }
+      }
+      return;
+    }
     if (!rm2DragGuest) return;
     const { taskId, guestId } = rm2DragGuest;
     const targetSlot = e.target?.closest?.('[data-rm2-drop-guest]');

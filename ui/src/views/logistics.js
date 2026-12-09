@@ -13,6 +13,8 @@ const ICON_BED_PLUS = `<svg width="13" height="13" viewBox="0 0 24 24" fill="non
 const ICON_BED_MINUS = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 17v-5a2 2 0 0 1 2-2h11a3 3 0 0 1 3 3v4"/><path d="M2 14h16"/><path d="M2 17v2M18 17v2"/><path d="M16 7h6"/></svg>`;
 const ICON_CLOSE_SM = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>`;
 const ICON_CLEAR = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>`;
+const ICON_POOL_COLLAPSE = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>`;
+const ICON_POOL_EXPAND = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
 
 const DEFAULT_COLORS = {
   agent_pending: '#38bdf8',
@@ -197,7 +199,7 @@ function renderDomainInputBar(project, activeTab) {
 
 function renderRoleBadge(g) {
   if (!g || Number(g.is_staff || 0) !== 1) return '';
-  return '<span class="rm2-staff-ico" title="工作人员"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg></span>';
+  return '<span class="rm2-staff-ico" title="工作人员"><svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true"><circle cx="12" cy="7.5" r="4.3"/><path d="M4 20.5c0-3.9 3.6-6.5 8-6.5s8 2.6 8 6.5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z"/></svg></span>';
 }
 
 export function getEffectiveHotels(board) {
@@ -259,12 +261,18 @@ function renderRoomsV2(project, board, guestMap) {
   const deptFilter = state.roomDeptFilterByTask?.[project.id] || '';
   const roleFilter = state.roomRoleFilterByTask?.[project.id] || '';
 
-  // Map guest_id -> current location across all rooms
+  // Map guest_id -> current location across all rooms (with hotelId for auto-locate)
   const locMap = {};
   for (const rm of rooms) {
+    const rmHid = rm.hotel_id || (hotels.find((h) => h.name === (rm.hotel_name || '主酒店'))?.id || '');
     for (const sl of (rm.slots || [])) {
       if (sl.type === 'guest') {
-        locMap[sl.guest_id] = { roomId: rm.room_id, roomNo: rm.room_no || rm.room_id, hotelName: rm.hotel_name || '' };
+        locMap[sl.guest_id] = {
+          roomId: rm.room_id,
+          roomNo: rm.room_no || rm.room_id,
+          hotelId: rmHid,
+          hotelName: rm.hotel_name || '',
+        };
       }
     }
   }
@@ -284,6 +292,15 @@ function renderRoomsV2(project, board, guestMap) {
     }
     return true;
   });
+  const matchedSeatedGuests = searchQ
+    ? activeGuests.filter((g) => {
+        if (!locMap[g.guest_id]) return false;
+        const hay = `${g.name}${getIdLast4(g)} ${g.dept || ''}`.toLowerCase();
+        return hay.includes(searchQ);
+      })
+    : [];
+  const matchedSeatedGuestIds = new Set(matchedSeatedGuests.map((g) => g.guest_id));
+  const matchedSeatedRoomIds = new Set(matchedSeatedGuests.map((g) => locMap[g.guest_id]?.roomId).filter(Boolean));
 
   const hotelRooms = activeHotel
     ? rooms.filter((r) => (r.hotel_id ? r.hotel_id === activeHotel.id : (r.hotel_name || '主酒店') === activeHotel.name))
@@ -325,9 +342,10 @@ function renderRoomsV2(project, board, guestMap) {
             const hGuests = hRms.reduce((s, r) => s + (r.slots || []).filter((sl) => sl.type === 'guest').length, 0);
             const hUsedRms = hRms.filter((r) => (r.slots || []).length > 0).length;
             return `
-              <button type="button" class="rm2-hotel-tab rm2-hotel-card ${h.id === activeHotelId ? 'is-active' : ''}" data-action="rm2-select-hotel" data-id="${esc(project.id)}" data-hid="${esc(h.id)}">
+              <button type="button" class="rm2-hotel-tab rm2-hotel-card ${h.id === activeHotelId ? 'is-active' : ''}" draggable="true" data-rm2-drag-hotel="${esc(h.id)}" data-task-id="${esc(project.id)}" data-action="rm2-select-hotel" data-id="${esc(project.id)}" data-hid="${esc(h.id)}" title="${esc(h.name)}（可拖拽调整顺序）">
                 <span class="rm2-hotel-name">${esc(h.name)}</span>
-                <span class="rm2-hotel-metrics tabular">入住:${hGuests}/${hCap} · 房间:${hUsedRms}/${hRms.length}</span>
+                <span class="rm2-hotel-stat"><span>入住</span><strong class="tabular">${hGuests}/${hCap}</strong></span>
+                <span class="rm2-hotel-stat"><span>房间</span><strong class="tabular">${hUsedRms}/${hRms.length}</strong></span>
               </button>
             `;
           }).join('')}
@@ -583,32 +601,26 @@ function renderRoomsV2(project, board, guestMap) {
     ${renderLinkageBanner(project, board.cancelled_occupied)}
     <div class="rm2-split rm2-split-top ${poolCollapsed ? 'is-pool-collapsed' : ''}">
       ${poolCollapsed ? `
-        <button type="button" class="rm2-pool-expand-rail" data-action="rm2-toggle-pool" data-id="${esc(project.id)}" data-tip="展开待分房列表 (${unassignedAll.length}人)">
-          <span class="rm2-expand-arrow">›</span>
-          ${unassignedAll.length > 0 ? `<span class="rm2-expand-cnt tabular">${unassignedAll.length}</span>` : ''}
+        <button type="button" class="rm2-pool-expand-rail" data-action="rm2-toggle-pool" data-id="${esc(project.id)}" data-tip="展开待分房列表">
+          <span class="rm2-expand-arrow">${ICON_POOL_EXPAND}</span>
         </button>
       ` : `
         <aside class="rm2-pool" style="width:${state.roomPoolWidth || 216}px">
           <div class="rm2-pool-head">
             <span>待分房 <strong class="tabular">${hasPoolFilter ? `${unassignedFiltered.length}/${unassignedAll.length}` : unassignedAll.length}</strong></span>
-            <button type="button" class="rm2-pool-collapse-btn" data-action="rm2-toggle-pool" data-id="${esc(project.id)}" data-tip="向左收起待分房列表">‹</button>
+            <button type="button" class="rm2-pool-collapse-btn" data-action="rm2-toggle-pool" data-id="${esc(project.id)}" data-tip="向左收起待分房列表">${ICON_POOL_COLLAPSE}</button>
           </div>
-          <input type="text" class="rm2-input" data-rm2-search-id="${esc(project.id)}" value="${esc(state.roomSearchByTask?.[project.id] || '')}" placeholder="搜姓名 / 部门 / 尾号…" />
+          <input type="text" class="rm2-input" data-rm2-search-id="${esc(project.id)}" value="${esc(state.roomSearchByTask?.[project.id] || '')}" placeholder="搜姓名 / 部门 / 尾号（已入房自动定位）…" />
           <select class="lg-select rm2-dept-select" data-rm2-dept-id="${esc(project.id)}">
             <option value="">全部部门 (${unassignedAll.length})</option>
             ${poolDepts.map((d) => `<option value="${esc(d)}" ${deptFilter === d ? 'selected' : ''}>${esc(d)}</option>`).join('')}
           </select>
-          <div class="rm2-filter-row">
-            <div class="rm2-sex-pills">
-              <button type="button" class="lg-pill ${sexFilter === '' ? 'is-active' : ''}" data-action="rm2-sex-filter" data-id="${esc(project.id)}" data-sex="">全部</button>
-              <button type="button" class="lg-pill ${sexFilter === '男' ? 'is-active' : ''}" data-action="rm2-sex-filter" data-id="${esc(project.id)}" data-sex="男">男</button>
-              <button type="button" class="lg-pill ${sexFilter === '女' ? 'is-active' : ''}" data-action="rm2-sex-filter" data-id="${esc(project.id)}" data-sex="女">女</button>
-            </div>
-            <div class="rm2-sex-pills">
-              <button type="button" class="lg-pill ${roleFilter === '' ? 'is-active' : ''}" data-action="rm2-role-filter" data-id="${esc(project.id)}" data-role="">全员</button>
-              <button type="button" class="lg-pill ${roleFilter === 'client' ? 'is-active' : ''}" data-action="rm2-role-filter" data-id="${esc(project.id)}" data-role="client">客</button>
-              <button type="button" class="lg-pill ${roleFilter === 'staff' ? 'is-active' : ''}" data-action="rm2-role-filter" data-id="${esc(project.id)}" data-role="staff">工</button>
-            </div>
+          <div class="rm2-filter-single">
+            <button type="button" class="lg-pill ${!sexFilter && !roleFilter ? 'is-active' : ''}" data-action="rm2-filter-reset" data-id="${esc(project.id)}">全部</button>
+            <button type="button" class="lg-pill ${sexFilter === '男' ? 'is-active' : ''}" data-action="rm2-sex-filter" data-id="${esc(project.id)}" data-sex="男">男</button>
+            <button type="button" class="lg-pill ${sexFilter === '女' ? 'is-active' : ''}" data-action="rm2-sex-filter" data-id="${esc(project.id)}" data-sex="女">女</button>
+            <button type="button" class="lg-pill ${roleFilter === 'client' ? 'is-active' : ''}" data-action="rm2-role-filter" data-id="${esc(project.id)}" data-role="client">客</button>
+            <button type="button" class="lg-pill ${roleFilter === 'staff' ? 'is-active' : ''}" data-action="rm2-role-filter" data-id="${esc(project.id)}" data-role="staff">工</button>
           </div>
           <div class="rm2-pool-list" data-rm2-pool-drop="${esc(project.id)}">
             ${unassignedFiltered.length ? unassignedFiltered.map((g) => {
@@ -626,7 +638,23 @@ function renderRoomsV2(project, board, guestMap) {
                   <div class="rm2-guest-dept">${esc(g.dept || '')}</div>
                 </div>
               `;
-            }).join('') : `<div class="meta-caption" style="text-align:center;padding:16px 4px;">${hasPoolFilter ? '当前筛选无待分房人员' : '已全部入房<br/>可点「收起列表」腾出画布'}</div>`}
+            }).join('') : (!matchedSeatedGuests.length ? `<div class="meta-caption" style="text-align:center;padding:16px 4px;">${hasPoolFilter ? '未找到匹配人员' : '已全部入房<br/>可点左侧箭头收起'}</div>` : '')}
+            ${matchedSeatedGuests.length ? `
+              <div class="rm2-seated-hits">
+                <div class="rm2-seated-hits-title">已入房（点击定位）</div>
+                ${matchedSeatedGuests.map((g) => {
+                  const loc = locMap[g.guest_id];
+                  const dotCls = g.gender === '男' ? 'male' : 'female';
+                  const disp = formatGuestDisplay(g, dupSet);
+                  return `
+                    <button type="button" class="rm2-seated-hit-btn" data-action="rm2-locate-guest" data-id="${esc(project.id)}" data-hid="${esc(loc.hotelId)}" data-rid="${esc(loc.roomId)}">
+                      <span class="rm2-name-row"><i class="rm2-sex-dot ${dotCls}"></i>${renderRoleBadge(g)}<span class="rm2-name-txt tabular">${esc(disp)}</span></span>
+                      <span class="rm2-seated-loc tabular">${esc(loc.hotelName ? `${loc.hotelName} · ` : '')}${esc(loc.roomNo)}</span>
+                    </button>
+                  `;
+                }).join('')}
+              </div>
+            ` : ''}
           </div>
           <div class="rm2-pool-resize" data-rm2-pool-resize="1" title="拖拽调整待分房区宽度（双击恢复默认）"></div>
         </aside>
@@ -678,7 +706,7 @@ function renderRoomsV2(project, board, guestMap) {
                         </div>
                       </div>
                       <div
-                        class="rm2-card state-${vState} ${isSel ? 'is-selected' : ''} ${isCheckedIn ? 'is-checked-in' : ''}"
+                        class="rm2-card state-${vState} ${isSel ? 'is-selected' : ''} ${isCheckedIn ? 'is-checked-in' : ''} ${matchedSeatedRoomIds.has(rm.room_id) ? 'is-search-hit-room' : ''}"
                         data-rm2-room-card="${esc(rm.room_id)}"
                         data-task-id="${esc(project.id)}"
                       >
@@ -696,8 +724,9 @@ function renderRoomsV2(project, board, guestMap) {
                             const sexCls = g.gender === '男' ? 'sex-male' : 'sex-female';
                             const dotCls = g.gender === '男' ? 'male' : 'female';
                             const disp = formatGuestDisplay(g, dupSet);
+                            const isSearchHit = matchedSeatedGuestIds.has(sl.guest_id);
                             return `
-                              <div class="rm2-slot-guest ${sexCls}" draggable="true" data-rm2-drag-guest="${esc(sl.guest_id)}" data-rm2-drop-guest="${esc(sl.guest_id)}" data-rm2-drop-room="${esc(rm.room_id)}" data-task-id="${esc(project.id)}">
+                              <div class="rm2-slot-guest ${sexCls} ${isSearchHit ? 'is-search-hit' : ''}" draggable="true" data-rm2-drag-guest="${esc(sl.guest_id)}" data-rm2-drop-guest="${esc(sl.guest_id)}" data-rm2-drop-room="${esc(rm.room_id)}" data-task-id="${esc(project.id)}">
                                 <span class="rm2-slot-txt"><i class="rm2-sex-dot ${dotCls}"></i>${renderRoleBadge(g)}<span class="tabular">${esc(disp)}</span></span>
                                 <button type="button" class="rm2-slot-x" data-action="rm2-rm-slot" data-id="${esc(project.id)}" data-rid="${esc(rm.room_id)}" data-idx="${idx}" title="移出房间">×</button>
                               </div>

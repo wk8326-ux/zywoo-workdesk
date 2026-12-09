@@ -7292,3 +7292,235 @@ html.theme-animating * {
 .rm2-pool.is-resizing .rm2-pool-resize::after {
   background: var(--accent);
 }
+
+/* === v1.1.20 Rooms Polish: Frameless Pool, Straight Hotel Bar, Single-Row Filter, Search Locate & Hotel DnD === */
+
+/* 1. Transparent, frameless waiting pool (hairline right divider only) */
+.rm2-split-top .rm2-pool {
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  border-right: 1px solid var(--border);
+  padding: 2px 10px 8px 0;
+}
+
+/* Collapsed rail: frameless, transparent, crisp SVG arrow only (no box, no count) */
+.rm2-pool-expand-rail {
+  width: 24px;
+  padding: 8px 0 0 0;
+  border: none;
+  border-right: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-3);
+  gap: 0;
+}
+.rm2-pool-expand-rail:hover {
+  background: transparent;
+  border-color: var(--border);
+  color: var(--text-1);
+}
+.rm2-expand-arrow {
+  width: 20px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--r-sm);
+  transition: background 140ms var(--ease), color 140ms var(--ease);
+}
+.rm2-pool-expand-rail:hover .rm2-expand-arrow {
+  background: var(--bg-card-hover);
+}
+
+/* 2. Topbar alignment fix: keep hotel cluster + room tools strictly on one row */
+.rm2-topbar-v2 {
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 10px;
+}
+.rm2-hotel-cluster {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+.rm2-hotel-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  min-width: 0;
+  padding-bottom: 1px;
+}
+.rm2-hotel-tabs::-webkit-scrollbar {
+  display: none;
+}
+.rm2-hotel-tools {
+  flex-shrink: 0;
+}
+.rm2-room-tools {
+  flex-shrink: 0;
+  white-space: nowrap;
+  margin-left: auto;
+}
+
+/* 3. Hotel cards: same width as room cards (134px), 3-line layout, straight horizontal bottom accent line */
+.rm2-hotel-card {
+  position: relative;
+  width: 134px;
+  min-width: 134px;
+  max-width: 134px;
+  flex-shrink: 0;
+  min-height: 64px;
+  padding: 7px 10px 9px;
+  gap: 3px;
+  border-radius: var(--r-sm);
+  user-select: none;
+}
+.rm2-hotel-card.is-active {
+  box-shadow: none;
+}
+.rm2-hotel-card.is-active::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 0;
+  height: 2px;
+  background: var(--accent);
+  border-radius: 1px;
+}
+.rm2-hotel-name {
+  width: 100%;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rm2-hotel-stat {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--text-3);
+}
+.rm2-hotel-stat strong {
+  font-weight: 600;
+  color: var(--text-2);
+}
+.rm2-hotel-card.is-active .rm2-hotel-stat strong {
+  color: var(--text-1);
+}
+
+/* Hotel card drag-and-drop visual states */
+.rm2-hotel-card[draggable="true"] {
+  cursor: grab;
+}
+.rm2-hotel-card[draggable="true"]:active {
+  cursor: grabbing;
+}
+.rm2-hotel-card.is-dragging {
+  opacity: 0.45;
+}
+.rm2-hotel-card.is-drop-before::before,
+.rm2-hotel-card.is-drop-after::before {
+  content: "";
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  width: 2px;
+  background: var(--accent);
+  border-radius: 1px;
+  pointer-events: none;
+}
+.rm2-hotel-card.is-drop-before::before { left: -4px; }
+.rm2-hotel-card.is-drop-after::before { right: -4px; }
+
+/* Align room card grid width to match 134px hotel card */
+.rm2-grid {
+  grid-template-columns: repeat(auto-fill, minmax(130px, 134px));
+  gap: 10px 8px;
+}
+
+/* 4. Single-row waiting pool filter: 全部 男 女 客 工 */
+.rm2-filter-single {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 4px;
+  margin-top: 2px;
+}
+.rm2-filter-single .lg-pill {
+  padding: 3px 0;
+  text-align: center;
+  justify-content: center;
+  font-size: 11.5px;
+  min-width: 0;
+}
+
+/* 5. Seated search results in pool + room/slot search highlight */
+.rm2-seated-hits {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.rm2-seated-hits-title {
+  font-size: 11px;
+  color: var(--text-3);
+  padding: 0 2px 2px;
+}
+.rm2-seated-hit-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 6px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-1);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 120ms var(--ease);
+}
+.rm2-seated-hit-btn:hover {
+  background: var(--bg-card-hover);
+}
+.rm2-seated-loc {
+  font-size: 11px;
+  color: var(--accent);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.rm2-card.is-search-hit-room {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.rm2-slot-guest.is-search-hit {
+  background: rgba(94, 106, 210, 0.22);
+  border-radius: var(--r-xs, 4px);
+}
+
+/* 6. Prominent filled amber staff person-head icon */
+.rm2-staff-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #f59e0b;
+  flex-shrink: 0;
+  margin-right: 1px;
+  filter: drop-shadow(0 0 1px rgba(245, 158, 11, 0.35));
+}
