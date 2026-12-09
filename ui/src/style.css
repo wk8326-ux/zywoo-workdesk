@@ -6739,3 +6739,19 @@ html.theme-animating * {
   background: rgba(245, 158, 11, 0.22) !important;
   transform: scale(1.02);
 }
+
+.lg-worker-wrap { position: relative; display: inline-flex; align-items: center; }
+.lg-worker-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 0 1.5px var(--bg-1);
+}
+.lg-worker-popover { width: 320px; }
+.lg-worker-fields { display: flex; flex-direction: column; gap: 8px; }
+.lg-worker-fields label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--text-2); }
+.lg-worker-fields label.lg-worker-check { flex-direction: row; align-items: center; gap: 6px; cursor: pointer; color: var(--text-1); padding-top: 2px; }

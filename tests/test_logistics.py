@@ -495,5 +495,84 @@ class LogisticsEngineTests(unittest.TestCase):
         self.assertEqual(rm_map2[r1], ["一部::甲A", "一部::乙B"])
         self.assertEqual(rm_map2[r2], ["一部::丙C", "一部::丁D"])
 
+
+    def test_v118_worker_config_cache_and_batch_fill(self) -> None:
+        from unittest.mock import patch
+        from domains import logistics as lg_mod
+
+        store = self.storage.logistics
+        tid = "task_v118"
+        # Seed guests & trips (single-leg, multi-leg, locked human_edited, unmatched)
+        store.upsert_items(
+            tid,
+            "guests",
+            [
+                {"guest_id": "g1", "name": "张三", "dept": "一部", "gender": "男"},
+                {"guest_id": "g2", "name": "李四", "dept": "一部", "gender": "女"},
+                {"guest_id": "g3", "name": "王五", "dept": "二部", "gender": "男"},
+            ],
+            actor="human",
+        )
+        store.upsert_items(
+            tid,
+            "trips",
+            [
+                {"trip_id": "t1", "guest_id": "g1", "direction": "arrival", "trip_date": "2026-12-25", "transport_no": "CZ8949", "trip_time": "", "route": ""},
+                {"trip_id": "t2", "guest_id": "g2", "direction": "arrival", "trip_date": "2026-12-25", "transport_no": "CA1643 / EU2795", "trip_time": "", "route": ""},
+                {"trip_id": "t3", "guest_id": "g3", "direction": "arrival", "trip_date": "2026-12-25", "transport_no": "CZ8949", "trip_time": "17:30-20:00", "route": "人工锁定"},
+            ],
+            actor="agent",
+        )
+        # Lock t3 as human_edited
+        with store._connect(tid) as conn:
+            conn.execute("UPDATE trips SET review_state = 'human_edited' WHERE trip_id = 't3'")
+
+        # Save worker config and verify secret masking + __KEEP__ preservation
+        cfg = store.save_worker_config("https://demo.workers.dev/", "my-secret", "http://127.0.0.1:10808", True)
+        self.assertEqual(cfg["worker_url"], "https://demo.workers.dev")
+        self.assertTrue(cfg["has_token"])
+        self.assertNotIn("worker_token", cfg)
+        store.save_worker_config("https://demo.workers.dev", "__KEEP__", "", False)
+        full_cfg = store.get_worker_config(include_secret=True)
+        self.assertEqual(full_cfg["worker_token"], "my-secret")
+        self.assertEqual(full_cfg["proxy_url"], "")
+        self.assertFalse(full_cfg["enable_12306"])
+
+        calls: list[list[dict[str, str]]] = []
+        def _fake_batch(url, token, items, proxy_url="", nocache=False):
+            calls.append(items)
+            out = []
+            for it in items:
+                if it["code"] == "CZ8949":
+                    out.append({"ok": True, "code": "CZ8949", "date": it["date"], "airline": "南方航空", "dep_time": "17:35", "arr_time": "20:35", "dep_station": "北京大兴", "arr_station": "黑河瑷珲", "is_estimated": True, "source": "flightstats"})
+                elif it["code"] == "CA1643":
+                    out.append({"ok": True, "code": "CA1643", "date": it["date"], "airline": "中国国航", "dep_time": "08:00", "arr_time": "10:15", "dep_station": "北京首都", "arr_station": "哈尔滨太平", "is_estimated": False, "source": "flightstats"})
+                elif it["code"] == "EU2795":
+                    out.append({"ok": True, "code": "EU2795", "date": it["date"], "airline": "成都航空", "dep_time": "12:00", "arr_time": "13:10", "dep_station": "哈尔滨太平", "arr_station": "黑河瑷珲", "is_estimated": False, "source": "flightstats"})
+            return out
+
+        with patch.object(lg_mod, "_call_flight_worker_batch", side_effect=_fake_batch):
+            res1 = store.apply_flight_templates(tid, fetch_remote=True)
+        # Note: t3 seeded CZ8949 as table template for t1, while CA1643 & EU2795 came from Worker!
+        self.assertEqual(res1["worker_fetched"], 2)
+        self.assertEqual(res1["updated_count"], 2)
+        self.assertEqual(len(calls), 1)
+
+        board = store.get_board(tid)
+        tmap = {t["trip_id"]: t for t in board["trips"]}
+        self.assertEqual(tmap["t2"]["trip_time"], "08:00-10:15 / 12:00-13:10")
+        self.assertEqual(tmap["t2"]["route"], "北京首都-哈尔滨太平 / 哈尔滨太平-黑河瑷珲")
+        self.assertEqual(tmap["t3"]["route"], "人工锁定")
+
+        # Add a new passenger on CA1643 / EU2795 and verify 2nd run hits local SQLite cache with 0 remote calls
+        store.upsert_items(tid, "guests", [{"guest_id": "g4", "name": "赵六", "dept": "二部", "gender": "女"}], actor="human")
+        store.upsert_items(tid, "trips", [{"trip_id": "t4", "guest_id": "g4", "direction": "arrival", "trip_date": "2026-12-25", "transport_no": "EU2795", "trip_time": "", "route": ""}], actor="agent")
+        with patch.object(lg_mod, "_call_flight_worker_batch", side_effect=_fake_batch):
+            res2 = store.apply_flight_templates(tid, fetch_remote=True)
+        self.assertEqual(len(calls), 1)  # Still only 1 remote call total!
+        self.assertGreaterEqual(res2["cache_hits"], 1)
+        self.assertEqual(res2["updated_count"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

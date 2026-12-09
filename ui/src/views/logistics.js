@@ -7,6 +7,7 @@ const ICON_PLUS_SM = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none
 const ICON_CHECK_SM = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
 const ICON_UNDO = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>`;
 const ICON_CALC = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="2" width="16" height="20" rx="2"/><line x1="8" y1="6" x2="16" y2="6"/><line x1="8" y1="10" x2="8.01" y2="10"/><line x1="12" y1="10" x2="12.01" y2="10"/><line x1="16" y1="10" x2="16.01" y2="10"/><line x1="8" y1="14" x2="8.01" y2="14"/><line x1="12" y1="14" x2="12.01" y2="14"/><line x1="16" y1="14" x2="16.01" y2="14"/><line x1="8" y1="18" x2="16" y2="18"/></svg>`;
+const ICON_CLOUD = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>`;
 const ICON_CLEAR = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>`;
 
 const DEFAULT_COLORS = {
@@ -832,6 +833,13 @@ export function renderLogisticsSubView(project, activeTab) {
     const dirtyDep = Number(board.dirty_departure_count || 0);
     const tripsBlue = Number(counts.trips_blue_pending || 0);
     const menuOpen = Boolean(state.logisticsExportMenuOpen);
+    const workerCfg = board.worker_config || { worker_url: '', has_token: false, configured: false, proxy_url: 'http://127.0.0.1:10808', enable_12306: true, cache_count: 0 };
+    const workerDraft = state.logisticsWorkerDraft || {
+      worker_url: workerCfg.worker_url || '',
+      worker_token: '',
+      proxy_url: workerCfg.proxy_url ?? 'http://127.0.0.1:10808',
+      enable_12306: workerCfg.enable_12306 !== false,
+    };
     const tripsToolbarHtml = `
       <div class="lg-toolbar">
         <div class="lg-toolbar-left">
@@ -864,7 +872,42 @@ export function renderLogisticsSubView(project, activeTab) {
             ` : ''}
           </div>
           <span class="lg-flow-sep">›</span>
-          <button type="button" class="lg-ico-step" data-action="apply-flight-templates" data-id="${esc(project.id)}" data-tip="③ 同航班补齐：按「同日期+同航班号」自动补齐时刻与起讫站">${icon('layers')}</button>
+          <button type="button" class="lg-ico-step ${state.logisticsApplyingTemplates ? 'is-active' : ''}" ${state.logisticsApplyingTemplates ? 'disabled' : ''} data-action="apply-flight-templates" data-id="${esc(project.id)}" data-tip="③ 一键补齐航班/车次：表内自愈 → 本地库 → Worker 抓航班 + 12306 抓高铁">${state.logisticsApplyingTemplates ? icon('loader') : icon('layers')}</button>
+          <div class="lg-worker-wrap">
+            <button type="button" class="lg-ico-step ${state.logisticsWorkerConfigOpen ? 'is-active' : ''}" data-action="toggle-worker-config" data-id="${esc(project.id)}" data-tip="${workerCfg.configured ? `航班 Worker 已配置 · 本地库已缓存 ${workerCfg.cache_count || 0} 条` : `配置 Cloudflare 航班 Worker（本地库已缓存 ${workerCfg.cache_count || 0} 条）`}">
+              ${ICON_CLOUD}${workerCfg.configured ? '<i class="lg-worker-dot"></i>' : ''}
+            </button>
+            ${state.logisticsWorkerConfigOpen ? `
+              <div class="lg-colmap-popover lg-worker-popover" data-stop-prop="1">
+                <div class="lg-colmap-title">Cloudflare 航班 Worker 与本地缓存</div>
+                <div class="lg-worker-fields">
+                  <label>
+                    <span>Worker 地址</span>
+                    <input type="text" class="rm2-input" data-worker-field="worker_url" value="${esc(workerDraft.worker_url || '')}" placeholder="https://flight-lookup.xxx.workers.dev" />
+                  </label>
+                  <label>
+                    <span>密钥（AUTH_TOKEN，仅存本机）</span>
+                    <input type="password" class="rm2-input" data-worker-field="worker_token" value="${esc(workerDraft.worker_token || '')}" placeholder="${workerCfg.has_token ? '已保存（留空保持不变）' : '填写你设置的 AUTH_TOKEN'}" />
+                  </label>
+                  <label>
+                    <span>本地代理（留空则直连）</span>
+                    <input type="text" class="rm2-input tabular" data-worker-field="proxy_url" value="${esc(workerDraft.proxy_url ?? '')}" placeholder="http://127.0.0.1:10808" />
+                  </label>
+                  <label class="lg-worker-check">
+                    <input type="checkbox" data-worker-field="enable_12306" ${workerDraft.enable_12306 ? 'checked' : ''} />
+                    <span>同时启用 12306 本地直连补齐高铁/动车</span>
+                  </label>
+                </div>
+                <div class="lg-colmap-foot">
+                  <span class="meta-caption tabular">本地库已缓存 ${workerCfg.cache_count || 0} 条</span>
+                  <div style="display:flex;gap:6px;">
+                    <button type="button" class="btn-secondary btn-xs" data-action="test-worker-config" data-id="${esc(project.id)}">测试连接</button>
+                    <button type="button" class="btn-primary btn-xs" data-action="save-worker-config" data-id="${esc(project.id)}">保存</button>
+                  </div>
+                </div>
+              </div>
+            ` : ''}
+          </div>
           <span class="lg-flow-sep">›</span>
           <button type="button" class="lg-ico-step ${dirtyCnt > 0 ? 'is-accent' : ''}" data-action="clean-dirty-trips-agy" data-id="${esc(project.id)}" data-tip="${dirtyCnt > 0 ? `④ AGY 语义清洗：将规则未识别的 ${dirtyCnt} 条（去程 ${dirtyArr} · 返程 ${dirtyDep}）发给 AGY 拆解` : '④ AGY 语义清洗：当前无待清洗项'}">
             ${icon('zap')}${dirtyCnt > 0 ? `<span class="lg-ico-badge tabular">${dirtyCnt}</span>` : ''}

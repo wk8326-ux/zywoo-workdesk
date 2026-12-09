@@ -2748,11 +2748,50 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
             raise FileNotFoundError("未找到可用的主汇总表，请先绑定主表路径。")
         return self.logistics.sync_trips_from_master(task_id, master_path, column_map=column_map)
 
-    def apply_logistics_flight_templates(self, task_id: str) -> dict[str, Any]:
+    def apply_logistics_flight_templates(
+        self,
+        task_id: str,
+        *,
+        fetch_remote: bool = True,
+        nocache: bool = False,
+    ) -> dict[str, Any]:
         with self._tasks_lock():
             if self.get_task(task_id) is None:
                 raise KeyError(f"Task not found: {task_id}")
-        return self.logistics.apply_flight_templates(task_id)
+        return self.logistics.apply_flight_templates(
+            task_id,
+            fetch_remote=fetch_remote,
+            nocache=nocache,
+        )
+
+    def get_logistics_worker_config(self) -> dict[str, Any]:
+        return self.logistics.get_worker_config(include_secret=False)
+
+    def save_logistics_worker_config(
+        self,
+        worker_url: str,
+        worker_token: str = "__KEEP__",
+        proxy_url: str = "http://127.0.0.1:10808",
+        enable_12306: bool = True,
+    ) -> dict[str, Any]:
+        return self.logistics.save_worker_config(
+            worker_url=worker_url,
+            worker_token=worker_token,
+            proxy_url=proxy_url,
+            enable_12306=enable_12306,
+        )
+
+    def test_logistics_worker(
+        self,
+        worker_url: str | None = None,
+        worker_token: str | None = None,
+        proxy_url: str | None = None,
+    ) -> dict[str, Any]:
+        return self.logistics.test_worker_connection(
+            worker_url=worker_url,
+            worker_token=worker_token,
+            proxy_url=proxy_url,
+        )
 
     def update_logistics_guest_attendance(
         self,

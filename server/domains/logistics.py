@@ -17,7 +17,11 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import os
 import sqlite3
+import urllib.error
+import urllib.parse
+import urllib.request
 from typing import Any, Iterator
 import uuid
 from xml.sax.saxutils import escape as xml_escape
@@ -280,6 +284,204 @@ def _write_xlsx_table(path: Path, sheet_name: str, rows: list[list[str]]) -> Non
         zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
 
 
+
+_TRAIN_CODE_RE = re.compile(r"(?<![A-Z0-9])([GDCKTZ]\d{1,4})(?![A-Z0-9])")
+_FLIGHT_CODE_RE = re.compile(r"(?<![A-Z0-9])([A-Z]{2}|[A-Z]\d|\d[A-Z])0*(\d{3,4})(?![A-Z0-9])")
+_TRAIN_PREFIX_SINGLE = set("GDCKTZYSLV")
+
+
+def _split_transport_codes(raw_no: str) -> list[tuple[str, str]]:
+    """Split raw transport_no (including connecting legs like 'CA1643 / EU2795' or 'G213/G108') into (kind, code)."""
+    s = str(raw_no or "").upper()
+    if not s.strip():
+        return []
+    parts = [seg.strip() for seg in re.split(r"[/+,，、;；\s]+", s) if seg.strip()]
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for part in parts:
+        tm = _TRAIN_CODE_RE.search(part)
+        if tm and not _FLIGHT_CODE_RE.search(part):
+            code = tm.group(1)
+            if code not in seen:
+                seen.add(code)
+                out.append(("train", code))
+            continue
+        fm = _FLIGHT_CODE_RE.search(part)
+        if fm:
+            carrier, num = fm.group(1), fm.group(2)
+            code = f"{carrier}{num}"
+            if code not in seen:
+                seen.add(code)
+                out.append(("flight", code))
+            continue
+        if tm:
+            code = tm.group(1)
+            if code not in seen:
+                seen.add(code)
+                out.append(("train", code))
+    return out
+
+
+def _build_urllib_opener(proxy_url: str = "") -> urllib.request.OpenerDirector:
+    px = str(proxy_url or "").strip()
+    if not px:
+        px = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or ""
+    if px:
+        return urllib.request.build_opener(urllib.request.ProxyHandler({"http": px, "https": px}))
+    return urllib.request.build_opener()
+
+
+def _call_flight_worker_health(
+    worker_url: str,
+    worker_token: str = "",
+    proxy_url: str = "",
+) -> dict[str, Any]:
+    base = str(worker_url or "").strip().rstrip("/")
+    if not base:
+        raise ValueError("请先填写 Cloudflare Worker 地址")
+    opener = _build_urllib_opener(proxy_url)
+    headers = {"User-Agent": "zywoo-workdesk/1.1.8"}
+    tok = str(worker_token or "").strip()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+        headers["X-Auth-Token"] = tok
+    req = urllib.request.Request(f"{base}/health", headers=headers, method="GET")
+    with opener.open(req, timeout=12) as resp:
+        health = json.loads(resp.read().decode("utf-8", errors="replace"))
+    # If auth is enabled, also verify token via a lightweight lookup
+    if health.get("auth_enabled"):
+        req2 = urllib.request.Request(
+            f"{base}/lookup?code=EU2795",
+            headers=headers,
+            method="GET",
+        )
+        try:
+            with opener.open(req2, timeout=15) as resp2:
+                sample = json.loads(resp2.read().decode("utf-8", errors="replace"))
+                health["auth_verified"] = True
+                health["sample_ok"] = bool(sample.get("ok"))
+        except urllib.error.HTTPError as he:
+            if he.code == 401:
+                raise ValueError("Worker 密钥（AUTH_TOKEN）校验失败（401 Unauthorized）") from he
+            health["auth_verified"] = True
+            health["sample_ok"] = False
+    else:
+        health["auth_verified"] = True
+    return health
+
+
+def _call_flight_worker_batch(
+    worker_url: str,
+    worker_token: str,
+    items: list[dict[str, str]],
+    proxy_url: str = "",
+    nocache: bool = False,
+) -> list[dict[str, Any]]:
+    base = str(worker_url or "").strip().rstrip("/")
+    if not base or not items:
+        return []
+    opener = _build_urllib_opener(proxy_url)
+    headers = {
+        "User-Agent": "zywoo-workdesk/1.1.8",
+        "Content-Type": "application/json",
+    }
+    tok = str(worker_token or "").strip()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+        headers["X-Auth-Token"] = tok
+    all_results: list[dict[str, Any]] = []
+    # Send in chunks of 40 so each Worker invocation stays well under subrequest limits
+    for start in range(0, len(items), 40):
+        chunk = items[start : start + 40]
+        payload = json.dumps({"items": chunk, "nocache": bool(nocache)}).encode("utf-8")
+        req = urllib.request.Request(f"{base}/batch", data=payload, headers=headers, method="POST")
+        with opener.open(req, timeout=45) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if isinstance(data, dict) and isinstance(data.get("results"), list):
+            all_results.extend(data["results"])
+    return all_results
+
+
+def _lookup_train_12306(train_code: str, trip_date: str) -> dict[str, Any] | None:
+    """Direct domestic lookup on 12306 public train schedule endpoints (no login/cookie required)."""
+    code = str(train_code or "").strip().upper()
+    dt = str(trip_date or "").strip()
+    if not code or not dt:
+        return None
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", dt)
+    if not m:
+        return None
+    ymd = f"{m.group(1)}{m.group(2)}{m.group(3)}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Referer": "https://kyfw.12306.cn/otn/queryTrainInfo/init",
+    }
+    # Direct opener (no proxy) for 12306 domestic endpoint
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        q1 = urllib.parse.urlencode({"keyword": code, "date": ymd})
+        req1 = urllib.request.Request(
+            f"https://search.12306.cn/search/v1/train/search?{q1}",
+            headers=headers,
+            method="GET",
+        )
+        with opener.open(req1, timeout=8) as r1:
+            j1 = json.loads(r1.read().decode("utf-8", errors="replace"))
+        cand_list = j1.get("data") if isinstance(j1, dict) else None
+        if not isinstance(cand_list, list) or not cand_list:
+            return None
+        chosen = None
+        for c in cand_list:
+            if str(c.get("station_train_code") or "").upper() == code:
+                chosen = c
+                break
+        if chosen is None:
+            chosen = cand_list[0]
+        train_no = str(chosen.get("train_no") or "").strip()
+        if not train_no:
+            return None
+        q2 = urllib.parse.urlencode(
+            {
+                "train_no": train_no,
+                "from_station_telecode": "AAA",
+                "to_station_telecode": "AAA",
+                "depart_date": dt,
+            }
+        )
+        req2 = urllib.request.Request(
+            f"https://kyfw.12306.cn/otn/czxx/queryByTrainNo?{q2}",
+            headers=headers,
+            method="GET",
+        )
+        with opener.open(req2, timeout=8) as r2:
+            j2 = json.loads(r2.read().decode("utf-8", errors="replace"))
+        stops = (j2.get("data") or {}).get("data") if isinstance(j2, dict) else None
+        if not isinstance(stops, list) or len(stops) < 2:
+            return None
+        first_stop, last_stop = stops[0], stops[-1]
+        dep_st = str(first_stop.get("station_name") or chosen.get("from_station") or "").strip()
+        arr_st = str(last_stop.get("station_name") or chosen.get("to_station") or "").strip()
+        dep_tm = str(first_stop.get("start_time") or "").strip()
+        arr_tm = str(last_stop.get("arrive_time") or "").strip()
+        if not dep_st or not arr_st:
+            return None
+        return {
+            "ok": True,
+            "code": code,
+            "date": dt,
+            "transport_type": "train",
+            "airline": "铁路12306",
+            "dep_time": dep_tm,
+            "arr_time": arr_tm,
+            "dep_station": dep_st,
+            "arr_station": arr_st,
+            "is_estimated": False,
+            "source": "12306",
+        }
+    except Exception:
+        return None
+
+
 class LogisticsStore:
     """Single-file SQLite logistics store per project (`data/logistics/<task_id>.db`)."""
 
@@ -305,6 +507,188 @@ class LogisticsStore:
             raise
         finally:
             conn.close()
+
+
+    @property
+    def cache_db_path(self) -> Path:
+        return self.base_dir / "transport_cache.db"
+
+    @contextmanager
+    def _connect_cache(self) -> Iterator[sqlite3.Connection]:
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.cache_db_path), timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS worker_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS transport_schedule_cache (
+                    trip_date TEXT NOT NULL,
+                    transport_no TEXT NOT NULL,
+                    transport_type TEXT NOT NULL DEFAULT 'flight',
+                    airline TEXT NOT NULL DEFAULT '',
+                    dep_time TEXT NOT NULL DEFAULT '',
+                    arr_time TEXT NOT NULL DEFAULT '',
+                    dep_station TEXT NOT NULL DEFAULT '',
+                    arr_station TEXT NOT NULL DEFAULT '',
+                    route TEXT NOT NULL DEFAULT '',
+                    trip_time TEXT NOT NULL DEFAULT '',
+                    is_estimated INTEGER NOT NULL DEFAULT 0,
+                    source TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (trip_date, transport_no)
+                );
+                """
+            )
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def get_worker_config(self, *, include_secret: bool = False) -> dict[str, Any]:
+        with self._connect_cache() as conn:
+            rows = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM worker_settings").fetchall()}
+            cache_cnt = conn.execute("SELECT COUNT(*) AS c FROM transport_schedule_cache").fetchone()["c"]
+        url = str(rows.get("worker_url") or "").strip()
+        tok = str(rows.get("worker_token") or "").strip()
+        proxy = rows.get("proxy_url")
+        if proxy is None:
+            proxy = "http://127.0.0.1:10808"
+        enable_12306 = str(rows.get("enable_12306", "1")) != "0"
+        cfg: dict[str, Any] = {
+            "worker_url": url,
+            "has_token": bool(tok),
+            "configured": bool(url),
+            "proxy_url": str(proxy).strip(),
+            "enable_12306": enable_12306,
+            "cache_count": int(cache_cnt or 0),
+        }
+        if include_secret:
+            cfg["worker_token"] = tok
+        return cfg
+
+    def save_worker_config(
+        self,
+        worker_url: str,
+        worker_token: str = "__KEEP__",
+        proxy_url: str = "http://127.0.0.1:10808",
+        enable_12306: bool = True,
+    ) -> dict[str, Any]:
+        clean_url = str(worker_url or "").strip().rstrip("/")
+        clean_proxy = str(proxy_url or "").strip()
+        with self._connect_cache() as conn:
+            conn.execute(
+                "INSERT INTO worker_settings(key, value) VALUES('worker_url', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (clean_url,),
+            )
+            if worker_token != "__KEEP__":
+                conn.execute(
+                    "INSERT INTO worker_settings(key, value) VALUES('worker_token', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (str(worker_token or "").strip(),),
+                )
+            conn.execute(
+                "INSERT INTO worker_settings(key, value) VALUES('proxy_url', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (clean_proxy,),
+            )
+            conn.execute(
+                "INSERT INTO worker_settings(key, value) VALUES('enable_12306', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                ("1" if enable_12306 else "0",),
+            )
+        return self.get_worker_config(include_secret=False)
+
+    def test_worker_connection(
+        self,
+        worker_url: str | None = None,
+        worker_token: str | None = None,
+        proxy_url: str | None = None,
+    ) -> dict[str, Any]:
+        saved = self.get_worker_config(include_secret=True)
+        u = str(worker_url if worker_url is not None else saved["worker_url"]).strip()
+        if worker_token is None or worker_token == "__KEEP__" or worker_token == "":
+            tok = saved.get("worker_token", "")
+        else:
+            tok = str(worker_token).strip()
+        px = str(proxy_url if proxy_url is not None else saved["proxy_url"]).strip()
+        return _call_flight_worker_health(u, tok, px)
+
+    def _upsert_schedule_cache(self, entries: list[dict[str, Any]]) -> int:
+        if not entries:
+            return 0
+        now = _now_iso()
+        saved = 0
+        with self._connect_cache() as conn:
+            for e in entries:
+                dt = str(e.get("trip_date") or "").strip()
+                no = str(e.get("transport_no") or "").strip().upper()
+                if not dt or not no:
+                    continue
+                dep_tm = str(e.get("dep_time") or "").strip()
+                arr_tm = str(e.get("arr_time") or "").strip()
+                dep_st = str(e.get("dep_station") or "").strip()
+                arr_st = str(e.get("arr_station") or "").strip()
+                trip_time = str(e.get("trip_time") or "").strip() or (f"{dep_tm}-{arr_tm}" if dep_tm and arr_tm else dep_tm)
+                route = str(e.get("route") or "").strip() or (f"{dep_st}-{arr_st}" if dep_st and arr_st else (dep_st or arr_st))
+                if not trip_time and not route:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO transport_schedule_cache(
+                        trip_date, transport_no, transport_type, airline,
+                        dep_time, arr_time, dep_station, arr_station,
+                        route, trip_time, is_estimated, source, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(trip_date, transport_no) DO UPDATE SET
+                        transport_type = excluded.transport_type,
+                        airline = CASE WHEN excluded.airline != '' THEN excluded.airline ELSE transport_schedule_cache.airline END,
+                        dep_time = CASE WHEN excluded.dep_time != '' THEN excluded.dep_time ELSE transport_schedule_cache.dep_time END,
+                        arr_time = CASE WHEN excluded.arr_time != '' THEN excluded.arr_time ELSE transport_schedule_cache.arr_time END,
+                        dep_station = CASE WHEN excluded.dep_station != '' THEN excluded.dep_station ELSE transport_schedule_cache.dep_station END,
+                        arr_station = CASE WHEN excluded.arr_station != '' THEN excluded.arr_station ELSE transport_schedule_cache.arr_station END,
+                        route = CASE WHEN excluded.route != '' THEN excluded.route ELSE transport_schedule_cache.route END,
+                        trip_time = CASE WHEN excluded.trip_time != '' THEN excluded.trip_time ELSE transport_schedule_cache.trip_time END,
+                        is_estimated = excluded.is_estimated,
+                        source = excluded.source,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        dt,
+                        no,
+                        str(e.get("transport_type") or "flight"),
+                        str(e.get("airline") or ""),
+                        dep_tm,
+                        arr_tm,
+                        dep_st,
+                        arr_st,
+                        route,
+                        trip_time,
+                        1 if e.get("is_estimated") else 0,
+                        str(e.get("source") or ""),
+                        now,
+                    ),
+                )
+                saved += 1
+        return saved
+
+    def _get_schedule_cache_map(self, keys: set[tuple[str, str]]) -> dict[tuple[str, str], dict[str, Any]]:
+        if not keys:
+            return {}
+        out: dict[tuple[str, str], dict[str, Any]] = {}
+        with self._connect_cache() as conn:
+            for dt, no in keys:
+                row = conn.execute(
+                    "SELECT * FROM transport_schedule_cache WHERE trip_date = ? AND transport_no = ?",
+                    (dt, no),
+                ).fetchone()
+                if row:
+                    out[(dt, no)] = dict(row)
+        return out
 
     @staticmethod
     def _init_schema(conn: sqlite3.Connection) -> None:
@@ -1254,11 +1638,32 @@ class LogisticsStore:
             "column_map": resolved_map,
         }
 
-    def apply_flight_templates(self, task_id: str) -> dict[str, Any]:
-        """Propagate time & route across all passengers sharing the same (direction, trip_date, transport_no)."""
+    def apply_flight_templates(
+        self,
+        task_id: str,
+        *,
+        fetch_remote: bool = True,
+        nocache: bool = False,
+    ) -> dict[str, Any]:
+        """Three-stage auto-fill: (1) in-table same-flight template -> (2) local SQLite cache -> (3) CF Worker + 12306."""
         now = _now_iso()
         templates: dict[tuple[str, str, str], dict[str, str]] = {}
-        updated = 0
+        table_updated = 0
+        cache_hits = 0
+        worker_fetched = 0
+        train_fetched = 0
+        remote_updated = 0
+        worker_error = ""
+        unmatched_codes: list[str] = []
+
+        worker_cfg = self.get_worker_config(include_secret=True)
+        worker_url = worker_cfg.get("worker_url", "")
+        worker_token = worker_cfg.get("worker_token", "")
+        proxy_url = worker_cfg.get("proxy_url", "")
+        enable_12306 = bool(worker_cfg.get("enable_12306", True))
+
+        # Stage 1: In-table self-healing & seed valid single-leg rows into global cache
+        seed_entries: list[dict[str, Any]] = []
         with self._connect(task_id) as conn:
             trips = [dict(r) for r in conn.execute("SELECT * FROM trips").fetchall()]
             for tr in trips:
@@ -1268,28 +1673,201 @@ class LogisticsStore:
                     continue
                 key = (tr["direction"], dt, no)
                 slot = templates.setdefault(key, {"trip_time": "", "route": ""})
-                if tr.get("trip_time") and not slot["trip_time"]:
-                    slot["trip_time"] = str(tr["trip_time"]).strip()
-                if (tr.get("route") or tr.get("terminal")) and not slot["route"]:
-                    slot["route"] = str(tr.get("route") or tr.get("terminal")).strip()
+                t_val = str(tr.get("trip_time") or "").strip()
+                r_val = str(tr.get("route") or tr.get("terminal") or "").strip()
+                if t_val and not slot["trip_time"]:
+                    slot["trip_time"] = t_val
+                if r_val and not slot["route"]:
+                    slot["route"] = r_val
+                codes = _split_transport_codes(no)
+                if len(codes) == 1 and t_val and r_val:
+                    seed_entries.append({
+                        "trip_date": dt,
+                        "transport_no": codes[0][1],
+                        "transport_type": codes[0][0],
+                        "trip_time": t_val,
+                        "route": r_val,
+                        "is_estimated": 0,
+                        "source": "table_template",
+                    })
 
             valid_templates = {k: v for k, v in templates.items() if v["trip_time"] or v["route"]}
             for tr in trips:
+                if tr.get("review_state") == "human_edited":
+                    continue
                 no = str(tr.get("transport_no") or "").strip().upper()
                 dt = str(tr.get("trip_date") or "").strip()
                 tpl = valid_templates.get((tr["direction"], dt, no))
                 if not tpl:
                     continue
-                new_time = str(tr.get("trip_time") or "").strip() or tpl["trip_time"]
-                new_route = str(tr.get("route") or tr.get("terminal") or "").strip() or tpl["route"]
-                if new_time != str(tr.get("trip_time") or "").strip() or new_route != str(tr.get("route") or "").strip():
+                cur_t = str(tr.get("trip_time") or "").strip()
+                cur_r = str(tr.get("route") or tr.get("terminal") or "").strip()
+                new_time = cur_t or tpl["trip_time"]
+                new_route = cur_r or tpl["route"]
+                if new_time != cur_t or new_route != cur_r:
                     new_eta = f"{dt} {new_time}".strip()
                     conn.execute(
                         "UPDATE trips SET trip_time = ?, route = ?, terminal = ?, eta = ?, updated_at = ? WHERE trip_id = ?",
                         (new_time, new_route, new_route, new_eta, now, tr["trip_id"]),
                     )
-                    updated += 1
-        return {"templates_found": len(valid_templates), "updated_count": updated}
+                    tr["trip_time"] = new_time
+                    tr["route"] = new_route
+                    tr["terminal"] = new_route
+                    table_updated += 1
+
+        if seed_entries:
+            self._upsert_schedule_cache(seed_entries)
+
+        # Stage 2: Collect remaining incomplete trips & check global SQLite cache
+        incomplete_rows: list[tuple[dict[str, Any], str, list[tuple[str, str]]]] = []
+        needed_keys: set[tuple[str, str]] = set()
+        key_kind: dict[tuple[str, str], str] = {}
+        for tr in trips:
+            if tr.get("review_state") == "human_edited":
+                continue
+            dt = str(tr.get("trip_date") or "").strip()
+            no = str(tr.get("transport_no") or "").strip()
+            cur_t = str(tr.get("trip_time") or "").strip()
+            cur_r = str(tr.get("route") or tr.get("terminal") or "").strip()
+            if not dt or not no or (cur_t and cur_r):
+                continue
+            legs = _split_transport_codes(no)
+            if not legs:
+                continue
+            incomplete_rows.append((tr, dt, legs))
+            for knd, cd in legs:
+                needed_keys.add((dt, cd))
+                key_kind[(dt, cd)] = knd
+
+        cache_map: dict[tuple[str, str], dict[str, Any]] = {} if nocache else self._get_schedule_cache_map(needed_keys)
+        cache_hits = len(cache_map)
+
+        # Stage 3: Remote lookup for cache misses (flights -> CF Worker, trains -> 12306)
+        missing_keys = [k for k in sorted(needed_keys) if k not in cache_map]
+        if fetch_remote and missing_keys:
+            flight_items = [{"date": dt, "code": cd} for (dt, cd) in missing_keys if key_kind.get((dt, cd)) == "flight"]
+            train_items = [(dt, cd) for (dt, cd) in missing_keys if key_kind.get((dt, cd)) == "train"]
+            fetched_entries: list[dict[str, Any]] = []
+
+            if flight_items and worker_url:
+                try:
+                    batch_res = _call_flight_worker_batch(
+                        worker_url,
+                        worker_token,
+                        flight_items,
+                        proxy_url=proxy_url,
+                        nocache=nocache,
+                    )
+                    for r in batch_res:
+                        if r.get("ok"):
+                            dt_r = str(r.get("date") or "").strip()
+                            cd_r = str(r.get("code") or "").strip().upper()
+                            dep_tm = str(r.get("dep_time") or "").strip()
+                            arr_tm = str(r.get("arr_time") or "").strip()
+                            dep_st = str(r.get("dep_station") or "").strip()
+                            arr_st = str(r.get("arr_station") or "").strip()
+                            entry = {
+                                "trip_date": dt_r,
+                                "transport_no": cd_r,
+                                "transport_type": "flight",
+                                "airline": str(r.get("airline") or ""),
+                                "dep_time": dep_tm,
+                                "arr_time": arr_tm,
+                                "dep_station": dep_st,
+                                "arr_station": arr_st,
+                                "trip_time": f"{dep_tm}-{arr_tm}" if dep_tm and arr_tm else dep_tm,
+                                "route": f"{dep_st}-{arr_st}" if dep_st and arr_st else (dep_st or arr_st),
+                                "is_estimated": 1 if r.get("is_estimated") else 0,
+                                "source": f"worker:{r.get('source') or 'flightstats'}",
+                            }
+                            fetched_entries.append(entry)
+                            cache_map[(dt_r, cd_r)] = entry
+                            worker_fetched += 1
+                except Exception as exc:
+                    worker_error = str(exc)
+
+            if train_items and enable_12306:
+                for dt_t, cd_t in train_items:
+                    r_t = _lookup_train_12306(cd_t, dt_t)
+                    if r_t and r_t.get("ok"):
+                        dep_tm = str(r_t.get("dep_time") or "").strip()
+                        arr_tm = str(r_t.get("arr_time") or "").strip()
+                        dep_st = str(r_t.get("dep_station") or "").strip()
+                        arr_st = str(r_t.get("arr_station") or "").strip()
+                        entry = {
+                            "trip_date": dt_t,
+                            "transport_no": cd_t,
+                            "transport_type": "train",
+                            "airline": "铁路12306",
+                            "dep_time": dep_tm,
+                            "arr_time": arr_tm,
+                            "dep_station": dep_st,
+                            "arr_station": arr_st,
+                            "trip_time": f"{dep_tm}-{arr_tm}" if dep_tm and arr_tm else dep_tm,
+                            "route": f"{dep_st}-{arr_st}" if dep_st and arr_st else (dep_st or arr_st),
+                            "is_estimated": 0,
+                            "source": "12306",
+                        }
+                        fetched_entries.append(entry)
+                        cache_map[(dt_t, cd_t)] = entry
+                        train_fetched += 1
+
+            if fetched_entries:
+                self._upsert_schedule_cache(fetched_entries)
+
+        for dt_k, cd_k in missing_keys:
+            if (dt_k, cd_k) not in cache_map:
+                unmatched_codes.append(f"{dt_k} {cd_k}")
+
+        # Stage 4: Fill resolved cache entries back into trips table
+        if incomplete_rows and cache_map:
+            with self._connect(task_id) as conn:
+                for tr, dt, legs in incomplete_rows:
+                    leg_times: list[str] = []
+                    leg_routes: list[str] = []
+                    any_hit = False
+                    any_est = False
+                    for _, cd in legs:
+                        info = cache_map.get((dt, cd))
+                        if info:
+                            any_hit = True
+                            if info.get("trip_time"):
+                                leg_times.append(str(info["trip_time"]))
+                            if info.get("route"):
+                                leg_routes.append(str(info["route"]))
+                            if info.get("is_estimated"):
+                                any_est = True
+                    if not any_hit:
+                        continue
+                    cur_t = str(tr.get("trip_time") or "").strip()
+                    cur_r = str(tr.get("route") or tr.get("terminal") or "").strip()
+                    new_time = cur_t or " / ".join(leg_times)
+                    new_route = cur_r or " / ".join(leg_routes)
+                    cur_rk = str(tr.get("remark") or "").strip()
+                    new_rk = cur_rk
+                    if any_est and "参考时刻" not in cur_rk:
+                        new_rk = f"{cur_rk} [参考时刻]".strip() if cur_rk else "[参考时刻]"
+                    if new_time != cur_t or new_route != cur_r or new_rk != cur_rk:
+                        new_eta = f"{dt} {new_time}".strip()
+                        new_ps = "clean" if (new_time and new_route) else str(tr.get("parse_status") or "clean")
+                        conn.execute(
+                            "UPDATE trips SET trip_time = ?, route = ?, terminal = ?, eta = ?, remark = ?, parse_status = ?, updated_at = ? WHERE trip_id = ?",
+                            (new_time, new_route, new_route, new_eta, new_rk, new_ps, now, tr["trip_id"]),
+                        )
+                        remote_updated += 1
+
+        return {
+            "templates_found": len(valid_templates),
+            "table_updated": table_updated,
+            "cache_hits": cache_hits,
+            "worker_fetched": worker_fetched,
+            "train_fetched": train_fetched,
+            "updated_count": table_updated + remote_updated,
+            "unmatched_codes": unmatched_codes[:20],
+            "worker_configured": bool(worker_url),
+            "worker_error": worker_error,
+            "cache_count": self.get_worker_config(include_secret=False)["cache_count"],
+        }
 
     def update_guest_attendance(
         self,
@@ -1990,6 +2568,7 @@ class LogisticsStore:
             "view": view,
             "colors": colors,
             "trip_column_map": trip_column_map,
+            "worker_config": self.get_worker_config(include_secret=False),
             "hotels_config": hotels_config,
             "room_undo_depth": room_undo_depth,
             "cancelled_occupied": cancelled_occupied,

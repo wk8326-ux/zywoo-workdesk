@@ -1642,18 +1642,103 @@ document.addEventListener('click', async (ev) => {
       break;
     }
 
+    case 'toggle-worker-config': {
+      const tid = target.getAttribute('data-id');
+      state.logisticsColMapOpen = false;
+      state.logisticsWorkerConfigOpen = !state.logisticsWorkerConfigOpen;
+      if (state.logisticsWorkerConfigOpen) {
+        const cfg = state.logisticsBoards?.[tid]?.worker_config || {};
+        state.logisticsWorkerDraft = {
+          worker_url: cfg.worker_url || '',
+          worker_token: '',
+          proxy_url: cfg.proxy_url ?? 'http://127.0.0.1:10808',
+          enable_12306: cfg.enable_12306 !== false,
+        };
+      }
+      render();
+      break;
+    }
+
+    case 'save-worker-config': {
+      const tid = target.getAttribute('data-id') || '';
+      const d = state.logisticsWorkerDraft || {};
+      const tokArg = String(d.worker_token || '').trim() ? String(d.worker_token).trim() : '__KEEP__';
+      try {
+        const res = await callAppTool('app_save_flight_worker_config', {
+          task_id: tid,
+          worker_url: String(d.worker_url || '').trim(),
+          worker_token: tokArg,
+          proxy_url: String(d.proxy_url || '').trim(),
+          enable_12306: Boolean(d.enable_12306),
+        });
+        const sc = res?.structuredContent;
+        if (sc?.logistics_board && tid) state.logisticsBoards[tid] = sc.logistics_board;
+        state.logisticsWorkerConfigOpen = false;
+        state.logisticsWorkerDraft = null;
+        showToast('航班 Worker 配置已保存到本机', 'check');
+        render();
+      } catch (err) {
+        showToast(err?.message || '保存 Worker 配置失败', 'alert');
+      }
+      break;
+    }
+
+    case 'test-worker-config': {
+      const d = state.logisticsWorkerDraft || {};
+      const tokArg = String(d.worker_token || '').trim() ? String(d.worker_token).trim() : '__KEEP__';
+      showToast('正在测试 Worker 连通性与密钥…', 'bell');
+      try {
+        const res = await callAppTool('app_test_flight_worker', {
+          worker_url: String(d.worker_url || '').trim(),
+          worker_token: tokArg,
+          proxy_url: String(d.proxy_url || '').trim(),
+        });
+        const h = res?.structuredContent?.health || {};
+        const tags = [
+          h.kv_bound ? 'KV 已绑定' : '未绑 KV',
+          h.auth_enabled ? (h.auth_verified ? '密钥校验通过' : '密钥未验') : '无密钥模式',
+        ];
+        showToast(`Worker 连接正常（${tags.join(' · ')}）`, 'check');
+      } catch (err) {
+        showToast(err?.message || 'Worker 测试失败', 'alert');
+      }
+      break;
+    }
+
     case 'apply-flight-templates': {
       const tid = target.getAttribute('data-id');
-      if (!tid) return;
+      if (!tid || state.logisticsApplyingTemplates) return;
+      state.logisticsApplyingTemplates = true;
+      render();
+      showToast('正在补齐航班与车次时刻（本地库 + Worker + 12306）…', 'bell');
       try {
-        const res = await callAppTool('app_apply_flight_templates', { task_id: tid });
+        const res = await callAppTool('app_apply_flight_templates', { task_id: tid, fetch_remote: true });
         const sc = res?.structuredContent;
         if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
         const r = sc?.template_result || {};
-        showToast(r.updated_count > 0 ? `已按 ${r.templates_found} 个航班模板自动补齐 ${r.updated_count} 条行程` : '暂无可按同航班补齐的空缺项', 'check');
-        render();
+        const detail = [
+          r.table_updated ? `表内 ${r.table_updated}` : '',
+          r.cache_hits ? `本地库 ${r.cache_hits}` : '',
+          r.worker_fetched ? `Worker ${r.worker_fetched}` : '',
+          r.train_fetched ? `12306 ${r.train_fetched}` : '',
+        ].filter(Boolean).join(' · ');
+        const missCnt = Array.isArray(r.unmatched_codes) ? r.unmatched_codes.length : 0;
+        if (r.worker_error) {
+          showToast(`已补齐 ${r.updated_count || 0} 条，但 Worker 请求异常：${r.worker_error}`, 'alert');
+        } else if (r.updated_count > 0) {
+          showToast(`已自动补齐 ${r.updated_count} 条行程${detail ? `（${detail}）` : ''}${missCnt > 0 ? ` · 未命中 ${missCnt} 个` : ''}`, 'check');
+        } else if (!r.worker_configured && missCnt > 0) {
+          showToast(`还有 ${missCnt} 个航班缺时刻，点旁边云朵图标配置你的 Worker 即可自动拉齐`, 'bell');
+        } else if (missCnt > 0) {
+          showToast(`未命中 ${missCnt} 个班次：${r.unmatched_codes.slice(0, 3).join('、')}`, 'bell');
+        } else {
+          showToast('当前所有已识别班次均已齐全，无需补齐', 'check');
+        }
       } catch (err) {
-        showToast(err?.message || '同航班补齐失败', 'alert');
+        showToast(err?.message || '自动补齐失败', 'alert');
+      } finally {
+        state.logisticsApplyingTemplates = false;
+        render();
       }
       break;
     }
@@ -3432,6 +3517,12 @@ window.addEventListener('focus', () => {
   document.addEventListener('input', (e) => {
     const el = e.target;
     if (!el || !el.matches) return;
+    if (el.matches('[data-worker-field]')) {
+      const field = el.getAttribute('data-worker-field');
+      if (!state.logisticsWorkerDraft) state.logisticsWorkerDraft = {};
+      state.logisticsWorkerDraft[field] = el.type === 'checkbox' ? el.checked : el.value;
+      return;
+    }
     if (el.matches('input[data-colmap-key]')) {
       const tid = el.getAttribute('data-id');
       const k = el.getAttribute('data-colmap-key');
@@ -3490,6 +3581,12 @@ window.addEventListener('focus', () => {
   document.addEventListener('change', async (e) => {
     const el = e.target;
     if (!el || !el.matches) return;
+    if (el.matches('[data-worker-field]')) {
+      const field = el.getAttribute('data-worker-field');
+      if (!state.logisticsWorkerDraft) state.logisticsWorkerDraft = {};
+      state.logisticsWorkerDraft[field] = el.type === 'checkbox' ? el.checked : el.value;
+      return;
+    }
     if (el.matches('select[data-lg-att-id]')) {
       const tid = el.getAttribute('data-lg-att-id');
       if (tid) { state.logisticsAttFilter[tid] = el.value || ''; state.logisticsPage[tid] = 1; render(); }

@@ -823,11 +823,57 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
             return _error_result(str(exc))
 
     @mcp.tool(name="app_apply_flight_templates", meta=APP_ONLY_META)
-    def app_apply_flight_templates(task_id: str) -> types.CallToolResult:
+    def app_apply_flight_templates(
+        task_id: str,
+        fetch_remote: bool = True,
+        nocache: bool = False,
+    ) -> types.CallToolResult:
         try:
-            res = storage.apply_logistics_flight_templates(task_id)
+            res = storage.apply_logistics_flight_templates(
+                task_id,
+                fetch_remote=fetch_remote,
+                nocache=nocache,
+            )
             board = storage.get_logistics_board(task_id)
             return _ok_result("applied", {"template_result": res, "logistics_board": board})
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_save_flight_worker_config", meta=APP_ONLY_META)
+    def app_save_flight_worker_config(
+        task_id: str = "",
+        worker_url: str = "",
+        worker_token: str = "__KEEP__",
+        proxy_url: str = "http://127.0.0.1:10808",
+        enable_12306: bool = True,
+    ) -> types.CallToolResult:
+        try:
+            cfg = storage.save_logistics_worker_config(
+                worker_url=worker_url,
+                worker_token=worker_token,
+                proxy_url=proxy_url,
+                enable_12306=enable_12306,
+            )
+            payload: dict[str, Any] = {"worker_config": cfg}
+            if task_id:
+                payload["logistics_board"] = storage.get_logistics_board(task_id)
+            return _ok_result("worker_config_saved", payload)
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_test_flight_worker", meta=APP_ONLY_META)
+    def app_test_flight_worker(
+        worker_url: str | None = None,
+        worker_token: str | None = None,
+        proxy_url: str | None = None,
+    ) -> types.CallToolResult:
+        try:
+            health = storage.test_logistics_worker(
+                worker_url=worker_url,
+                worker_token=worker_token,
+                proxy_url=proxy_url,
+            )
+            return _ok_result("worker_ok", {"health": health})
         except Exception as exc:
             return _error_result(str(exc))
 
