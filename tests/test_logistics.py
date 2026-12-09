@@ -539,7 +539,7 @@ class LogisticsEngineTests(unittest.TestCase):
         self.assertFalse(full_cfg["enable_12306"])
 
         calls: list[list[dict[str, str]]] = []
-        def _fake_batch(url, token, items, proxy_url="", nocache=False):
+        def _fake_batch(url, token, items, proxy_url="", nocache=False, insecure_ssl=True):
             calls.append(items)
             out = []
             for it in items:
@@ -572,6 +572,49 @@ class LogisticsEngineTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)  # Still only 1 remote call total!
         self.assertGreaterEqual(res2["cache_hits"], 1)
         self.assertEqual(res2["updated_count"], 1)
+
+
+
+    def test_v119_rough_assign_twin_king_suite_order_and_batch_lock(self) -> None:
+        store = self.storage.logistics
+        tid = "task_v119"
+        guests = [
+            {"guest_id": f"m{i}", "name": f"男客{i}", "dept": "一部", "gender": "男", "is_staff": 0}
+            for i in range(1, 6)
+        ]
+        store.upsert_items(tid, "guests", guests, actor="human")
+        store.save_hotels_config(
+            tid,
+            [{
+                "id": "h1",
+                "name": "测试酒店1",
+                "nights": 1,
+                "roomTypes": [
+                    {"id": "rt_suite", "name": "套房", "cap": 1, "count": 1, "unit_price": 880, "order": 1},
+                    {"id": "rt_king", "name": "大床房", "cap": 1, "count": 2, "unit_price": 420, "order": 2},
+                    {"id": "rt_twin", "name": "标间", "cap": 2, "count": 2, "unit_price": 380, "order": 3},
+                ],
+            }],
+            sync_rooms=True,
+        )
+        res = store.room_action(tid, "rough_assign", {"hotel_id": "h1"})
+        self.assertEqual(res["placed"], 5)
+        board = store.get_board(tid)
+        by_type = {}
+        for rm in board["rooms"]:
+            by_type.setdefault(rm["room_type"], []).append(len(rm["slots"]))
+        self.assertEqual(by_type["标间"], [2, 2])
+        self.assertEqual(sorted(by_type["大床房"]), [0, 1])
+        self.assertEqual(by_type["套房"], [0])
+
+        king_ids = [rm["room_id"] for rm in board["rooms"] if rm["room_type"] == "大床房"]
+        bres = store.room_action(tid, "batch_set_lock", {"room_ids": king_ids, "locked": True})
+        self.assertEqual(bres["updated"], 2)
+        b2 = store.get_board(tid)
+        self.assertTrue(all(rm["locked"] for rm in b2["rooms"] if rm["room_type"] == "大床房"))
+        store.room_action(tid, "undo", {})
+        b3 = store.get_board(tid)
+        self.assertTrue(all(not rm["locked"] for rm in b3["rooms"] if rm["room_type"] == "大床房"))
 
 
 if __name__ == "__main__":

@@ -846,6 +846,7 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
         worker_token: str = "__KEEP__",
         proxy_url: str = "http://127.0.0.1:10808",
         enable_12306: bool = True,
+        insecure_ssl: bool = True,
     ) -> types.CallToolResult:
         try:
             cfg = storage.save_logistics_worker_config(
@@ -853,6 +854,7 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
                 worker_token=worker_token,
                 proxy_url=proxy_url,
                 enable_12306=enable_12306,
+                insecure_ssl=insecure_ssl,
             )
             payload: dict[str, Any] = {"worker_config": cfg}
             if task_id:
@@ -866,12 +868,14 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
         worker_url: str | None = None,
         worker_token: str | None = None,
         proxy_url: str | None = None,
+        insecure_ssl: bool | None = None,
     ) -> types.CallToolResult:
         try:
             health = storage.test_logistics_worker(
                 worker_url=worker_url,
                 worker_token=worker_token,
                 proxy_url=proxy_url,
+                insecure_ssl=insecure_ssl,
             )
             return _ok_result("worker_ok", {"health": health})
         except Exception as exc:

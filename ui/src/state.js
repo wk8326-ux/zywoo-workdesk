@@ -94,6 +94,8 @@ export const state = {
   roomActiveHotelByTask: {},
   roomPoolCollapsedByTask: {},
   roomSelectedByTask: {},
+  roomSelectedIdsByTask: {},
+  roomLastClickedByTask: {},
   roomSearchByTask: {},
   roomSexFilterByTask: {},
   roomDeptFilterByTask: {},

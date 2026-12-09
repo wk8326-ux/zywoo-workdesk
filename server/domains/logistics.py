@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import os
 import sqlite3
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -322,24 +323,37 @@ def _split_transport_codes(raw_no: str) -> list[tuple[str, str]]:
     return out
 
 
-def _build_urllib_opener(proxy_url: str = "") -> urllib.request.OpenerDirector:
+def _make_ssl_context(insecure_ssl: bool = False) -> ssl.SSLContext:
+    if insecure_ssl:
+        return ssl._create_unverified_context()
+    try:
+        import certifi  # type: ignore
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
+def _build_urllib_opener(proxy_url: str = "", *, insecure_ssl: bool = False) -> urllib.request.OpenerDirector:
+    handlers: list[Any] = []
     px = str(proxy_url or "").strip()
     if not px:
         px = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or ""
     if px:
-        return urllib.request.build_opener(urllib.request.ProxyHandler({"http": px, "https": px}))
-    return urllib.request.build_opener()
+        handlers.append(urllib.request.ProxyHandler({"http": px, "https": px}))
+    handlers.append(urllib.request.HTTPSHandler(context=_make_ssl_context(insecure_ssl)))
+    return urllib.request.build_opener(*handlers)
 
 
 def _call_flight_worker_health(
     worker_url: str,
     worker_token: str = "",
     proxy_url: str = "",
+    insecure_ssl: bool = True,
 ) -> dict[str, Any]:
     base = str(worker_url or "").strip().rstrip("/")
     if not base:
         raise ValueError("请先填写 Cloudflare Worker 地址")
-    opener = _build_urllib_opener(proxy_url)
+    opener = _build_urllib_opener(proxy_url, insecure_ssl=insecure_ssl)
     headers = {"User-Agent": "zywoo-workdesk/1.1.8"}
     tok = str(worker_token or "").strip()
     if tok:
@@ -376,11 +390,12 @@ def _call_flight_worker_batch(
     items: list[dict[str, str]],
     proxy_url: str = "",
     nocache: bool = False,
+    insecure_ssl: bool = True,
 ) -> list[dict[str, Any]]:
     base = str(worker_url or "").strip().rstrip("/")
     if not base or not items:
         return []
-    opener = _build_urllib_opener(proxy_url)
+    opener = _build_urllib_opener(proxy_url, insecure_ssl=insecure_ssl)
     headers = {
         "User-Agent": "zywoo-workdesk/1.1.8",
         "Content-Type": "application/json",
@@ -562,12 +577,14 @@ class LogisticsStore:
         if proxy is None:
             proxy = "http://127.0.0.1:10808"
         enable_12306 = str(rows.get("enable_12306", "1")) != "0"
+        insecure_ssl = str(rows.get("insecure_ssl", "1")) != "0"
         cfg: dict[str, Any] = {
             "worker_url": url,
             "has_token": bool(tok),
             "configured": bool(url),
             "proxy_url": str(proxy).strip(),
             "enable_12306": enable_12306,
+            "insecure_ssl": insecure_ssl,
             "cache_count": int(cache_cnt or 0),
         }
         if include_secret:
@@ -580,6 +597,7 @@ class LogisticsStore:
         worker_token: str = "__KEEP__",
         proxy_url: str = "http://127.0.0.1:10808",
         enable_12306: bool = True,
+        insecure_ssl: bool = True,
     ) -> dict[str, Any]:
         clean_url = str(worker_url or "").strip().rstrip("/")
         clean_proxy = str(proxy_url or "").strip()
@@ -601,6 +619,10 @@ class LogisticsStore:
                 "INSERT INTO worker_settings(key, value) VALUES('enable_12306', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 ("1" if enable_12306 else "0",),
             )
+            conn.execute(
+                "INSERT INTO worker_settings(key, value) VALUES('insecure_ssl', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                ("1" if insecure_ssl else "0",),
+            )
         return self.get_worker_config(include_secret=False)
 
     def test_worker_connection(
@@ -608,6 +630,7 @@ class LogisticsStore:
         worker_url: str | None = None,
         worker_token: str | None = None,
         proxy_url: str | None = None,
+        insecure_ssl: bool | None = None,
     ) -> dict[str, Any]:
         saved = self.get_worker_config(include_secret=True)
         u = str(worker_url if worker_url is not None else saved["worker_url"]).strip()
@@ -616,7 +639,8 @@ class LogisticsStore:
         else:
             tok = str(worker_token).strip()
         px = str(proxy_url if proxy_url is not None else saved["proxy_url"]).strip()
-        return _call_flight_worker_health(u, tok, px)
+        insec = bool(saved.get("insecure_ssl", True)) if insecure_ssl is None else bool(insecure_ssl)
+        return _call_flight_worker_health(u, tok, px, insecure_ssl=insec)
 
     def _upsert_schedule_cache(self, entries: list[dict[str, Any]]) -> int:
         if not entries:
@@ -1661,6 +1685,7 @@ class LogisticsStore:
         worker_token = worker_cfg.get("worker_token", "")
         proxy_url = worker_cfg.get("proxy_url", "")
         enable_12306 = bool(worker_cfg.get("enable_12306", True))
+        insecure_ssl = bool(worker_cfg.get("insecure_ssl", True))
 
         # Stage 1: In-table self-healing & seed valid single-leg rows into global cache
         seed_entries: list[dict[str, Any]] = []
@@ -1757,6 +1782,7 @@ class LogisticsStore:
                         flight_items,
                         proxy_url=proxy_url,
                         nocache=nocache,
+                        insecure_ssl=insecure_ssl,
                     )
                     for r in batch_res:
                         if r.get("ok"):
@@ -2148,7 +2174,7 @@ class LogisticsStore:
             if act in (
                 "place_guest", "remove_slot", "remove_guest_from_all", "add_placeholder",
                 "extra_bed", "reduce_bed", "toggle_lock", "toggle_checkin",
-                "delete_room", "add_room", "clear_unlocked", "rough_assign",
+                "delete_room", "add_room", "clear_unlocked", "rough_assign", "batch_set_lock", "batch_checkin", "batch_delete",
             ):
                 _push_undo_snapshot(conn)
 
@@ -2206,6 +2232,32 @@ class LogisticsStore:
                             (json.dumps(filtered, ensure_ascii=False), now, other["room_id"]),
                         )
                 return {"status": "returned_to_pool"}
+
+            if act == "batch_set_lock":
+                rids = [str(x).strip() for x in (data.get("room_ids") or []) if str(x).strip()]
+                lock_val = 1 if data.get("locked", True) else 0
+                updated = 0
+                for rid_item in rids:
+                    cur = conn.execute("UPDATE rooms SET locked = ?, updated_at = ? WHERE room_id = ?", (lock_val, now, rid_item))
+                    updated += cur.rowcount
+                return {"status": "ok", "updated": updated, "locked": bool(lock_val)}
+
+            if act == "batch_checkin":
+                rids = [str(x).strip() for x in (data.get("room_ids") or []) if str(x).strip()]
+                ci_val = 1 if data.get("checked_in", True) else 0
+                updated = 0
+                for rid_item in rids:
+                    cur = conn.execute("UPDATE rooms SET checked_in = ?, updated_at = ? WHERE room_id = ?", (ci_val, now, rid_item))
+                    updated += cur.rowcount
+                return {"status": "ok", "updated": updated, "checked_in": bool(ci_val)}
+
+            if act == "batch_delete":
+                rids = [str(x).strip() for x in (data.get("room_ids") or []) if str(x).strip()]
+                deleted = 0
+                for rid_item in rids:
+                    cur = conn.execute("DELETE FROM rooms WHERE room_id = ?", (rid_item,))
+                    deleted += cur.rowcount
+                return {"status": "ok", "deleted": deleted}
 
             if act == "toggle_lock":
                 rid = str(data.get("room_id") or "").strip()
@@ -2427,10 +2479,19 @@ class LogisticsStore:
                 females = [g for g in remaining if g.get("gender") != "男"]
                 all_groups = _build_gender_groups(males) + _build_gender_groups(females)
 
-                empty_twins = [rm for rm in target_rooms if len(rm_slots[rm["room_id"]]) == 0 and int(rm["capacity"]) >= 2]
-                empty_singles = [rm for rm in target_rooms if len(rm_slots[rm["room_id"]]) == 0 and int(rm["capacity"]) == 1]
+                def _single_room_priority(rm: dict[str, Any]) -> tuple[int, float, str]:
+                    rt = str(rm.get("room_type") or "")
+                    is_suite = 1 if ("套" in rt or "suite" in rt.lower() or "总统" in rt or "行政" in rt) else 0
+                    price = float(rm.get("unit_price") or 0)
+                    return (is_suite, price if price > 0 else 999999.0, str(rm.get("room_no") or rm.get("room_id") or ""))
 
-                # Place pairs first into twin rooms (fallback to two single rooms if twins exhausted)
+                empty_twins = [rm for rm in target_rooms if len(rm_slots[rm["room_id"]]) == 0 and int(rm["capacity"]) >= 2]
+                empty_singles = sorted(
+                    [rm for rm in target_rooms if len(rm_slots[rm["room_id"]]) == 0 and int(rm["capacity"]) == 1],
+                    key=_single_room_priority,
+                )
+
+                # Strict filling order: 标间 (cap>=2) first -> 大床房 (non-suite cap==1) -> 套房 (suite cap==1)
                 pair_groups = [g for g in all_groups if len(g) == 2]
                 single_groups = [g for g in all_groups if len(g) == 1]
 
@@ -2447,9 +2508,9 @@ class LogisticsStore:
                                 rm_slots[rm["room_id"]].append({"type": "guest", "guest_id": g["guest_id"]})
                                 placed += 1
 
-                # Place final singles (at most 1 male + 1 female): prefer single rooms first, then twin rooms
+                # Leftover singles also fill remaining 标间 first before touching 大床房 / 套房
                 for grp in single_groups:
-                    rm = empty_singles.pop(0) if empty_singles else (empty_twins.pop(0) if empty_twins else None)
+                    rm = empty_twins.pop(0) if empty_twins else (empty_singles.pop(0) if empty_singles else None)
                     if rm:
                         rm_slots[rm["room_id"]].append({"type": "guest", "guest_id": grp[0]["guest_id"]})
                         placed += 1

@@ -1653,6 +1653,7 @@ document.addEventListener('click', async (ev) => {
           worker_token: '',
           proxy_url: cfg.proxy_url ?? 'http://127.0.0.1:10808',
           enable_12306: cfg.enable_12306 !== false,
+          insecure_ssl: cfg.insecure_ssl !== false,
         };
       }
       render();
@@ -1670,6 +1671,7 @@ document.addEventListener('click', async (ev) => {
           worker_token: tokArg,
           proxy_url: String(d.proxy_url || '').trim(),
           enable_12306: Boolean(d.enable_12306),
+          insecure_ssl: d.insecure_ssl !== false,
         });
         const sc = res?.structuredContent;
         if (sc?.logistics_board && tid) state.logisticsBoards[tid] = sc.logistics_board;
@@ -1692,6 +1694,7 @@ document.addEventListener('click', async (ev) => {
           worker_url: String(d.worker_url || '').trim(),
           worker_token: tokArg,
           proxy_url: String(d.proxy_url || '').trim(),
+          insecure_ssl: d.insecure_ssl !== false,
         });
         const h = res?.structuredContent?.health || {};
         const tags = [
@@ -1825,7 +1828,63 @@ document.addEventListener('click', async (ev) => {
 
     case 'rm2-clear-sel': {
       const tid = target.getAttribute('data-id');
-      if (tid) { state.roomSelectedByTask[tid] = ''; render(); }
+      if (tid) {
+        state.roomSelectedByTask[tid] = '';
+        state.roomSelectedIdsByTask[tid] = [];
+        render();
+      }
+      break;
+    }
+
+    case 'rm2-batch-op': {
+      const tid = target.getAttribute('data-id');
+      const op = target.getAttribute('data-op');
+      const val = target.getAttribute('data-val');
+      const rids = Array.isArray(state.roomSelectedIdsByTask?.[tid]) ? state.roomSelectedIdsByTask[tid] : [];
+      if (!tid || !op || !rids.length) return;
+      const payload = { room_ids: rids };
+      if (op === 'batch_set_lock') payload.locked = val === '1';
+      if (op === 'batch_checkin') payload.checked_in = val === '1';
+      try {
+        const res = await callAppTool('app_logistics_room_action', { task_id: tid, action: op, payload });
+        const sc = res?.structuredContent;
+        if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
+        if (op === 'batch_delete') {
+          state.roomSelectedByTask[tid] = '';
+          state.roomSelectedIdsByTask[tid] = [];
+        }
+        const tipMap = {
+          batch_set_lock: payload.locked ? `已批量锁定 ${rids.length} 间房` : `已批量解锁 ${rids.length} 间房`,
+          batch_checkin: `已批量确认入住 ${rids.length} 间房`,
+          batch_delete: `已批量删除 ${rids.length} 间房`,
+        };
+        showToast(tipMap[op] || '批量操作完成', 'check');
+        render();
+      } catch (err) {
+        showToast(err?.message || '批量操作失败', 'alert');
+      }
+      break;
+    }
+
+    case 'rm2-batch-lock-type': {
+      const tid = target.getAttribute('data-id');
+      const rids = (target.getAttribute('data-rids') || '').split(',').map((s) => s.trim()).filter(Boolean);
+      const lockNext = target.getAttribute('data-val') === '1';
+      const rtName = target.getAttribute('data-rtname') || '该房型';
+      if (!tid || !rids.length) return;
+      try {
+        const res = await callAppTool('app_logistics_room_action', {
+          task_id: tid,
+          action: 'batch_set_lock',
+          payload: { room_ids: rids, locked: lockNext },
+        });
+        const sc = res?.structuredContent;
+        if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
+        showToast(lockNext ? `已一键锁定全部${rtName}（${rids.length} 间）` : `已一键解锁全部${rtName}（${rids.length} 间）`, 'check');
+        render();
+      } catch (err) {
+        showToast(err?.message || '房型批量加锁失败', 'alert');
+      }
       break;
     }
 
@@ -3508,7 +3567,32 @@ window.addEventListener('focus', () => {
       const tid = card.getAttribute('data-task-id');
       const rid = card.getAttribute('data-rm2-room-card');
       if (tid && rid) {
-        state.roomSelectedByTask[tid] = state.roomSelectedByTask[tid] === rid ? '' : rid;
+        const cur = Array.isArray(state.roomSelectedIdsByTask[tid]) ? [...state.roomSelectedIdsByTask[tid]] : (state.roomSelectedByTask[tid] ? [state.roomSelectedByTask[tid]] : []);
+        if (e.shiftKey && state.roomLastClickedByTask[tid]) {
+          const allCards = Array.from(document.querySelectorAll(`[data-rm2-room-card][data-task-id="${tid}"]`)).map((el) => el.getAttribute('data-rm2-room-card'));
+          const i1 = allCards.indexOf(state.roomLastClickedByTask[tid]);
+          const i2 = allCards.indexOf(rid);
+          if (i1 >= 0 && i2 >= 0) {
+            const lo = Math.min(i1, i2);
+            const hi = Math.max(i1, i2);
+            const range = allCards.slice(lo, hi + 1);
+            const merged = e.ctrlKey || e.metaKey ? Array.from(new Set([...cur, ...range])) : range;
+            state.roomSelectedIdsByTask[tid] = merged;
+            state.roomSelectedByTask[tid] = merged.length === 1 ? merged[0] : '';
+          }
+        } else if (e.ctrlKey || e.metaKey) {
+          const idx = cur.indexOf(rid);
+          if (idx >= 0) cur.splice(idx, 1);
+          else cur.push(rid);
+          state.roomSelectedIdsByTask[tid] = cur;
+          state.roomSelectedByTask[tid] = cur.length === 1 ? cur[0] : '';
+          state.roomLastClickedByTask[tid] = rid;
+        } else {
+          const sameSole = cur.length === 1 && cur[0] === rid;
+          state.roomSelectedIdsByTask[tid] = sameSole ? [] : [rid];
+          state.roomSelectedByTask[tid] = sameSole ? '' : rid;
+          state.roomLastClickedByTask[tid] = sameSole ? '' : rid;
+        }
         render();
       }
     }

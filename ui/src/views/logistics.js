@@ -8,6 +8,10 @@ const ICON_CHECK_SM = `<svg width="12" height="12" viewBox="0 0 24 24" fill="non
 const ICON_UNDO = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>`;
 const ICON_CALC = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="2" width="16" height="20" rx="2"/><line x1="8" y1="6" x2="16" y2="6"/><line x1="8" y1="10" x2="8.01" y2="10"/><line x1="12" y1="10" x2="12.01" y2="10"/><line x1="16" y1="10" x2="16.01" y2="10"/><line x1="8" y1="14" x2="8.01" y2="14"/><line x1="12" y1="14" x2="12.01" y2="14"/><line x1="16" y1="14" x2="16.01" y2="14"/><line x1="8" y1="18" x2="16" y2="18"/></svg>`;
 const ICON_CLOUD = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>`;
+const ICON_PH = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M5 20a7 7 0 0 1 14 0"/><line x1="18" y1="5" x2="22" y2="5"/></svg>`;
+const ICON_BED_PLUS = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 17v-5a2 2 0 0 1 2-2h11a3 3 0 0 1 3 3v4"/><path d="M2 14h16"/><path d="M2 17v2M18 17v2"/><path d="M19 4v6M16 7h6"/></svg>`;
+const ICON_BED_MINUS = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 17v-5a2 2 0 0 1 2-2h11a3 3 0 0 1 3 3v4"/><path d="M2 14h16"/><path d="M2 17v2M18 17v2"/><path d="M16 7h6"/></svg>`;
+const ICON_CLOSE_SM = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>`;
 const ICON_CLEAR = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>`;
 
 const DEFAULT_COLORS = {
@@ -303,7 +307,13 @@ function renderRoomsV2(project, board, guestMap) {
     else stLocked += 1;
   }
 
-  const selectedRoom = hotelRooms.find((r) => r.room_id === selectedRoomId) || null;
+  const rawSelIds = Array.isArray(state.roomSelectedIdsByTask?.[project.id]) && state.roomSelectedIdsByTask[project.id].length
+    ? state.roomSelectedIdsByTask[project.id]
+    : (selectedRoomId ? [selectedRoomId] : []);
+  const hotelRoomIdSet = new Set(hotelRooms.map((r) => r.room_id));
+  const selectedIds = rawSelIds.filter((id) => hotelRoomIdSet.has(id));
+  const selectedIdSet = new Set(selectedIds);
+  const selectedRoom = selectedIds.length === 1 ? (hotelRooms.find((r) => r.room_id === selectedIds[0]) || null) : null;
 
   const undoDepth = Number(board.room_undo_depth || 0);
   const rmExportOpen = Boolean(state.logisticsExportMenuOpen);
@@ -415,21 +425,35 @@ function renderRoomsV2(project, board, guestMap) {
     `;
   }
 
-  const contextBarHtml = selectedRoom ? `
+  const contextBarHtml = selectedIds.length > 1 ? `
+    <div class="rm2-context-bar is-selected">
+      <div class="rm2-stats tabular">
+        <span>已多选 <strong>${selectedIds.length}</strong> 间</span>
+        <span class="meta-caption">Shift 连选 · Ctrl 多选</span>
+      </div>
+      <div class="rm2-sel-actions">
+        <button type="button" class="lg-ico-step" data-action="rm2-batch-op" data-id="${esc(project.id)}" data-op="batch_set_lock" data-val="1" data-tip="批量锁定选中房间（粗排跳过）">${ICON_LOCK_CLOSED}</button>
+        <button type="button" class="lg-ico-step" data-action="rm2-batch-op" data-id="${esc(project.id)}" data-op="batch_set_lock" data-val="0" data-tip="批量解锁选中房间">${ICON_LOCK_OPEN}</button>
+        <button type="button" class="lg-ico-step" data-action="rm2-batch-op" data-id="${esc(project.id)}" data-op="batch_checkin" data-val="1" data-tip="批量确认实际入住">${ICON_CHECK_SM}</button>
+        <button type="button" class="lg-ico-step is-danger" data-action="rm2-batch-op" data-id="${esc(project.id)}" data-op="batch_delete" data-tip="批量删除选中的 ${selectedIds.length} 间房">${ICON_CLEAR}</button>
+        <button type="button" class="lg-ico-step" data-action="rm2-clear-sel" data-id="${esc(project.id)}" data-tip="取消选中">${ICON_CLOSE_SM}</button>
+      </div>
+    </div>
+  ` : selectedRoom ? `
     <div class="rm2-context-bar is-selected">
       <div class="rm2-stats tabular">
         <span>已选中 <strong>${esc(selectedRoom.room_no || selectedRoom.room_id)}</strong></span>
-        <span>${esc(selectedRoom.room_type)} · 核定 ${selectedRoom.capacity}人${Number(selectedRoom.extra_cap || 0) > 0 ? `（加床 +${selectedRoom.extra_cap}）` : ''}</span>
-        <span>${selectedRoom.checked_in ? '已确认入住' : '未确认入住'}</span>
+        <span>${esc(selectedRoom.room_type)} · 核定 ${selectedRoom.capacity}人${Number(selectedRoom.extra_cap || 0) > 0 ? `（+${selectedRoom.extra_cap}）` : ''}</span>
+        <span>${selectedRoom.checked_in ? '已入住' : '未入住'}</span>
       </div>
       <div class="rm2-sel-actions">
-        <button type="button" class="btn-secondary btn-xs" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="add_placeholder" data-rid="${esc(selectedRoom.room_id)}">设为单住占位</button>
-        <button type="button" class="btn-secondary btn-xs" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="extra_bed" data-rid="${esc(selectedRoom.room_id)}">增加床位 (+1)</button>
-        ${Number(selectedRoom.extra_cap || 0) > 0 ? `<button type="button" class="btn-secondary btn-xs" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="reduce_bed" data-rid="${esc(selectedRoom.room_id)}">减少床位 (-1)</button>` : ''}
-        <button type="button" class="btn-secondary btn-xs" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="toggle_checkin" data-rid="${esc(selectedRoom.room_id)}">${selectedRoom.checked_in ? '取消入住确认' : '确认入住'}</button>
-        <button type="button" class="btn-secondary btn-xs" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="toggle_lock" data-rid="${esc(selectedRoom.room_id)}">${selectedRoom.locked ? '解锁房间' : '锁定房间'}</button>
-        <button type="button" class="btn-ghost-danger btn-xs" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="delete_room" data-rid="${esc(selectedRoom.room_id)}">删除房间</button>
-        <button type="button" class="btn-ghost-xs" data-action="rm2-clear-sel" data-id="${esc(project.id)}">取消选中</button>
+        <button type="button" class="lg-ico-step" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="add_placeholder" data-rid="${esc(selectedRoom.room_id)}" data-tip="设为单住占位">${ICON_PH}</button>
+        <button type="button" class="lg-ico-step" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="extra_bed" data-rid="${esc(selectedRoom.room_id)}" data-tip="增加床位 (+1)">${ICON_BED_PLUS}</button>
+        ${Number(selectedRoom.extra_cap || 0) > 0 ? `<button type="button" class="lg-ico-step" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="reduce_bed" data-rid="${esc(selectedRoom.room_id)}" data-tip="减少床位 (-1)">${ICON_BED_MINUS}</button>` : ''}
+        <button type="button" class="lg-ico-step ${selectedRoom.checked_in ? 'is-ok' : ''}" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="toggle_checkin" data-rid="${esc(selectedRoom.room_id)}" data-tip="${selectedRoom.checked_in ? '取消入住确认' : '确认实际入住'}">${ICON_CHECK_SM}</button>
+        <button type="button" class="lg-ico-step ${selectedRoom.locked ? 'is-active' : ''}" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="toggle_lock" data-rid="${esc(selectedRoom.room_id)}" data-tip="${selectedRoom.locked ? '解锁房间' : '锁定房间（粗排跳过）'}">${selectedRoom.locked ? ICON_LOCK_CLOSED : ICON_LOCK_OPEN}</button>
+        <button type="button" class="lg-ico-step is-danger" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="delete_room" data-rid="${esc(selectedRoom.room_id)}" data-tip="删除此房间">${ICON_CLEAR}</button>
+        <button type="button" class="lg-ico-step" data-action="rm2-clear-sel" data-id="${esc(project.id)}" data-tip="取消选中">${ICON_CLOSE_SM}</button>
       </div>
     </div>
   ` : `
@@ -628,7 +652,14 @@ function renderRoomsV2(project, board, guestMap) {
                   <span>${esc(rt.name)}</span>
                   <span class="meta-caption tabular">${rt.cap}人/间 · ${rtRooms.length}间 · 已住 ${rtGuests}人/${rtCap}床${rtPh > 0 ? ` · 占位 ${rtPh}` : ''}${Number(rt.unit_price || 0) > 0 ? ` · ¥${rt.unit_price}/晚` : ''}</span>
                 </div>
-                <button type="button" class="btn-ghost-xs" data-action="rm2-add-one-room" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-hname="${esc(activeHotel.name)}" data-rtid="${esc(rt.id)}" data-rtname="${esc(rt.name)}" data-cap="${rt.cap}" data-price="${rt.unit_price || 0}">+ 新增房间</button>
+                <div class="rm2-band-actions">
+                  ${rtRooms.length > 0 ? (() => {
+                    const allLocked = rtRooms.every((r) => Boolean(r.locked));
+                    const ridsStr = rtRooms.map((r) => r.room_id).join(',');
+                    return `<button type="button" class="rm2-ico-btn ${allLocked ? 'is-locked' : ''}" data-action="rm2-batch-lock-type" data-id="${esc(project.id)}" data-rids="${esc(ridsStr)}" data-val="${allLocked ? '0' : '1'}" data-rtname="${esc(rt.name)}" data-tip="${allLocked ? `一键解锁全部${rt.name}` : `一键锁定全部${rt.name}（粗排跳过）`}">${allLocked ? ICON_LOCK_CLOSED : ICON_LOCK_OPEN}</button>`;
+                  })() : ''}
+                  <button type="button" class="btn-ghost-xs" data-action="rm2-add-one-room" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-hname="${esc(activeHotel.name)}" data-rtid="${esc(rt.id)}" data-rtname="${esc(rt.name)}" data-cap="${rt.cap}" data-price="${rt.unit_price || 0}">+ 新增房间</button>
+                </div>
               </div>
               <div class="rm2-grid">
                 ${rtRooms.map((rm) => {
@@ -637,7 +668,7 @@ function renderRoomsV2(project, board, guestMap) {
                   const emptySlots = Math.max(0, maxCap - slots.length);
                   const vState = getRoomVisualState(rm, guestMap);
                   const isDense = maxCap > 2 || slots.length > 2;
-                  const isSel = selectedRoomId === rm.room_id;
+                  const isSel = selectedIdSet.has(rm.room_id);
                   const isCheckedIn = Boolean(rm.checked_in);
                   const isLocked = Boolean(rm.locked);
                   return `
@@ -839,6 +870,7 @@ export function renderLogisticsSubView(project, activeTab) {
       worker_token: '',
       proxy_url: workerCfg.proxy_url ?? 'http://127.0.0.1:10808',
       enable_12306: workerCfg.enable_12306 !== false,
+      insecure_ssl: workerCfg.insecure_ssl !== false,
     };
     const tripsToolbarHtml = `
       <div class="lg-toolbar">
@@ -896,6 +928,10 @@ export function renderLogisticsSubView(project, activeTab) {
                   <label class="lg-worker-check">
                     <input type="checkbox" data-worker-field="enable_12306" ${workerDraft.enable_12306 ? 'checked' : ''} />
                     <span>同时启用 12306 本地直连补齐高铁/动车</span>
+                  </label>
+                  <label class="lg-worker-check">
+                    <input type="checkbox" data-worker-field="insecure_ssl" ${workerDraft.insecure_ssl ? 'checked' : ''} />
+                    <span>兼容本机代理（跳过 SSL 证书校验）</span>
                   </label>
                 </div>
                 <div class="lg-colmap-foot">
