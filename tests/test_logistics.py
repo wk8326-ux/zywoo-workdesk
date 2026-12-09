@@ -760,5 +760,33 @@ class LogisticsEngineTests(unittest.TestCase):
         self.assertEqual(tmap["t3"]["trip_time"], "08:20-10:30 / 待查")
         self.assertEqual(tmap["t3"]["route"], "上海浦东-哈尔滨太平 / 待查")
 
+
+    def test_v1112_sync_guests_staff_col_not_hijacked_by_id_card(self) -> None:
+        # 身份证号 appears BEFORE 人员类别 — previously "身份" substring hijacked 身份证号 and wiped all staff to is_staff=0!
+        master_staff = self.ws / "主表含身份证与人员类别.xlsx"
+        _write_minimal_xlsx(
+            master_staff,
+            [
+                ["姓名", "部门", "性别", "身份证号", "手机号", "人员类别"],
+                ["刘磊", "公益一部三局", "女", "110101199001011111", "13800001111", "工作人员"],
+                ["杨兰芳", "公益一部一局", "女", "110101199001012222", "13800002222", "领队"],
+                ["何军琴", "公益一部三局", "女", "110101199001013333", "13800003333", "客户"],
+                ["吴侠", "公益一部二局", "女", "110101199001014444", "13800004444", "嘉宾"],
+            ],
+        )
+        t = self.storage.create_task(title="黑河身份区分v1112", workspace_dir=str(self.ws))
+        tid = t["id"]
+        self.storage.update_task_meta(tid, master_file=str(master_staff))
+        self.storage.sync_logistics_guests(tid)
+        # Re-sync a second time to verify UPDATE path also preserves is_staff=1 accurately
+        self.storage.sync_logistics_guests(tid)
+
+        board = self.storage.get_logistics_board(tid)
+        by_name = {g["name"]: g for g in board["guests"]}
+        self.assertEqual(by_name["刘磊"]["is_staff"], 1)
+        self.assertEqual(by_name["杨兰芳"]["is_staff"], 1)
+        self.assertEqual(by_name["何军琴"]["is_staff"], 0)
+        self.assertEqual(by_name["吴侠"]["is_staff"], 0)
+
 if __name__ == "__main__":
     unittest.main()

@@ -172,5 +172,62 @@ class WorkdeskCoreTests(unittest.TestCase):
         t2 = next(x for x in snap2["tasks"] if x["id"] == tid)
         self.assertEqual(t2["dispatch_ack"], "acked")
 
+
+    def test_v1112_server_no_bom_and_main_ast_signature_contract(self) -> None:
+        import ast
+        import inspect
+        import gemini_runner
+        from storage import WorkdeskStorage
+
+        server_dir = Path(__file__).resolve().parent.parent / "server"
+        for py_file in sorted(server_dir.rglob("*.py")):
+            raw = py_file.read_bytes()
+            self.assertFalse(
+                raw.startswith(b"\xef\xbb\xbf"),
+                f"UTF-8 BOM detected in {py_file}",
+            )
+            ast.parse(raw.decode("utf-8"), filename=str(py_file))
+
+        runner_cls = next(
+            v for v in vars(gemini_runner).values() if isinstance(v, type) and "Runner" in v.__name__
+        )
+        main_src = (server_dir / "main.py").read_text(encoding="utf-8")
+        tree = ast.parse(main_src)
+        checked = 0
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if isinstance(node.func.value, ast.Name) and node.func.value.id in ("storage", "runner"):
+                    obj_name = node.func.value.id
+                    cls = WorkdeskStorage if obj_name == "storage" else runner_cls
+                    fn = getattr(cls, node.func.attr, None)
+                    self.assertIsNotNone(fn, f"server/main.py:{node.lineno} calls missing {obj_name}.{node.func.attr}")
+                    sig = inspect.signature(fn)
+                    params = sig.parameters
+                    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                    for kw in node.keywords:
+                        if kw.arg is None:
+                            continue
+                        if not has_varkw:
+                            self.assertIn(
+                                kw.arg,
+                                params,
+                                f"server/main.py:{node.lineno} passes invalid kwarg '{kw.arg}' to {obj_name}.{node.func.attr}",
+                            )
+                    checked += 1
+        self.assertGreater(checked, 100)
+
+    def test_v1112_dispatch_logistics_note_append_and_prompt(self) -> None:
+        t = self.storage.create_task(title="保障通路闭环测试", workspace_dir=str(self.tmp.name))
+        tid = t["id"]
+        res = self.storage.append_to_task(task_id=tid, text="张三改签为12-25 CZ8949", staged_files=None)
+        self.assertIsNotNone(res)
+        prompt = self.storage.build_dispatch_prompt(
+            tid,
+            extra_resolution_note="【保障专属通路 · 行程与接送】",
+            attach_doorbell_loop=True,
+        )
+        self.assertIn("张三改签为12-25 CZ8949", prompt)
+        self.assertIn("保障专属通路", prompt)
+
 if __name__ == "__main__":
     unittest.main()

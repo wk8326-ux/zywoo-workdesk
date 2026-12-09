@@ -1,4 +1,4 @@
-﻿"""FastMCP server for zywoo工作节点 (v0.5)."""
+"""FastMCP server for zywoo工作节点 (v0.5)."""
 
 from __future__ import annotations
 
@@ -755,7 +755,7 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
                 "trips": (
                     "【保障专属通路 · 行程与接送】请将用户发来的文字/截图/表格规范整理后，直接调用 "
                     "`logistics_upsert(task_id, kind='trips'|'transfers', items=[...])` 入库"
-                    "（去程/返程均按 trip_date 日期、transport_no 航班号、trip_time 时间、route 出发-到达、remark 备注 5 项规范填写），"
+                    "（去程/返程优先按标准 YYYY-MM-DD 填写 trip_date 与标准航班/车次号 transport_no，其余信息写入 remark，时刻与航线可留空由一键补齐从 Worker/12306 统一抓取），"
                     "写入后向用户简明汇报新增/更新了几条记录及是否有冲突。"
                 ),
                 "rooms": (
@@ -772,7 +772,7 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
             if clean_txt or staged_files:
                 storage.append_to_task(
                     task_id=task_id,
-                    note=clean_txt,
+                    text=clean_txt,
                     staged_files=staged_files,
                 )
             rung_online = False

@@ -992,7 +992,16 @@ class LogisticsStore:
         sex_col = _find_col(headers, ("性别",))
         mob_col = _find_col(headers, ("手机", "电话", "联系方式"))
         id_col = _find_col(headers, ("身份证", "证件号"))
-        staff_col = _find_col(headers, ("工作人员", "是否工作", "人员类型", "身份", "类别", "角色", "类型"))
+        # Exclude ID-card / room / ticket / meal columns so "身份" never hijacks "身份证号"!
+        _staff_exclude = ("身份证", "证件", "房型", "房间", "航班", "车次", "票", "餐")
+        staff_candidates = [
+            h for h in headers
+            if h != id_col and not any(ex in h for ex in _staff_exclude)
+        ]
+        staff_col = (
+            _find_col(staff_candidates, ("工作人员", "是否工作", "人员类型", "人员类别", "人员属性", "参会身份"))
+            or _find_col(staff_candidates, ("身份", "角色", "类别", "类型", "性质"))
+        )
         diet_col = _find_col(headers, ("忌口", "饮食", "用餐备注"))
 
         now = _now_iso()
@@ -1012,8 +1021,8 @@ class LogisticsStore:
                 idv = str(r.get(id_col, "")).strip() if id_col else ""
                 staff_raw = str(r.get(staff_col, "")).strip() if staff_col else ""
                 is_staff = 1 if (
-                    staff_raw in ("是", "1", "true", "True")
-                    or any(k in staff_raw.lower() for k in ("工作", "领队", "带队", "员工", "staff", "组委", "会务"))
+                    staff_raw in ("是", "1", "true", "True", "工")
+                    or any(k in staff_raw.lower() for k in ("工作", "领队", "带队", "员工", "staff", "组委", "会务", "内部", "陪同", "执行"))
                 ) else 0
                 diet = str(r.get(diet_col, "")).strip() if diet_col else ""
 
@@ -1047,12 +1056,12 @@ class LogisticsStore:
                         SET gender = CASE WHEN ? != '' THEN ? ELSE gender END,
                             mobile = CASE WHEN ? != '' THEN ? ELSE mobile END,
                             id_card = CASE WHEN ? != '' THEN ? ELSE id_card END,
-                            is_staff = ?,
+                            is_staff = CASE WHEN ? = 1 THEN ? ELSE is_staff END,
                             diet_note = CASE WHEN ? != '' THEN ? ELSE diet_note END,
                             updated_at = ?
                         WHERE guest_id = ?
                         """,
-                        (sex, sex, mob, mob, idv, idv, is_staff, diet, diet, now, gid),
+                        (sex, sex, mob, mob, idv, idv, 1 if staff_col else 0, is_staff, diet, diet, now, gid),
                     )
                     updated += 1
             conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('last_synced_at', ?)", (now,))
