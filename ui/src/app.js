@@ -1934,6 +1934,8 @@ document.addEventListener('click', async (ev) => {
       const rid = target.getAttribute('data-rid');
       const idx = Number(target.getAttribute('data-idx'));
       if (!tid || !rid) return;
+      const slotRow = target.closest('.rm2-slot-guest, .rm2-slot-ph');
+      if (slotRow) slotRow.classList.add('is-removing');
       try {
         const res = await callAppTool('app_logistics_room_action', {
           task_id: tid,
@@ -3549,6 +3551,89 @@ window.addEventListener('focus', () => {
 // v1.1.3 Logistics & Rooms v2 interactive delegated listeners
 (() => {
   let rm2DragGuest = null;
+  let rm2DragEl = null;
+  let lastHoverCard = null;
+  let lastSwapSlot = null;
+  let lastPoolOver = null;
+
+  function clearRm2DragVisuals() {
+    if (rm2DragEl) { rm2DragEl.classList.remove('is-dragging'); rm2DragEl = null; }
+    if (lastHoverCard) { lastHoverCard.classList.remove('is-snap-hover'); lastHoverCard = null; }
+    if (lastSwapSlot) { lastSwapSlot.classList.remove('is-swap-target'); lastSwapSlot = null; }
+    if (lastPoolOver) { lastPoolOver.classList.remove('is-drop-over'); lastPoolOver = null; }
+    document.querySelectorAll('.rm2-card.is-drag-ready').forEach((c) => c.classList.remove('is-drag-ready'));
+  }
+
+  function clearRm2Selection(tid) {
+    const cur = state.roomSelectedIdsByTask[tid];
+    if ((Array.isArray(cur) && cur.length > 0) || state.roomSelectedByTask[tid]) {
+      state.roomSelectedIdsByTask[tid] = [];
+      state.roomSelectedByTask[tid] = '';
+      state.roomLastClickedByTask[tid] = '';
+      render();
+      return true;
+    }
+    return false;
+  }
+
+  // Prevent browser native Shift/Ctrl range text-selection from bleeding across the sidebar!
+  document.addEventListener('mousedown', (e) => {
+    const t = e.target;
+    if (!t || !t.closest) return;
+    if ((e.shiftKey || e.ctrlKey || e.metaKey) && t.closest('[data-rm2-canvas]') && !t.closest('input,textarea,select')) {
+      e.preventDefault();
+    }
+  });
+
+  // Esc clears room selection cleanly when no modal is open
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (state.hotelConfigModal || state.roomPickerModal || state.roomFeeModal || state.modal) return;
+    const tid = state.activeProjectId;
+    if (tid && state.activeView === 'project' && state.projectSubTab?.[tid] === 'rooms') {
+      clearRm2Selection(tid);
+    }
+  });
+
+  // Double-click empty bed -> open quick picker; double-click pool guest when 1 room selected -> quick place
+  document.addEventListener('dblclick', async (e) => {
+    const t = e.target;
+    if (!t || !t.closest) return;
+    const emptySlot = t.closest('[data-rm2-empty-slot]');
+    if (emptySlot) {
+      const tid = emptySlot.getAttribute('data-task-id');
+      const rid = emptySlot.getAttribute('data-rm2-empty-slot');
+      if (tid && rid) {
+        state.roomPickerModal = { taskId: tid, roomId: rid, query: '' };
+        render();
+        const inp = document.getElementById('rm2PickerInput');
+        if (inp) inp.focus();
+      }
+      return;
+    }
+    const poolChip = t.closest('.rm2-guest-chip[data-rm2-drag-guest]');
+    if (poolChip) {
+      const tid = poolChip.getAttribute('data-task-id');
+      const gid = poolChip.getAttribute('data-rm2-drag-guest');
+      const selIds = Array.isArray(state.roomSelectedIdsByTask[tid]) ? state.roomSelectedIdsByTask[tid] : [];
+      const targetRid = selIds.length === 1 ? selIds[0] : (state.roomSelectedByTask[tid] || '');
+      if (tid && gid && targetRid) {
+        poolChip.classList.add('is-dragging');
+        try {
+          const res = await callAppTool('app_logistics_room_action', {
+            task_id: tid,
+            action: 'place_guest',
+            payload: { room_id: targetRid, guest_id: gid },
+          });
+          if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
+          render();
+        } catch (err) {
+          poolChip.classList.remove('is-dragging');
+          showToast(err?.message || '快速入房失败', 'alert');
+        }
+      }
+    }
+  });
 
   document.addEventListener('click', (e) => {
     const t = e.target;
@@ -3561,12 +3646,15 @@ window.addEventListener('focus', () => {
       render();
       return;
     }
-    if (t.closest('[data-action]') || t.closest('[data-stop-prop]') || t.closest('input,select')) return;
+    if (t.closest('[data-action]') || t.closest('[data-stop-prop]') || t.closest('input,select,.rm2-ctx-bar,.rm2-cell-top')) return;
     const card = t.closest('[data-rm2-room-card]');
     if (card) {
       const tid = card.getAttribute('data-task-id');
       const rid = card.getAttribute('data-rm2-room-card');
       if (tid && rid) {
+        if (e.shiftKey || e.ctrlKey || e.metaKey) {
+          try { window.getSelection()?.removeAllRanges(); } catch (_) {}
+        }
         const cur = Array.isArray(state.roomSelectedIdsByTask[tid]) ? [...state.roomSelectedIdsByTask[tid]] : (state.roomSelectedByTask[tid] ? [state.roomSelectedByTask[tid]] : []);
         if (e.shiftKey && state.roomLastClickedByTask[tid]) {
           const allCards = Array.from(document.querySelectorAll(`[data-rm2-room-card][data-task-id="${tid}"]`)).map((el) => el.getAttribute('data-rm2-room-card'));
@@ -3595,6 +3683,13 @@ window.addEventListener('focus', () => {
         }
         render();
       }
+      return;
+    }
+    // Clicking blank space in the rooms canvas clears selection!
+    const canvas = t.closest('[data-rm2-canvas]');
+    if (canvas) {
+      const tid = canvas.getAttribute('data-rm2-canvas');
+      if (tid) clearRm2Selection(tid);
     }
   });
 
@@ -3746,40 +3841,74 @@ window.addEventListener('focus', () => {
       taskId: chip.getAttribute('data-task-id'),
       guestId: chip.getAttribute('data-rm2-drag-guest'),
     };
-    e.dataTransfer?.setData('text/plain', rm2DragGuest.guestId || '');
-    document.querySelectorAll('.rm2-card').forEach((c) => c.classList.add('is-drag-ready'));
+    rm2DragEl = chip;
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', rm2DragGuest.guestId || '');
+    }
+    requestAnimationFrame(() => {
+      if (rm2DragEl) rm2DragEl.classList.add('is-dragging');
+      document.querySelectorAll('.rm2-card').forEach((c) => c.classList.add('is-drag-ready'));
+    });
   });
 
   document.addEventListener('dragend', () => {
     rm2DragGuest = null;
-    document.querySelectorAll('.rm2-card').forEach((c) => c.classList.remove('is-drag-ready', 'is-snap-hover'));
-    document.querySelectorAll('.rm2-slot-guest.is-swap-target').forEach((s) => s.classList.remove('is-swap-target'));
-    document.querySelectorAll('.rm2-pool-list').forEach((p) => p.classList.remove('is-drop-over'));
+    clearRm2DragVisuals();
   });
 
   document.addEventListener('dragover', (e) => {
     if (!rm2DragGuest) return;
     const targetSlot = e.target?.closest?.('[data-rm2-drop-guest]');
-    document.querySelectorAll('.rm2-slot-guest.is-swap-target').forEach((s) => { if (s !== targetSlot) s.classList.remove('is-swap-target'); });
-    if (targetSlot && targetSlot.getAttribute('data-rm2-drop-guest') !== rm2DragGuest.guestId) {
+    const validSwap = targetSlot && targetSlot.getAttribute('data-rm2-drop-guest') !== rm2DragGuest.guestId ? targetSlot : null;
+    if (lastSwapSlot && lastSwapSlot !== validSwap) {
+      lastSwapSlot.classList.remove('is-swap-target');
+      lastSwapSlot = null;
+    }
+    if (validSwap) {
       e.preventDefault();
-      targetSlot.classList.add('is-swap-target');
-      const card = targetSlot.closest('[data-rm2-room-card]');
-      document.querySelectorAll('.rm2-card.is-snap-hover').forEach((c) => { if (c !== card) c.classList.remove('is-snap-hover'); });
-      if (card) card.classList.add('is-snap-hover');
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+      if (lastSwapSlot !== validSwap) {
+        validSwap.classList.add('is-swap-target');
+        lastSwapSlot = validSwap;
+      }
+      const card = validSwap.closest('[data-rm2-room-card]');
+      if (lastHoverCard && lastHoverCard !== card) {
+        lastHoverCard.classList.remove('is-snap-hover');
+        lastHoverCard = null;
+      }
+      if (card && lastHoverCard !== card) {
+        card.classList.add('is-snap-hover');
+        lastHoverCard = card;
+      }
+      if (lastPoolOver) { lastPoolOver.classList.remove('is-drop-over'); lastPoolOver = null; }
       return;
     }
     const card = e.target?.closest?.('[data-rm2-room-card]');
     if (card) {
       e.preventDefault();
-      document.querySelectorAll('.rm2-card.is-snap-hover').forEach((c) => { if (c !== card) c.classList.remove('is-snap-hover'); });
-      card.classList.add('is-snap-hover');
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+      if (lastHoverCard && lastHoverCard !== card) lastHoverCard.classList.remove('is-snap-hover');
+      if (lastHoverCard !== card) {
+        card.classList.add('is-snap-hover');
+        lastHoverCard = card;
+      }
+      if (lastPoolOver) { lastPoolOver.classList.remove('is-drop-over'); lastPoolOver = null; }
       return;
     }
+    if (lastHoverCard) { lastHoverCard.classList.remove('is-snap-hover'); lastHoverCard = null; }
     const pool = e.target?.closest?.('[data-rm2-pool-drop]');
     if (pool) {
       e.preventDefault();
-      pool.classList.add('is-drop-over');
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+      if (lastPoolOver !== pool) {
+        if (lastPoolOver) lastPoolOver.classList.remove('is-drop-over');
+        pool.classList.add('is-drop-over');
+        lastPoolOver = pool;
+      }
+    } else if (lastPoolOver) {
+      lastPoolOver.classList.remove('is-drop-over');
+      lastPoolOver = null;
     }
   });
 
@@ -3790,9 +3919,7 @@ window.addEventListener('focus', () => {
     const card = e.target?.closest?.('[data-rm2-room-card]');
     const pool = e.target?.closest?.('[data-rm2-pool-drop]');
     rm2DragGuest = null;
-    document.querySelectorAll('.rm2-card').forEach((c) => c.classList.remove('is-drag-ready', 'is-snap-hover'));
-    document.querySelectorAll('.rm2-slot-guest.is-swap-target').forEach((s) => s.classList.remove('is-swap-target'));
-    document.querySelectorAll('.rm2-pool-list').forEach((p) => p.classList.remove('is-drop-over'));
+    clearRm2DragVisuals();
 
     if (targetSlot && taskId && guestId) {
       const tgtGid = targetSlot.getAttribute('data-rm2-drop-guest');

@@ -1,0 +1,3303 @@
+diff --git a/server/domains/logistics.py b/server/domains/logistics.py
+index 63acf45..01fdc6e 100644
+--- a/server/domains/logistics.py
++++ b/server/domains/logistics.py
+@@ -67,6 +67,74 @@ def _normalize_trip_fields(item: dict[str, Any]) -> tuple[str, str, str, str, st
+     return t_date, t_time, eta, route, remark
+ 
+ 
++_FLIGHT_OR_TRAIN_RE = re.compile(
++    r"\b((?:[A-Z]{2}|[A-Z]\d|\d[A-Z])\d{3,4}|[GDZTKC]\d{1,4})\b",
++    re.IGNORECASE,
++)
++_DATE_YMD_RE = re.compile(r"(\d{4})[\-/.年](\d{1,2})[\-/.月](\d{1,2})日?")
++_DATE_MD_RE = re.compile(r"(?<!\d)(\d{1,2})[月\-/.](\d{1,2})日?(?!\d)")
++_TIME_HM_RE = re.compile(r"(?<!\d)([01]?\d|2[0-3])[:：点]([0-5]\d)(?!\d)")
++_ROUTE_RE = re.compile(r"([\u4e00-\u9fff]{2,6})\s*(?:[-—–→到至飞往]+)\s*([\u4e00-\u9fff]{2,6})")
++
++
++def _col_letter_to_idx(letter: str) -> int | None:
++    lt = str(letter or "").strip().upper()
++    if not lt or not lt.isalpha():
++        return None
++    idx = 0
++    for ch in lt:
++        idx = idx * 26 + (ord(ch) - ord("A") + 1)
++    return idx - 1
++
++
++def _parse_raw_trip_cell(time_raw: str, no_raw: str, remark_raw: str = "") -> dict[str, str]:
++    """Deterministic Python regex pre-cleaner for messy Excel flight/train cells."""
++    t_str = str(time_raw or "").strip()
++    n_str = str(no_raw or "").strip()
++    r_str = str(remark_raw or "").strip()
++    combined = " ".join(x for x in (t_str, n_str) if x).strip()
++    if not combined:
++        return {"trip_date": "", "transport_no": "", "trip_time": "", "route": "", "remark": r_str, "raw_text": "", "parse_status": "empty"}
++
++    transport_no = ""
++    m_no = _FLIGHT_OR_TRAIN_RE.search(n_str) or _FLIGHT_OR_TRAIN_RE.search(t_str)
++    if m_no:
++        transport_no = m_no.group(1).upper()
++
++    trip_date = ""
++    m_ymd = _DATE_YMD_RE.search(combined)
++    if m_ymd:
++        trip_date = f"{int(m_ymd.group(1)):04d}-{int(m_ymd.group(2)):02d}-{int(m_ymd.group(3)):02d}"
++    else:
++        m_md = _DATE_MD_RE.search(combined)
++        if m_md:
++            mm, dd = int(m_md.group(1)), int(m_md.group(2))
++            if 1 <= mm <= 12 and 1 <= dd <= 31:
++                trip_date = f"{mm:02d}-{dd:02d}"
++
++    trip_time = ""
++    m_hm = _TIME_HM_RE.search(combined)
++    if m_hm:
++        trip_time = f"{int(m_hm.group(1)):02d}:{int(m_hm.group(2)):02d}"
++
++    route = ""
++    m_rt = _ROUTE_RE.search(combined)
++    if m_rt:
++        route = f"{m_rt.group(1)}-{m_rt.group(2)}"
++
++    parse_status = "clean" if transport_no else "dirty"
++    remark = r_str if r_str else (combined if parse_status == "dirty" else "")
++    return {
++        "trip_date": trip_date,
++        "transport_no": transport_no,
++        "trip_time": trip_time,
++        "route": route,
++        "remark": remark,
++        "raw_text": combined,
++        "parse_status": parse_status,
++    }
++
++
+ def _make_guest_id(name: str, dept: str = "") -> str:
+     nm = str(name or "").strip()
+     dp = str(dept or "").strip()
+@@ -289,11 +357,34 @@ class LogisticsStore:
+             );
+             """
+         )
+-        # Idempotent schema migration for symmetric 5-field trips (date, no, time, route, remark)
+-        existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(trips)").fetchall()}
+-        for col_name in ("trip_date", "trip_time", "route", "remark"):
+-            if col_name not in existing_cols:
+-                conn.execute(f"ALTER TABLE trips ADD COLUMN {col_name} TEXT DEFAULT ''")
++        # Idempotent schema migrations (v1.1.2 + v1.1.3)
++        trip_cols = {r[1] for r in conn.execute("PRAGMA table_info(trips)").fetchall()}
++        for col_name, col_def in (
++            ("trip_date", "TEXT DEFAULT ''"),
++            ("trip_time", "TEXT DEFAULT ''"),
++            ("route", "TEXT DEFAULT ''"),
++            ("remark", "TEXT DEFAULT ''"),
++            ("raw_text", "TEXT DEFAULT ''"),
++            ("parse_status", "TEXT DEFAULT 'clean'"),
++        ):
++            if col_name not in trip_cols:
++                conn.execute(f"ALTER TABLE trips ADD COLUMN {col_name} {col_def}")
++
++        guest_cols = {r[1] for r in conn.execute("PRAGMA table_info(guests)").fetchall()}
++        if "attendance_status" not in guest_cols:
++            conn.execute("ALTER TABLE guests ADD COLUMN attendance_status TEXT DEFAULT 'confirmed'")
++
++        room_cols = {r[1] for r in conn.execute("PRAGMA table_info(rooms)").fetchall()}
++        for col_name, col_def in (
++            ("extra_cap", "INTEGER DEFAULT 0"),
++            ("locked", "INTEGER DEFAULT 0"),
++            ("checked_in", "INTEGER DEFAULT 0"),
++            ("hotel_id", "TEXT DEFAULT ''"),
++            ("room_type_id", "TEXT DEFAULT ''"),
++            ("unit_price", "REAL DEFAULT 0"),
++        ):
++            if col_name not in room_cols:
++                conn.execute(f"ALTER TABLE rooms ADD COLUMN {col_name} {col_def}")
+ 
+     # ------------------------------------------------------------------
+     # Customizable 3-color review palette
+@@ -840,18 +931,12 @@ class LogisticsStore:
+         for tr in trips:
+             trips_by_guest[tr["guest_id"]].append(tr)
+ 
+-        # 1. Missing arrival trip & late arrival (>20:00)
++        # 1. Late arrival (>20:00) for active confirmed guests (missing trip is a neutral gap, NOT a red conflict)
+         for gid, g in guests.items():
++            if g.get("attendance_status") == "cancelled":
++                continue
+             g_trips = trips_by_guest.get(gid, [])
+             arr_trips = [t for t in g_trips if t["direction"] == "arrival" and t.get("transport_no")]
+-            if not arr_trips:
+-                alerts.append({
+-                    "id": f"miss_trip_{gid}",
+-                    "module": "trips",
+-                    "target_id": gid,
+-                    "severity": "conflict",
+-                    "desc": f"「{g['name']}」尚未登记去程航班/车次",
+-                })
+             for at in arr_trips:
+                 dt = _parse_date_loose(at.get("eta", ""))
+                 if dt and dt.hour >= 20:
+@@ -907,18 +992,19 @@ class LogisticsStore:
+                         "desc": f"车次「{trf['label'] or trf['transfer_id']}」同车嘉宾落地跨度达 {span_min} 分钟（超过 90 分钟）",
+                     })
+ 
+-        # 3. Room over-capacity & mixed gender in non-human-locked twin rooms
++        # 3. Room over-capacity & mixed gender (unless human locked)
+         roomed_guests: set[str] = set()
+         for rm in rooms:
+             slots = _normalize_slots(rm["slots_json"])
+             rm_label = f"{rm['hotel_name']} {rm['room_no'] or rm['room_type']}".strip()
+-            if len(slots) > int(rm["capacity"]):
++            max_cap = int(rm["capacity"]) + int(rm.get("extra_cap") or 0)
++            if len(slots) > max_cap:
+                 alerts.append({
+                     "id": f"rm_cap_{rm['room_id']}",
+                     "module": "rooms",
+                     "target_id": rm["room_id"],
+                     "severity": "conflict",
+-                    "desc": f"房间「{rm_label}」超员（{len(slots)}/{rm['capacity']}，含占位）",
++                    "desc": f"房间「{rm_label}」超员（{len(slots)}/{max_cap}，含占位）",
+                 })
+             genders: set[str] = set()
+             for sl in slots:
+@@ -928,7 +1014,8 @@ class LogisticsStore:
+                     gd = str(guests.get(gid, {}).get("gender") or "").strip()
+                     if gd in ("男", "女"):
+                         genders.add(gd)
+-            if len(genders) > 1 and rm.get("review_state") != "human_edited":
++            is_locked = bool(rm.get("locked")) or rm.get("review_state") == "human_edited"
++            if len(genders) > 1 and not is_locked:
+                 alerts.append({
+                     "id": f"rm_sex_{rm['room_id']}",
+                     "module": "rooms",
+@@ -937,6 +1024,23 @@ class LogisticsStore:
+                     "desc": f"房间「{rm_label}」存在异性合住，请人工核对调整",
+                 })
+ 
++        # 3b. Cross-table linkage: cancelled guest still occupying transfer or room
++        for gid, g in guests.items():
++            if g.get("attendance_status") == "cancelled":
++                occ_parts = []
++                if gid in picked_guests:
++                    occ_parts.append("接送机")
++                if gid in roomed_guests:
++                    occ_parts.append("住宿床位")
++                if occ_parts:
++                    alerts.append({
++                        "id": f"cancel_occ_{gid}",
++                        "module": "trips",
++                        "target_id": gid,
++                        "severity": "conflict",
++                        "desc": f"「{g['name']}」已标为未成行，仍占用{'与'.join(occ_parts)}，请核实后一键释放",
++                    })
++
+         # 4. Meal over-capacity
+         for ml in meals:
+             slots = _normalize_slots(ml["slots_json"])
+@@ -951,11 +1055,572 @@ class LogisticsStore:
+ 
+         return alerts
+ 
++    # ------------------------------------------------------------------
++    # v1.1.3: Read-only Master Column-Mapped Trip Sync, Flight Templates,
++    # Cross-Table Attendance Linkage, and Multi-Hotel Room v2 Engine
++    # ------------------------------------------------------------------
++    def sync_trips_from_master(
++        self,
++        task_id: str,
++        master_path: str | Path,
++        column_map: dict[str, str] | None = None,
++    ) -> dict[str, Any]:
++        """Read-only extraction of raw flight columns from master Excel + Python regex pre-clean."""
++        headers, rows = read_sheet_table(master_path)
++        if not headers:
++            raise ValueError(f"未能从主表读取有效数据：{master_path}")
++
++        saved_map: dict[str, str] = {}
++        with self._connect(task_id) as conn:
++            row = conn.execute("SELECT value FROM meta WHERE key = 'trip_column_map'").fetchone()
++            if row:
++                try:
++                    saved_map = json.loads(row["value"]) or {}
++                except Exception:
++                    saved_map = {}
++
++        effective_map = dict(saved_map)
++        if isinstance(column_map, dict):
++            for k in ("arr_time_col", "arr_no_col", "dep_time_col", "dep_no_col", "remark_col"):
++                if k in column_map:
++                    effective_map[k] = str(column_map[k] or "").strip().upper()
++
++        def _resolve_header(map_key: str, keywords: tuple[str, ...]) -> tuple[str | None, str]:
++            letter = str(effective_map.get(map_key) or "").strip().upper()
++            if letter:
++                idx = _col_letter_to_idx(letter)
++                if idx is not None and 0 <= idx < len(headers):
++                    return headers[idx], letter
++            found = _find_col(headers, keywords)
++            if found and found in headers:
++                ci = headers.index(found)
++                col_lt = ""
++                n = ci + 1
++                while n > 0:
++                    n, rem = divmod(n - 1, 26)
++                    col_lt = chr(65 + rem) + col_lt
++                return found, col_lt
++            return None, letter
++
++        name_col = _find_col(headers, ("姓名", "名字"))
++        if not name_col:
++            raise ValueError("主表中未找到「姓名」列")
++        dept_col = _find_col(headers, ("部门", "部局"))
++        arr_time_h, arr_time_lt = _resolve_header("arr_time_col", ("去程时间", "到达时间", "落地时间", "来程时间"))
++        arr_no_h, arr_no_lt = _resolve_header("arr_no_col", ("去程航班", "去程车次", "来程航班", "航班号"))
++        dep_time_h, dep_time_lt = _resolve_header("dep_time_col", ("返程时间", "回程时间", "离开时间"))
++        dep_no_h, dep_no_lt = _resolve_header("dep_no_col", ("返程航班", "返程车次", "回程航班"))
++        remark_h, remark_lt = _resolve_header("remark_col", ("备注", "说明", "行程备注"))
++
++        resolved_map = {
++            "arr_time_col": arr_time_lt,
++            "arr_no_col": arr_no_lt,
++            "dep_time_col": dep_time_lt,
++            "dep_no_col": dep_no_lt,
++            "remark_col": remark_lt,
++        }
++
++        now = _now_iso()
++        cleaned = 0
++        dirty = 0
++        skipped_locked = 0
++
++        with self._connect(task_id) as conn:
++            conn.execute(
++                "INSERT OR REPLACE INTO meta(key, value) VALUES ('trip_column_map', ?)",
++                (json.dumps(resolved_map, ensure_ascii=False),),
++            )
++            guest_rows = conn.execute("SELECT guest_id, name, dept FROM guests").fetchall()
++            by_key = {r["guest_id"]: r["guest_id"] for r in guest_rows}
++            by_name: dict[str, list[str]] = defaultdict(list)
++            for r in guest_rows:
++                by_name[r["name"]].append(r["guest_id"])
++
++            for r in rows:
++                nm = str(r.get(name_col, "")).strip()
++                if not nm:
++                    continue
++                dp = str(r.get(dept_col, "")).strip() if dept_col else ""
++                gid = _make_guest_id(nm, dp)
++                if gid not in by_key and len(by_name.get(nm, [])) == 1:
++                    gid = by_name[nm][0]
++                if gid not in by_key:
++                    continue
++                rk_raw = str(r.get(remark_h, "")).strip() if remark_h else ""
++
++                for direction, t_h, n_h in (
++                    ("arrival", arr_time_h, arr_no_h),
++                    ("departure", dep_time_h, dep_no_h),
++                ):
++                    t_raw = str(r.get(t_h, "")).strip() if t_h else ""
++                    n_raw = str(r.get(n_h, "")).strip() if n_h else ""
++                    if not t_raw and not n_raw:
++                        continue
++                    parsed = _parse_raw_trip_cell(t_raw, n_raw, rk_raw)
++                    if parsed["parse_status"] == "empty":
++                        continue
++                    trp_id = f"trp_{direction[:3]}_{gid}"
++                    cur = conn.execute("SELECT review_state FROM trips WHERE trip_id = ?", (trp_id,)).fetchone()
++                    if cur and cur["review_state"] == "human_edited":
++                        skipped_locked += 1
++                        continue
++                    eta = f"{parsed['trip_date']} {parsed['trip_time']}".strip()
++                    conn.execute(
++                        """
++                        INSERT INTO trips(
++                            trip_id, guest_id, direction, transport_no, terminal, eta,
++                            trip_date, trip_time, route, remark, raw_text, parse_status,
++                            status, review_state, source_note, updated_at
++                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ontime', 'confirmed', '原表规则预清洗', ?)
++                        ON CONFLICT(trip_id) DO UPDATE SET
++                            transport_no=excluded.transport_no,
++                            terminal=excluded.terminal,
++                            eta=excluded.eta,
++                            trip_date=excluded.trip_date,
++                            trip_time=excluded.trip_time,
++                            route=excluded.route,
++                            remark=excluded.remark,
++                            raw_text=excluded.raw_text,
++                            parse_status=excluded.parse_status,
++                            updated_at=excluded.updated_at
++                        """,
++                        (
++                            trp_id, gid, direction, parsed["transport_no"], parsed["route"], eta,
++                            parsed["trip_date"], parsed["trip_time"], parsed["route"], parsed["remark"],
++                            parsed["raw_text"], parsed["parse_status"], now,
++                        ),
++                    )
++                    if parsed["parse_status"] == "clean":
++                        cleaned += 1
++                    else:
++                        dirty += 1
++
++        return {
++            "cleaned": cleaned,
++            "dirty": dirty,
++            "skipped_locked": skipped_locked,
++            "column_map": resolved_map,
++        }
++
++    def apply_flight_templates(self, task_id: str) -> dict[str, Any]:
++        """Propagate time & route across all passengers sharing the same (direction, trip_date, transport_no)."""
++        now = _now_iso()
++        templates: dict[tuple[str, str, str], dict[str, str]] = {}
++        updated = 0
++        with self._connect(task_id) as conn:
++            trips = [dict(r) for r in conn.execute("SELECT * FROM trips").fetchall()]
++            for tr in trips:
++                no = str(tr.get("transport_no") or "").strip().upper()
++                dt = str(tr.get("trip_date") or "").strip()
++                if not no or not dt:
++                    continue
++                key = (tr["direction"], dt, no)
++                slot = templates.setdefault(key, {"trip_time": "", "route": ""})
++                if tr.get("trip_time") and not slot["trip_time"]:
++                    slot["trip_time"] = str(tr["trip_time"]).strip()
++                if (tr.get("route") or tr.get("terminal")) and not slot["route"]:
++                    slot["route"] = str(tr.get("route") or tr.get("terminal")).strip()
++
++            valid_templates = {k: v for k, v in templates.items() if v["trip_time"] or v["route"]}
++            for tr in trips:
++                no = str(tr.get("transport_no") or "").strip().upper()
++                dt = str(tr.get("trip_date") or "").strip()
++                tpl = valid_templates.get((tr["direction"], dt, no))
++                if not tpl:
++                    continue
++                new_time = str(tr.get("trip_time") or "").strip() or tpl["trip_time"]
++                new_route = str(tr.get("route") or tr.get("terminal") or "").strip() or tpl["route"]
++                if new_time != str(tr.get("trip_time") or "").strip() or new_route != str(tr.get("route") or "").strip():
++                    new_eta = f"{dt} {new_time}".strip()
++                    conn.execute(
++                        "UPDATE trips SET trip_time = ?, route = ?, terminal = ?, eta = ?, updated_at = ? WHERE trip_id = ?",
++                        (new_time, new_route, new_route, new_eta, now, tr["trip_id"]),
++                    )
++                    updated += 1
++        return {"templates_found": len(valid_templates), "updated_count": updated}
++
++    def update_guest_attendance(
++        self,
++        task_id: str,
++        guest_id: str,
++        attendance_status: str,
++        *,
++        release_assignments: bool = False,
++    ) -> dict[str, Any]:
++        """Update guest attendance_status (`confirmed`|`delayed`|`cancelled`) and optionally release transfers & rooms."""
++        st = str(attendance_status or "confirmed").strip().lower()
++        if st not in ("confirmed", "delayed", "cancelled"):
++            raise ValueError(f"不支持的参会状态：{attendance_status}")
++        now = _now_iso()
++        released_transfers = 0
++        released_rooms = 0
++        with self._connect(task_id) as conn:
++            conn.execute(
++                "UPDATE guests SET attendance_status = ?, updated_at = ? WHERE guest_id = ?",
++                (st, now, guest_id),
++            )
++            if release_assignments:
++                for tf in conn.execute("SELECT transfer_id, slots_json FROM transfers").fetchall():
++                    slots = _normalize_slots(tf["slots_json"])
++                    new_slots = [sl for sl in slots if not (sl["type"] == "guest" and sl["guest_id"] == guest_id)]
++                    if len(new_slots) != len(slots):
++                        conn.execute(
++                            "UPDATE transfers SET slots_json = ?, updated_at = ? WHERE transfer_id = ?",
++                            (json.dumps(new_slots, ensure_ascii=False), now, tf["transfer_id"]),
++                        )
++                        released_transfers += 1
++                for rm in conn.execute("SELECT room_id, slots_json FROM rooms").fetchall():
++                    slots = _normalize_slots(rm["slots_json"])
++                    new_slots = [sl for sl in slots if not (sl["type"] == "guest" and sl["guest_id"] == guest_id)]
++                    if len(new_slots) != len(slots):
++                        conn.execute(
++                            "UPDATE rooms SET slots_json = ?, updated_at = ? WHERE room_id = ?",
++                            (json.dumps(new_slots, ensure_ascii=False), now, rm["room_id"]),
++                        )
++                        released_rooms += 1
++        return {
++            "guest_id": guest_id,
++            "attendance_status": st,
++            "released_transfers": released_transfers,
++            "released_rooms": released_rooms,
++        }
++
++    def save_hotels_config(
++        self,
++        task_id: str,
++        hotels_config: list[dict[str, Any]],
++        *,
++        sync_rooms: bool = True,
++    ) -> dict[str, Any]:
++        """Persist multi-hotel room type quotas & pricing and reconcile SQLite rooms cleanly."""
++        now = _now_iso()
++        normalized: list[dict[str, Any]] = []
++        valid_hotel_ids: set[str] = set()
++        valid_type_ids: set[str] = set()
++        for h_idx, h in enumerate(hotels_config or []):
++            hid = str(h.get("id") or f"h_{uuid.uuid4().hex[:8]}").strip()
++            hname = str(h.get("name") or f"酒店{h_idx + 1}").strip()
++            valid_hotel_ids.add(hid)
++            rtypes = []
++            for t_idx, rt in enumerate(h.get("roomTypes") or []):
++                rtid = str(rt.get("id") or f"{hid}_rt_{t_idx + 1}").strip()
++                valid_type_ids.add(rtid)
++                rtypes.append({
++                    "id": rtid,
++                    "name": str(rt.get("name") or "标间").strip(),
++                    "cap": max(1, int(rt.get("cap") or 2)),
++                    "count": max(1, int(rt.get("count") or 1)),
++                    "unit_price": max(0.0, float(rt.get("unit_price") or 0)),
++                    "order": int(rt.get("order") or (t_idx + 1)),
++                })
++            normalized.append({
++                "id": hid,
++                "name": hname,
++                "billing_mode": str(h.get("billing_mode") or "checked_in"),
++                "nights": max(1, int(h.get("nights") or 1)),
++                "discount": max(0.1, min(1.0, float(h.get("discount") or 1.0))),
++                "roomTypes": rtypes,
++            })
++
++        returned_guests = 0
++        with self._connect(task_id) as conn:
++            conn.execute(
++                "INSERT OR REPLACE INTO meta(key, value) VALUES ('hotels_config', ?)",
++                (json.dumps(normalized, ensure_ascii=False),),
++            )
++            if sync_rooms:
++                all_rooms = [dict(r) for r in conn.execute("SELECT * FROM rooms ORDER BY rowid").fetchall()]
++                for rm in all_rooms:
++                    if rm["hotel_id"] and (rm["hotel_id"] not in valid_hotel_ids or (rm["room_type_id"] and rm["room_type_id"] not in valid_type_ids)):
++                        slots = _normalize_slots(rm["slots_json"])
++                        returned_guests += sum(1 for sl in slots if sl["type"] == "guest")
++                        conn.execute("DELETE FROM rooms WHERE room_id = ?", (rm["room_id"],))
++
++                for h in normalized:
++                    hid = h["id"]
++                    hname = h["name"]
++                    for t_idx, rt in enumerate(h["roomTypes"]):
++                        rtid = rt["id"]
++                        existing = [
++                            dict(r)
++                            for r in conn.execute(
++                                "SELECT * FROM rooms WHERE hotel_id = ? AND room_type_id = ? ORDER BY rowid",
++                                (hid, rtid),
++                            ).fetchall()
++                        ]
++                        for ex in existing:
++                            conn.execute(
++                                "UPDATE rooms SET hotel_name = ?, room_type = ?, capacity = ?, unit_price = ?, updated_at = ? WHERE room_id = ?",
++                                (hname, rt["name"], rt["cap"], rt["unit_price"], now, ex["room_id"]),
++                            )
++                        target_cnt = rt["count"]
++                        if target_cnt > len(existing):
++                            for k in range(1, target_cnt - len(existing) + 1):
++                                seq = len(existing) + k
++                                rid = f"{rtid}_r_{uuid.uuid4().hex[:6]}"
++                                rno = f"{(t_idx + 1) * 100 + seq}"
++                                conn.execute(
++                                    """
++                                    INSERT INTO rooms(
++                                        room_id, hotel_id, room_type_id, hotel_name, room_type, room_no,
++                                        capacity, extra_cap, locked, checked_in, unit_price, slots_json,
++                                        review_state, source_note, updated_at
++                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, '[]', 'confirmed', '酒店配置', ?)
++                                    """,
++                                    (rid, hid, rtid, hname, rt["name"], rno, rt["cap"], rt["unit_price"], now),
++                                )
++                        elif target_cnt < len(existing):
++                            to_remove = len(existing) - target_cnt
++                            parsed_ex = [(ex, _normalize_slots(ex["slots_json"])) for ex in existing]
++                            candidates = (
++                                [ex for ex, sl in reversed(parsed_ex) if len(sl) == 0 and not ex.get("locked")]
++                                + [ex for ex, sl in reversed(parsed_ex) if len(sl) == 0 and ex.get("locked")]
++                                + [ex for ex, sl in reversed(parsed_ex) if len(sl) > 0]
++                            )
++                            for cand in candidates[:to_remove]:
++                                sls = _normalize_slots(cand["slots_json"])
++                                returned_guests += sum(1 for sl in sls if sl["type"] == "guest")
++                                conn.execute("DELETE FROM rooms WHERE room_id = ?", (cand["room_id"],))
++
++        return {"hotels_count": len(normalized), "returned_guests": returned_guests}
++
++    def room_action(self, task_id: str, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
++        """Atomic interactive room actions for the v2 accommodation canvas."""
++        act = str(action or "").strip().lower()
++        data = payload or {}
++        now = _now_iso()
++
++        with self._connect(task_id) as conn:
++            if act == "place_guest":
++                gid = str(data.get("guest_id") or "").strip()
++                rid = str(data.get("room_id") or "").strip()
++                if not gid or not rid:
++                    raise ValueError("缺少人员或目标房间 ID")
++                rm = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
++                if not rm:
++                    raise ValueError("目标房间不存在")
++                cur_slots = _normalize_slots(rm["slots_json"])
++                if any(sl["type"] == "guest" and sl["guest_id"] == gid for sl in cur_slots):
++                    return {"status": "already_in_room"}
++                max_cap = int(rm["capacity"]) + int(rm["extra_cap"] or 0)
++                if len(cur_slots) >= max_cap:
++                    raise ValueError(f"房间 {rm['room_no'] or rid} 已满（{len(cur_slots)}/{max_cap}），如需加床请选中房间后在顶部点「增加床位」")
++                for other in conn.execute("SELECT room_id, slots_json FROM rooms").fetchall():
++                    oslots = _normalize_slots(other["slots_json"])
++                    filtered = [sl for sl in oslots if not (sl["type"] == "guest" and sl["guest_id"] == gid)]
++                    if len(filtered) != len(oslots):
++                        conn.execute(
++                            "UPDATE rooms SET slots_json = ?, updated_at = ? WHERE room_id = ?",
++                            (json.dumps(filtered, ensure_ascii=False), now, other["room_id"]),
++                        )
++                cur_slots.append({"type": "guest", "guest_id": gid})
++                conn.execute(
++                    "UPDATE rooms SET slots_json = ?, updated_at = ? WHERE room_id = ?",
++                    (json.dumps(cur_slots, ensure_ascii=False), now, rid),
++                )
++                return {"status": "placed", "room_id": rid, "guest_id": gid}
++
++            if act == "remove_slot":
++                rid = str(data.get("room_id") or "").strip()
++                idx = int(data.get("slot_index", -1))
++                rm = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
++                if rm:
++                    slots = _normalize_slots(rm["slots_json"])
++                    if 0 <= idx < len(slots):
++                        slots.pop(idx)
++                        conn.execute(
++                            "UPDATE rooms SET slots_json = ?, updated_at = ? WHERE room_id = ?",
++                            (json.dumps(slots, ensure_ascii=False), now, rid),
++                        )
++                return {"status": "removed"}
++
++            if act == "remove_guest_from_all":
++                gid = str(data.get("guest_id") or "").strip()
++                for other in conn.execute("SELECT room_id, slots_json FROM rooms").fetchall():
++                    oslots = _normalize_slots(other["slots_json"])
++                    filtered = [sl for sl in oslots if not (sl["type"] == "guest" and sl["guest_id"] == gid)]
++                    if len(filtered) != len(oslots):
++                        conn.execute(
++                            "UPDATE rooms SET slots_json = ?, updated_at = ? WHERE room_id = ?",
++                            (json.dumps(filtered, ensure_ascii=False), now, other["room_id"]),
++                        )
++                return {"status": "returned_to_pool"}
++
++            if act == "toggle_lock":
++                rid = str(data.get("room_id") or "").strip()
++                rm = conn.execute("SELECT locked FROM rooms WHERE room_id = ?", (rid,)).fetchone()
++                if rm:
++                    nxt = 0 if int(rm["locked"] or 0) else 1
++                    conn.execute("UPDATE rooms SET locked = ?, updated_at = ? WHERE room_id = ?", (nxt, now, rid))
++                    return {"status": "ok", "locked": bool(nxt)}
++                return {"status": "not_found"}
++
++            if act == "toggle_checkin":
++                rid = str(data.get("room_id") or "").strip()
++                rm = conn.execute("SELECT checked_in FROM rooms WHERE room_id = ?", (rid,)).fetchone()
++                if rm:
++                    nxt = 0 if int(rm["checked_in"] or 0) else 1
++                    conn.execute("UPDATE rooms SET checked_in = ?, updated_at = ? WHERE room_id = ?", (nxt, now, rid))
++                    return {"status": "ok", "checked_in": bool(nxt)}
++                return {"status": "not_found"}
++
++            if act == "add_placeholder":
++                rid = str(data.get("room_id") or "").strip()
++                label = str(data.get("label") or "单住占位").strip()
++                rm = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
++                if not rm:
++                    raise ValueError("房间不存在")
++                slots = _normalize_slots(rm["slots_json"])
++                max_cap = int(rm["capacity"]) + int(rm["extra_cap"] or 0)
++                if len(slots) >= max_cap:
++                    raise ValueError("该房间床位已满，无法再设占位")
++                slots.append({"type": "placeholder", "label": label})
++                conn.execute(
++                    "UPDATE rooms SET slots_json = ?, locked = 1, updated_at = ? WHERE room_id = ?",
++                    (json.dumps(slots, ensure_ascii=False), now, rid),
++                )
++                return {"status": "ok", "locked": True}
++
++            if act == "extra_bed":
++                rid = str(data.get("room_id") or "").strip()
++                rm = conn.execute("SELECT extra_cap FROM rooms WHERE room_id = ?", (rid,)).fetchone()
++                if rm:
++                    nxt = int(rm["extra_cap"] or 0) + 1
++                    conn.execute("UPDATE rooms SET extra_cap = ?, locked = 1, updated_at = ? WHERE room_id = ?", (nxt, now, rid))
++                    return {"status": "ok", "extra_cap": nxt}
++                return {"status": "not_found"}
++
++            if act == "reduce_bed":
++                rid = str(data.get("room_id") or "").strip()
++                rm = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
++                if rm and int(rm["extra_cap"] or 0) > 0:
++                    slots = _normalize_slots(rm["slots_json"])
++                    next_max = int(rm["capacity"]) + int(rm["extra_cap"]) - 1
++                    if len(slots) > next_max:
++                        raise ValueError("请先移出多余人员或占位再减少床位")
++                    conn.execute(
++                        "UPDATE rooms SET extra_cap = ?, updated_at = ? WHERE room_id = ?",
++                        (int(rm["extra_cap"]) - 1, now, rid),
++                    )
++                    return {"status": "ok"}
++                return {"status": "noop"}
++
++            if act == "rename_room":
++                rid = str(data.get("room_id") or "").strip()
++                rno = str(data.get("room_no") or "").strip()
++                if rid and rno:
++                    conn.execute("UPDATE rooms SET room_no = ?, updated_at = ? WHERE room_id = ?", (rno, now, rid))
++                return {"status": "ok"}
++
++            if act == "add_one_room":
++                hid = str(data.get("hotel_id") or "").strip()
++                rtid = str(data.get("room_type_id") or "").strip()
++                hname = str(data.get("hotel_name") or "").strip()
++                rtname = str(data.get("room_type") or "标间").strip()
++                cap = max(1, int(data.get("capacity") or 2))
++                uprice = max(0.0, float(data.get("unit_price") or 0))
++                cnt = conn.execute(
++                    "SELECT COUNT(*) FROM rooms WHERE hotel_id = ? AND room_type_id = ?",
++                    (hid, rtid),
++                ).fetchone()[0]
++                rid = f"{rtid}_r_{uuid.uuid4().hex[:6]}"
++                rno = f"{rtname[:1]}{cnt + 1}"
++                conn.execute(
++                    """
++                    INSERT INTO rooms(
++                        room_id, hotel_id, room_type_id, hotel_name, room_type, room_no,
++                        capacity, extra_cap, locked, checked_in, unit_price, slots_json,
++                        review_state, source_note, updated_at
++                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, '[]', 'confirmed', '新增房间', ?)
++                    """,
++                    (rid, hid, rtid, hname, rtname, rno, cap, uprice, now),
++                )
++                return {"status": "ok", "room_id": rid}
++
++            if act == "delete_room":
++                rid = str(data.get("room_id") or "").strip()
++                conn.execute("DELETE FROM rooms WHERE room_id = ?", (rid,))
++                return {"status": "deleted"}
++
++            if act == "clear_unlocked":
++                hid = str(data.get("hotel_id") or "").strip()
++                if hid:
++                    rows_rm = conn.execute("SELECT room_id, slots_json FROM rooms WHERE hotel_id = ? AND COALESCE(locked, 0) = 0", (hid,)).fetchall()
++                else:
++                    rows_rm = conn.execute("SELECT room_id, slots_json FROM rooms WHERE COALESCE(locked, 0) = 0").fetchall()
++                cleared = 0
++                for r in rows_rm:
++                    if _normalize_slots(r["slots_json"]):
++                        conn.execute("UPDATE rooms SET slots_json = '[]', checked_in = 0, updated_at = ? WHERE room_id = ?", (now, r["room_id"]))
++                        cleared += 1
++                return {"status": "ok", "cleared": cleared}
++
++            if act == "rough_assign":
++                hid = str(data.get("hotel_id") or "").strip()
++                guests = [dict(r) for r in conn.execute("SELECT * FROM guests WHERE status = 'active' AND COALESCE(attendance_status, 'confirmed') != 'cancelled'").fetchall()]
++                g_map = {g["guest_id"]: g for g in guests}
++                all_rooms = [dict(r) for r in conn.execute("SELECT * FROM rooms ORDER BY rowid").fetchall()]
++                assigned_gids = {
++                    sl["guest_id"]
++                    for rm in all_rooms
++                    for sl in _normalize_slots(rm["slots_json"])
++                    if sl["type"] == "guest"
++                }
++                unassigned = [g for g in guests if g["guest_id"] not in assigned_gids]
++                if not unassigned:
++                    return {"status": "ok", "placed": 0}
++
++                target_rooms = [rm for rm in all_rooms if (not hid or rm["hotel_id"] == hid) and not int(rm.get("locked") or 0)]
++                rm_slots = {rm["room_id"]: _normalize_slots(rm["slots_json"]) for rm in target_rooms}
++
++                males = sorted([g for g in unassigned if g.get("gender") == "男"], key=lambda x: (x.get("dept") or "", x.get("name") or ""))
++                females = sorted([g for g in unassigned if g.get("gender") != "男"], key=lambda x: (x.get("dept") or "", x.get("name") or ""))
++                queue = males + females
++                placed = 0
++                for g in queue:
++                    chosen = None
++                    for rm in target_rooms:
++                        sls = rm_slots[rm["room_id"]]
++                        max_cap = int(rm["capacity"]) + int(rm.get("extra_cap") or 0)
++                        if not sls or len(sls) >= max_cap:
++                            continue
++                        occs = [g_map[s["guest_id"]] for s in sls if s["type"] == "guest" and s["guest_id"] in g_map]
++                        if occs and all(o.get("gender") == g.get("gender") for o in occs) and any(o.get("dept") == g.get("dept") for o in occs):
++                            chosen = rm
++                            break
++                    if not chosen:
++                        for rm in target_rooms:
++                            sls = rm_slots[rm["room_id"]]
++                            max_cap = int(rm["capacity"]) + int(rm.get("extra_cap") or 0)
++                            if not sls or len(sls) >= max_cap:
++                                continue
++                            occs = [g_map[s["guest_id"]] for s in sls if s["type"] == "guest" and s["guest_id"] in g_map]
++                            if occs and all(o.get("gender") == g.get("gender") for o in occs):
++                                chosen = rm
++                                break
++                    if not chosen:
++                        empties = [rm for rm in target_rooms if len(rm_slots[rm["room_id"]]) == 0]
++                        chosen = next((rm for rm in empties if int(rm["capacity"]) >= 2), empties[0] if empties else None)
++                    if chosen:
++                        rm_slots[chosen["room_id"]].append({"type": "guest", "guest_id": g["guest_id"]})
++                        placed += 1
++
++                for rm in target_rooms:
++                    conn.execute(
++                        "UPDATE rooms SET slots_json = ?, updated_at = ? WHERE room_id = ?",
++                        (json.dumps(rm_slots[rm["room_id"]], ensure_ascii=False), now, rm["room_id"]),
++                    )
++                return {"status": "ok", "placed": placed}
++
++        raise ValueError(f"未知房间操作：{action}")
++
+     # ------------------------------------------------------------------
+     # Board Snapshot & Excel Exports
+     # ------------------------------------------------------------------
+     def get_board(self, task_id: str, view: str = "overview") -> dict[str, Any]:
+         colors = self.get_colors(task_id)
++        trip_column_map: dict[str, str] = {}
++        hotels_config: list[dict[str, Any]] = []
+         with self._connect(task_id) as conn:
+             guests = [dict(r) for r in conn.execute("SELECT * FROM guests WHERE status = 'active' ORDER BY dept, name").fetchall()]
+             trips = [dict(r) for r in conn.execute("SELECT * FROM trips ORDER BY trip_date, trip_time, eta, guest_id").fetchall()]
+@@ -967,8 +1632,20 @@ class LogisticsStore:
+                 tr["route"] = rt
+                 tr["remark"] = rk
+             transfers = [dict(r) for r in conn.execute("SELECT * FROM transfers ORDER BY depart_time, label").fetchall()]
+-            rooms = [dict(r) for r in conn.execute("SELECT * FROM rooms ORDER BY hotel_name, room_no, room_id").fetchall()]
++            rooms = [dict(r) for r in conn.execute("SELECT * FROM rooms ORDER BY rowid").fetchall()]
+             meals = [dict(r) for r in conn.execute("SELECT * FROM meals ORDER BY meal_date, meal_slot, table_no").fetchall()]
++            m_col = conn.execute("SELECT value FROM meta WHERE key = 'trip_column_map'").fetchone()
++            if m_col:
++                try:
++                    trip_column_map = json.loads(m_col["value"]) or {}
++                except Exception:
++                    trip_column_map = {}
++            m_hc = conn.execute("SELECT value FROM meta WHERE key = 'hotels_config'").fetchone()
++            if m_hc:
++                try:
++                    hotels_config = json.loads(m_hc["value"]) or []
++                except Exception:
++                    hotels_config = []
+ 
+         for col_list in (transfers, rooms, meals):
+             for item in col_list:
+@@ -987,24 +1664,61 @@ class LogisticsStore:
+             for x in lst
+             if x.get("review_state") == "human_edited"
+         )
+-        arr_set = {t["guest_id"] for t in trips if t["direction"] == "arrival" and t.get("transport_no")}
+-        roomed_set = {sl["guest_id"] for rm in rooms for sl in rm["slots"] if sl["type"] == "guest"}
+-        picked_set = {sl["guest_id"] for tf in transfers for sl in tf["slots"] if sl["type"] == "guest"}
++        active_guests = [g for g in guests if g.get("attendance_status") != "cancelled"]
++        active_gids = {g["guest_id"] for g in active_guests}
++        arr_set = {t["guest_id"] for t in trips if t["direction"] == "arrival" and t.get("transport_no") and t["guest_id"] in active_gids}
++        roomed_set = {sl["guest_id"] for rm in rooms for sl in rm["slots"] if sl["type"] == "guest" and sl["guest_id"] in active_gids}
++        picked_set = {sl["guest_id"] for tf in transfers for sl in tf["slots"] if sl["type"] == "guest" and sl["guest_id"] in active_gids}
++
++        cancelled_occupied = []
++        for g in guests:
++            if g.get("attendance_status") == "cancelled":
++                gid = g["guest_id"]
++                t_lbls = [tf.get("label") or tf["transfer_id"] for tf in transfers if any(s["type"] == "guest" and s["guest_id"] == gid for s in tf["slots"])]
++                r_lbls = [f"{rm.get('hotel_name', '')} {rm.get('room_no') or rm['room_id']}".strip() for rm in rooms if any(s["type"] == "guest" and s["guest_id"] == gid for s in rm["slots"])]
++                if t_lbls or r_lbls:
++                    cancelled_occupied.append({
++                        "guest_id": gid,
++                        "name": g["name"],
++                        "dept": g.get("dept") or "",
++                        "transfers": t_lbls,
++                        "rooms": r_lbls,
++                    })
++
++        dirty_trips = [tr for tr in trips if tr.get("parse_status") == "dirty" and tr.get("raw_text")]
++        trips_blue = sum(1 for x in (*trips, *transfers) if x.get("review_state") == "agent_pending")
++        rooms_blue = sum(1 for x in rooms if x.get("review_state") == "agent_pending")
++        meals_blue = sum(1 for x in meals if x.get("review_state") == "agent_pending")
++        trips_cf = sum(1 for c in conflicts if c.get("module") in ("trips", "transfers"))
++        rooms_cf = sum(1 for c in conflicts if c.get("module") == "rooms")
++        meals_cf = sum(1 for c in conflicts if c.get("module") == "meals")
+ 
+         return {
+             "view": view,
+             "colors": colors,
++            "trip_column_map": trip_column_map,
++            "hotels_config": hotels_config,
++            "cancelled_occupied": cancelled_occupied,
++            "dirty_trips_count": len(dirty_trips),
+             "counts": {
+                 "total_guests": len(guests),
++                "active_guests": len(active_guests),
+                 "with_arrival_trip": len(arr_set),
+-                "missing_trip": max(0, len(guests) - len(arr_set)),
++                "missing_trip": max(0, len(active_guests) - len(arr_set)),
+                 "unassigned_pickup": max(0, len(arr_set - picked_set)),
+-                "unassigned_room": max(0, len(guests) - len(roomed_set)),
++                "unassigned_room": max(0, len(active_guests) - len(roomed_set)),
+                 "rooms_count": len(rooms),
++                "rooms_checked_in": sum(1 for rm in rooms if int(rm.get("checked_in") or 0)),
+                 "meals_count": len(meals),
+                 "blue_pending": blue_count,
+                 "yellow_locked": yellow_count,
+                 "red_conflicts": len(conflicts),
++                "trips_blue_pending": trips_blue,
++                "rooms_blue_pending": rooms_blue,
++                "meals_blue_pending": meals_blue,
++                "trips_conflicts": trips_cf,
++                "rooms_conflicts": rooms_cf,
++                "meals_conflicts": meals_cf,
+             },
+             "guests": guests,
+             "trips": trips,
+@@ -1020,6 +1734,33 @@ class LogisticsStore:
+         out_dir.mkdir(parents=True, exist_ok=True)
+         exported: list[str] = []
+ 
++        if kind == "trips":
++            arr_map = {t["guest_id"]: t for t in board["trips"] if t["direction"] == "arrival"}
++            dep_map = {t["guest_id"]: t for t in board["trips"] if t["direction"] == "departure"}
++            st_lbl = {"confirmed": "正常", "delayed": "改签/晚到", "cancelled": "未成行"}
++            rows = [["姓名", "部门", "参会状态", "去程日期", "去程航班/车次", "去程时间", "去程出发-到达", "返程日期", "返程航班/车次", "返程时间", "返程出发-到达", "备注"]]
++            for g in board["guests"]:
++                gid = g["guest_id"]
++                at = arr_map.get(gid, {})
++                dt = dep_map.get(gid, {})
++                rows.append([
++                    g["name"],
++                    g.get("dept") or "",
++                    st_lbl.get(g.get("attendance_status") or "confirmed", "正常"),
++                    at.get("trip_date") or "",
++                    at.get("transport_no") or "",
++                    at.get("trip_time") or "",
++                    at.get("route") or "",
++                    dt.get("trip_date") or "",
++                    dt.get("transport_no") or "",
++                    dt.get("trip_time") or "",
++                    dt.get("route") or "",
++                    at.get("remark") or dt.get("remark") or "",
++                ])
++            p = out_dir / "行程与接送汇总表.xlsx"
++            _write_xlsx_table(p, "行程与接送", rows)
++            exported.append(str(p))
++
+         if kind in ("all", "transfers"):
+             rows = [["方向", "车次", "发车时间", "上车点", "司机", "电话", "座位", "乘车人（含占位）"]]
+             for tf in board["transfers"]:
+@@ -1044,7 +1785,7 @@ class LogisticsStore:
+             exported.append(str(p))
+ 
+         if kind in ("all", "rooms"):
+-            rows = [["酒店", "房型", "房号", "入住", "退房", "占用", "入住人（含单住占位）", "备注"]]
++            rows = [["酒店", "房型", "房号", "核定床位", "实际占用", "确认入住", "锁定", "参考单价", "入住人（含单住占位）", "备注"]]
+             for rm in board["rooms"]:
+                 names = [
+                     f"{guest_map.get(sl['guest_id'], {}).get('name', sl['guest_id'])}({guest_map.get(sl['guest_id'], {}).get('gender', '')})"
+@@ -1052,13 +1793,16 @@ class LogisticsStore:
+                     else f"[{sl['label']}]"
+                     for sl in rm["slots"]
+                 ]
++                max_cap = int(rm["capacity"]) + int(rm.get("extra_cap") or 0)
+                 rows.append([
+                     rm["hotel_name"],
+                     rm["room_type"],
+                     rm["room_no"],
+-                    rm["check_in"],
+-                    rm["check_out"],
+-                    f"{len(rm['slots'])}/{rm['capacity']}",
++                    str(max_cap),
++                    str(len(rm["slots"])),
++                    "已入住" if int(rm.get("checked_in") or 0) else "未入住",
++                    "已锁定" if int(rm.get("locked") or 0) else "",
++                    str(rm.get("unit_price") or "") if float(rm.get("unit_price") or 0) > 0 else "",
+                     "、".join(names),
+                     rm["late_arrival_note"] or rm["source_note"],
+                 ])
+diff --git a/server/main.py b/server/main.py
+index a660c1a..c58d9ef 100644
+--- a/server/main.py
++++ b/server/main.py
+@@ -181,7 +181,7 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
+         name="submit_task_for_review",
+         title="回写任务汇总结果与待确认冲突",
+         description=(
+-            "AI 完成汇总或经验执行后调用此工具回写结果：传入 task_id、结构化 Markdown 摘要 summary（多部门/多分类统计请用紧凑 Markdown 表格呈现，首句给结论，不堆公式源码）、"
++            "AI 完成汇总或经验执行后调用此工具回写结果：传入 task_id、简明摘要 summary（默认用自然段或短列表直接汇报，仅在用户明确要求出表或写 @表格 时输出 Markdown 表格，不堆公式源码）、"
+             "主汇总表/产出文件绝对路径列表 artifact_paths、简短增减数字标签 stats_delta（如 '+6 · 共333人' 或纯修改 '±0 · 共333人'），"
+             "以及可选待确认异议 conflicts（建议含 desc/option_a/option_b 及 target_name/dept/meta/affected_count/action_tag；"
+             "口径统一使用 核减/保留/覆盖/重复跳过/残缺跳过）。"
+@@ -810,6 +810,114 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
+         except Exception as exc:
+             return _error_result(str(exc))
+ 
++    @mcp.tool(name="app_sync_trips_from_master", meta=APP_ONLY_META)
++    def app_sync_trips_from_master(
++        task_id: str,
++        column_map: dict[str, str] | None = None,
++    ) -> types.CallToolResult:
++        try:
++            res = storage.sync_logistics_trips_from_master(task_id, column_map=column_map)
++            board = storage.get_logistics_board(task_id)
++            return _ok_result("synced_trips", {"sync_trips_result": res, "logistics_board": board})
++        except Exception as exc:
++            return _error_result(str(exc))
++
++    @mcp.tool(name="app_apply_flight_templates", meta=APP_ONLY_META)
++    def app_apply_flight_templates(task_id: str) -> types.CallToolResult:
++        try:
++            res = storage.apply_logistics_flight_templates(task_id)
++            board = storage.get_logistics_board(task_id)
++            return _ok_result("applied", {"template_result": res, "logistics_board": board})
++        except Exception as exc:
++            return _error_result(str(exc))
++
++    @mcp.tool(name="app_update_guest_attendance", meta=APP_ONLY_META)
++    def app_update_guest_attendance(
++        task_id: str,
++        guest_id: str,
++        attendance_status: str,
++        release_assignments: bool = False,
++    ) -> types.CallToolResult:
++        try:
++            res = storage.update_logistics_guest_attendance(
++                task_id,
++                guest_id,
++                attendance_status,
++                release_assignments=release_assignments,
++            )
++            board = storage.get_logistics_board(task_id)
++            return _ok_result("attendance_updated", {"attendance_result": res, "logistics_board": board})
++        except Exception as exc:
++            return _error_result(str(exc))
++
++    @mcp.tool(name="app_save_hotels_config", meta=APP_ONLY_META)
++    def app_save_hotels_config(
++        task_id: str,
++        hotels_config: list[dict[str, Any]],
++        sync_rooms: bool = True,
++    ) -> types.CallToolResult:
++        try:
++            res = storage.save_logistics_hotels_config(task_id, hotels_config, sync_rooms=sync_rooms)
++            board = storage.get_logistics_board(task_id)
++            return _ok_result("hotels_saved", {"hotels_result": res, "logistics_board": board})
++        except Exception as exc:
++            return _error_result(str(exc))
++
++    @mcp.tool(name="app_logistics_room_action", meta=APP_ONLY_META)
++    def app_logistics_room_action(
++        task_id: str,
++        action: str,
++        payload: dict[str, Any] | None = None,
++    ) -> types.CallToolResult:
++        try:
++            res = storage.logistics_room_action(task_id, action, payload=payload)
++            board = storage.get_logistics_board(task_id)
++            return _ok_result("room_updated", {"action_result": res, "logistics_board": board})
++        except Exception as exc:
++            return _error_result(str(exc))
++
++    @mcp.tool(name="app_clean_dirty_trips_with_agy", meta=APP_ONLY_META)
++    def app_clean_dirty_trips_with_agy(task_id: str) -> types.CallToolResult:
++        try:
++            board = storage.get_logistics_board(task_id)
++            g_map = {g["guest_id"]: g for g in board.get("guests", [])}
++            dirty = [
++                tr for tr in board.get("trips", [])
++                if tr.get("parse_status") == "dirty" and tr.get("raw_text")
++            ]
++            if not dirty:
++                return _ok_result("none_dirty", {"dirty_count": 0})
++            lines = [
++                "【行程残余非规范项清洗（不动原表）】以下仅列出 Python 正则未能拆解的少数原始行程文本。",
++                "请逐条拆解出 trip_date（YYYY-MM-DD 或 MM-DD）、transport_no（航班号/车次）、trip_time（HH:MM）、route（出发-到达）、remark（备注），",
++                "然后直接调用 `logistics_upsert(task_id, kind='trips', items=[...])` 回写入库（每条务必带上对应的 trip_id、guest_id、direction），严禁修改原 Excel 主表：",
++            ]
++            for tr in dirty[:60]:
++                g = g_map.get(tr["guest_id"], {})
++                dir_cn = "返程" if tr.get("direction") == "departure" else "去程"
++                lines.append(
++                    f"- trip_id={tr['trip_id']} | guest_id={tr['guest_id']} | {g.get('name', '')}({g.get('dept', '')}) | {dir_cn} | 原文：{tr.get('raw_text', '')}"
++                )
++            hint = "\n".join(lines)
++            rung_online = False
++            prompt_text = ""
++            if storage.get_doorbell_status(task_id)["online"]:
++                storage.ring_doorbell(task_id=task_id, extra_resolution_note=hint)
++                rung_online = True
++            else:
++                prompt_text = storage.build_dispatch_prompt(
++                    task_id,
++                    extra_resolution_note=hint,
++                    attach_doorbell_loop=True,
++                )
++            snap = storage.get_snapshot()
++            snap["rung_online"] = rung_online
++            snap["dispatch_prompt"] = prompt_text
++            snap["dirty_count"] = len(dirty)
++            return _ok_result("dispatched_clean", snap)
++        except Exception as exc:
++            return _error_result(str(exc))
++
+     @mcp.tool(name="app_unlock_field", meta=APP_ONLY_META)
+     def app_unlock_field(task_id: str, entity_key: str, field: str) -> types.CallToolResult:
+         try:
+diff --git a/server/prompts.py b/server/prompts.py
+index c4e44d4..5a4138f 100644
+--- a/server/prompts.py
++++ b/server/prompts.py
+@@ -55,7 +55,7 @@ class PromptsMixin:
+                 lines.append(f"【本阶段披露列（{stage_code}）】重点关注：{', '.join(v_cols)}；优先调用 `inspect_master_table(task_id=\"{tid_val}\")` 读取本阶段视图与 Excel 校验公式结果。")
+             if v_checks:
+                 lines.append(f"【本阶段校验公式列】{', '.join(v_checks)}（直接采信结构化校验结果，不必肉眼逐行复算）。")
+-        lines.append("【交付展示规范（Markdown 结构化输出）】看板 `summary` 原生支持 Markdown 排版（表格、列表、加粗）：1) 首句用 1 句话交代结论与结果；2) 凡涉及多部门/多分类/多人员的统计、核对或明细（≥3 项），必须直接输出紧凑 Markdown 表格（如 `| 部门 | 客户 | 工作人员 | 合计 |`），严禁把统计数据挤成一整段纯文字；3) 面向业务阅读，不要把大段 Excel 公式源码或单元格坐标（如 `COUNTIFS(...)`、`R2~R9`）贴进正文，除非用户明确追问公式写法。")
++        lines.append("【交付展示规范】看板 `summary` 支持轻量 Markdown 排版：1) 默认用 1 句结论 + 简洁自然段或短列表直接汇报，不要自动输出 Markdown 表格；2) 仅当用户明确要求「给表格 / 出表」或写 `@表格` 时，再输出紧凑 Markdown 表格；3) 面向业务阅读，不要把大段 Excel 公式源码或单元格坐标贴进正文，除非用户明确追问。")
+         if locks_cnt > 0:
+             lines.append(f"当前已沉淀 {locks_cnt} 条字段级保护锁（`human_verified` 等高优记录严禁被旧分表静默覆盖）。")
+         return lines
+diff --git a/server/storage.py b/server/storage.py
+index c9ff6a2..edb9a5a 100644
+--- a/server/storage.py
++++ b/server/storage.py
+@@ -2733,3 +2733,64 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
+         out_dir = Path(ws) / "保障导出" if ws and Path(ws).exists() else (self.inbox_dir / task_id / "保障导出")
+         paths = self.logistics.export_excel(task_id, out_dir, kind=kind)
+         return {"exported_paths": paths}
++
++    def sync_logistics_trips_from_master(
++        self,
++        task_id: str,
++        column_map: dict[str, str] | None = None,
++    ) -> dict[str, Any]:
++        with self._tasks_lock():
++            task = self.get_task(task_id)
++            if task is None:
++                raise KeyError(f"Task not found: {task_id}")
++            master_path = self._resolve_master_path(task)
++        if not master_path or not Path(master_path).exists():
++            raise FileNotFoundError("未找到可用的主汇总表，请先绑定主表路径。")
++        return self.logistics.sync_trips_from_master(task_id, master_path, column_map=column_map)
++
++    def apply_logistics_flight_templates(self, task_id: str) -> dict[str, Any]:
++        with self._tasks_lock():
++            if self.get_task(task_id) is None:
++                raise KeyError(f"Task not found: {task_id}")
++        return self.logistics.apply_flight_templates(task_id)
++
++    def update_logistics_guest_attendance(
++        self,
++        task_id: str,
++        guest_id: str,
++        attendance_status: str,
++        *,
++        release_assignments: bool = False,
++    ) -> dict[str, Any]:
++        with self._tasks_lock():
++            if self.get_task(task_id) is None:
++                raise KeyError(f"Task not found: {task_id}")
++        return self.logistics.update_guest_attendance(
++            task_id,
++            guest_id,
++            attendance_status,
++            release_assignments=release_assignments,
++        )
++
++    def save_logistics_hotels_config(
++        self,
++        task_id: str,
++        hotels_config: list[dict[str, Any]],
++        *,
++        sync_rooms: bool = True,
++    ) -> dict[str, Any]:
++        with self._tasks_lock():
++            if self.get_task(task_id) is None:
++                raise KeyError(f"Task not found: {task_id}")
++        return self.logistics.save_hotels_config(task_id, hotels_config, sync_rooms=sync_rooms)
++
++    def logistics_room_action(
++        self,
++        task_id: str,
++        action: str,
++        payload: dict[str, Any] | None = None,
++    ) -> dict[str, Any]:
++        with self._tasks_lock():
++            if self.get_task(task_id) is None:
++                raise KeyError(f"Task not found: {task_id}")
++        return self.logistics.room_action(task_id, action, payload=payload)
+diff --git a/tests/test_logistics.py b/tests/test_logistics.py
+index e60412a..541ba5f 100644
+--- a/tests/test_logistics.py
++++ b/tests/test_logistics.py
+@@ -203,5 +203,96 @@ class LogisticsEngineTests(unittest.TestCase):
+             self.assertTrue(Path(p_str).exists())
+ 
+ 
++
++    def test_v113_master_trip_preclean_templates_linkage_and_rooms_v2(self) -> None:
++        # 1. Master Excel with messy + clean flight columns (read-only)
++        master2 = self.ws / "黑河总表.xlsx"
++        _write_minimal_xlsx(
++            master2,
++            [
++                ["姓名", "部门", "性别", "手机号", "身份证", "去程时间", "去程航班号", "返程时间", "返程航班号", "备注"],
++                ["陈波", "一部", "男", "13800000001", "110101199001011234", "2026-12-15 14:30 北京-黑河", "CA1635", "2026-12-18 10:00", "CA1636", ""],
++                ["陈波", "二部", "男", "13800000002", "110101199001013456", "12月15日", "CA1635", "", "", "同航班缺时间"],
++                ["赵敏", "一部", "女", "13800000003", "110101199001017781", "15号下午先飞哈尔滨再转车", "待定", "", "", "带小孩"],
++                ["孙丽", "一部", "女", "13800000004", "110101199001013308", "", "", "", "", ""],
++            ],
++        )
++        t2 = self.storage.create_task(title="黑河活动v113", workspace_dir=str(self.ws))
++        tid2 = t2["id"]
++        self.storage.update_task_meta(tid2, master_file=str(master2))
++        self.storage.sync_logistics_guests(tid2)
++
++        # Column-mapped read-only sync & regex pre-clean (F=去程时间, G=去程航班号, H=返程时间, I=返程航班号, J=备注)
++        res_sync = self.storage.sync_logistics_trips_from_master(
++            tid2,
++            column_map={"arr_time_col": "F", "arr_no_col": "G", "dep_time_col": "H", "dep_no_col": "I", "remark_col": "J"},
++        )
++        self.assertGreaterEqual(res_sync["cleaned"], 3)
++        self.assertEqual(res_sync["dirty"], 1)
++
++        # Missing trip (孙丽) must NOT trigger a bogus red conflict
++        board0 = self.storage.get_logistics_board(tid2)
++        self.assertEqual(board0["counts"]["trips_conflicts"], 0)
++        self.assertEqual(board0["dirty_trips_count"], 1)
++
++        # Same-day same-flight template propagation (2026-12-15 / 12-15 align via normalized date)
++        # Set 2nd 陈波 to exact date 2026-12-15 to test template propagation
++        self.storage.upsert_logistics_items(
++            tid2,
++            "trips",
++            [{"trip_id": "trp_arr_二部::陈波", "guest_id": "二部::陈波", "direction": "arrival", "trip_date": "2026-12-15", "transport_no": "CA1635"}],
++            actor="rule",
++        )
++        tpl_res = self.storage.apply_logistics_flight_templates(tid2)
++        self.assertEqual(tpl_res["updated_count"], 1)
++
++        # Multi-hotel config + room v2 actions (check-in, lock, global unique move, rough assign)
++        self.storage.save_logistics_hotels_config(
++            tid2,
++            [
++                {
++                    "id": "h_siji",
++                    "name": "四季酒店",
++                    "billing_mode": "checked_in",
++                    "nights": 2,
++                    "discount": 0.9,
++                    "roomTypes": [
++                        {"id": "rt_king", "name": "大床房", "cap": 1, "count": 2, "unit_price": 420, "order": 1},
++                        {"id": "rt_twin", "name": "标间", "cap": 2, "count": 2, "unit_price": 380, "order": 2},
++                    ],
++                }
++            ],
++        )
++        b_rooms = self.storage.get_logistics_board(tid2)["rooms"]
++        self.assertEqual(len(b_rooms), 4)
++        r0 = b_rooms[0]["room_id"]
++        r1 = b_rooms[1]["room_id"]
++        self.storage.logistics_room_action(tid2, "place_guest", {"room_id": r0, "guest_id": "一部::陈波"})
++        self.storage.logistics_room_action(tid2, "toggle_checkin", {"room_id": r0})
++        self.storage.logistics_room_action(tid2, "toggle_lock", {"room_id": r0})
++        # Moving 一部::陈波 to r1 must auto-remove from r0 (strict global uniqueness)
++        self.storage.logistics_room_action(tid2, "place_guest", {"room_id": r1, "guest_id": "一部::陈波"})
++        b_after_move = self.storage.get_logistics_board(tid2)
++        r0_after = next(x for x in b_after_move["rooms"] if x["room_id"] == r0)
++        self.assertEqual(len(r0_after["slots"]), 0)
++        self.assertEqual(b_after_move["counts"]["rooms_checked_in"], 1)
++
++        # Cross-table linkage: mark 一部::陈波 cancelled -> triggers cancelled_occupied, then 1-click release!
++        self.storage.update_logistics_guest_attendance(tid2, "一部::陈波", "cancelled", release_assignments=False)
++        b_cancel = self.storage.get_logistics_board(tid2)
++        self.assertEqual(len(b_cancel["cancelled_occupied"]), 1)
++        rel = self.storage.update_logistics_guest_attendance(tid2, "一部::陈波", "cancelled", release_assignments=True)
++        self.assertEqual(rel["released_rooms"], 1)
++        b_released = self.storage.get_logistics_board(tid2)
++        self.assertEqual(len(b_released["cancelled_occupied"]), 0)
++        # Original trip record is preserved (audit trail)
++        self.assertTrue(any(t["guest_id"] == "一部::陈波" for t in b_released["trips"]))
++
++        # Single-tab export for trips
++        exp_trips = self.storage.export_logistics_excel(tid2, kind="trips")
++        self.assertEqual(len(exp_trips["exported_paths"]), 1)
++        self.assertTrue(Path(exp_trips["exported_paths"][0]).exists())
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/ui/src/app.js b/ui/src/app.js
+index bc0f2d4..b2abb57 100644
+--- a/ui/src/app.js
++++ b/ui/src/app.js
+@@ -1540,15 +1540,477 @@ document.addEventListener('click', async (ev) => {
+ 
+     case 'approve-logistics-blue': {
+       const tid = target.getAttribute('data-id');
++      const kindsAttr = target.getAttribute('data-kinds') || '';
++      const kinds = kindsAttr ? kindsAttr.split(',').map((x) => x.trim()).filter(Boolean) : undefined;
+       if (!tid) return;
+       try {
+-        const res = await callAppTool('app_approve_logistics_blue', { task_id: tid });
++        const res = await callAppTool('app_approve_logistics_blue', { task_id: tid, ...(kinds ? { kinds } : {}) });
+         const sc = res?.structuredContent;
+         if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
+-        showToast(`已一键通过 ${sc?.approve_result?.approved || 0} 项 AGY 整理记录`, 'check');
++        showToast(`已确认 ${sc?.approve_result?.approved || 0} 项更新`, 'check');
+         render();
+       } catch (err) {
+-        showToast(err?.message || '批量通过失败', 'alert');
++        showToast(err?.message || '确认更新失败', 'alert');
++      }
++      break;
++    }
++
++    case 'toggle-logistics-export-menu': {
++      state.logisticsExportMenuOpen = !state.logisticsExportMenuOpen;
++      render();
++      break;
++    }
++
++    case 'toggle-colmap-popover': {
++      state.logisticsColMapOpen = !state.logisticsColMapOpen;
++      render();
++      break;
++    }
++
++    case 'sync-trips-from-master': {
++      const tid = target.getAttribute('data-id');
++      if (!tid) return;
++      const draftMap = state.logisticsColMapDraft?.[tid] || state.logisticsBoards?.[tid]?.trip_column_map || {};
++      try {
++        const res = await callAppTool('app_sync_trips_from_master', { task_id: tid, column_map: draftMap });
++        const sc = res?.structuredContent;
++        if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
++        const r = sc?.sync_trips_result || {};
++        state.logisticsColMapOpen = false;
++        showToast(`原表预清洗完成：规则识别 ${r.cleaned || 0} 条，待 AGY 清洗 ${r.dirty || 0} 条`, 'check');
++        render();
++      } catch (err) {
++        showToast(err?.message || '读取原表行程失败', 'alert');
++      }
++      break;
++    }
++
++    case 'apply-flight-templates': {
++      const tid = target.getAttribute('data-id');
++      if (!tid) return;
++      try {
++        const res = await callAppTool('app_apply_flight_templates', { task_id: tid });
++        const sc = res?.structuredContent;
++        if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
++        const r = sc?.template_result || {};
++        showToast(r.updated_count > 0 ? `已按 ${r.templates_found} 个航班模板自动补齐 ${r.updated_count} 条行程` : '暂无可按同航班补齐的空缺项', 'check');
++        render();
++      } catch (err) {
++        showToast(err?.message || '同航班补齐失败', 'alert');
++      }
++      break;
++    }
++
++    case 'clean-dirty-trips-agy': {
++      const tid = target.getAttribute('data-id');
++      if (!tid) return;
++      try {
++        const res = await callAppTool('app_clean_dirty_trips_with_agy', { task_id: tid });
++        const sc = res?.structuredContent;
++        if (sc?.dirty_count === 0) {
++          showToast('当前没有需要 AGY 清洗的未识别项', 'check');
++          return;
++        }
++        if (sc?.rung_online) {
++          showToast(`已将 ${sc.dirty_count} 条未识别行程发给 AGY 清洗入库`, 'bell');
++        } else if (sc?.dispatch_prompt) {
++          await copyText(sc.dispatch_prompt, `专属会话离线，已复制 ${sc.dirty_count} 条清洗指令`);
++        }
++        render();
++      } catch (err) {
++        showToast(err?.message || '派发 AGY 清洗失败', 'alert');
++      }
++      break;
++    }
++
++    case 'release-cancelled-guest': {
++      const tid = target.getAttribute('data-id');
++      const gid = target.getAttribute('data-gid');
++      if (!tid || !gid) return;
++      try {
++        const res = await callAppTool('app_update_guest_attendance', {
++          task_id: tid,
++          guest_id: gid,
++          attendance_status: 'cancelled',
++          release_assignments: true,
++        });
++        const sc = res?.structuredContent;
++        if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
++        const ar = sc?.attendance_result || {};
++        showToast(`已释放接机 ${ar.released_transfers || 0} 处、床位 ${ar.released_rooms || 0} 处（原行程已留痕）`, 'check');
++        render();
++      } catch (err) {
++        showToast(err?.message || '释放失败', 'alert');
++      }
++      break;
++    }
++
++    case 'rm2-select-hotel': {
++      const tid = target.getAttribute('data-id');
++      const hid = target.getAttribute('data-hid');
++      if (!tid || !hid) return;
++      state.roomActiveHotelByTask[tid] = hid;
++      state.roomSelectedByTask[tid] = '';
++      render();
++      break;
++    }
++
++    case 'rm2-toggle-pool': {
++      const tid = target.getAttribute('data-id');
++      if (!tid) return;
++      state.roomPoolCollapsedByTask[tid] = !state.roomPoolCollapsedByTask[tid];
++      render();
++      break;
++    }
++
++    case 'rm2-sex-filter': {
++      const tid = target.getAttribute('data-id');
++      const sex = target.getAttribute('data-sex') || '';
++      if (!tid) return;
++      state.roomSexFilterByTask[tid] = sex;
++      render();
++      break;
++    }
++
++    case 'rm2-clear-sel': {
++      const tid = target.getAttribute('data-id');
++      if (tid) { state.roomSelectedByTask[tid] = ''; render(); }
++      break;
++    }
++
++    case 'rm2-open-picker': {
++      const tid = target.getAttribute('data-id');
++      const rid = target.getAttribute('data-rid');
++      if (!tid || !rid) return;
++      state.roomPickerModal = { taskId: tid, roomId: rid, query: '' };
++      render();
++      setTimeout(() => {
++        const inp = document.getElementById('rm2PickerInput');
++        if (inp) inp.focus();
++      }, 20);
++      break;
++    }
++
++    case 'rm2-close-picker': {
++      state.roomPickerModal = null;
++      render();
++      break;
++    }
++
++    case 'rm2-pick-guest': {
++      const tid = target.getAttribute('data-id');
++      const rid = target.getAttribute('data-rid');
++      const gid = target.getAttribute('data-gid');
++      if (!tid || !rid || !gid) return;
++      state.roomPickerModal = null;
++      try {
++        const res = await callAppTool('app_logistics_room_action', {
++          task_id: tid,
++          action: 'place_guest',
++          payload: { room_id: rid, guest_id: gid },
++        });
++        if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
++        showToast('已调入房间（若原在其他房间已自动空出）', 'check');
++        render();
++      } catch (err) {
++        showToast(err?.message || '调入失败', 'alert');
++        render();
++      }
++      break;
++    }
++
++    case 'rm2-rm-slot': {
++      const tid = target.getAttribute('data-id');
++      const rid = target.getAttribute('data-rid');
++      const idx = Number(target.getAttribute('data-idx'));
++      if (!tid || !rid) return;
++      try {
++        const res = await callAppTool('app_logistics_room_action', {
++          task_id: tid,
++          action: 'remove_slot',
++          payload: { room_id: rid, slot_index: idx },
++        });
++        if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
++        render();
++      } catch (err) {
++        showToast(err?.message || '移出失败', 'alert');
++      }
++      break;
++    }
++
++    case 'rm2-room-op': {
++      const tid = target.getAttribute('data-id');
++      const op = target.getAttribute('data-op');
++      const rid = target.getAttribute('data-rid');
++      if (!tid || !op || !rid) return;
++      try {
++        const res = await callAppTool('app_logistics_room_action', {
++          task_id: tid,
++          action: op,
++          payload: { room_id: rid },
++        });
++        if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
++        if (op === 'delete_room') state.roomSelectedByTask[tid] = '';
++        render();
++      } catch (err) {
++        showToast(err?.message || '房间操作失败', 'alert');
++      }
++      break;
++    }
++
++    case 'rm2-add-one-room': {
++      const tid = target.getAttribute('data-id');
++      if (!tid) return;
++      try {
++        const res = await callAppTool('app_logistics_room_action', {
++          task_id: tid,
++          action: 'add_one_room',
++          payload: {
++            hotel_id: target.getAttribute('data-hid') || '',
++            hotel_name: target.getAttribute('data-hname') || '',
++            room_type_id: target.getAttribute('data-rtid') || '',
++            room_type: target.getAttribute('data-rtname') || '标间',
++            capacity: Number(target.getAttribute('data-cap') || 2),
++            unit_price: Number(target.getAttribute('data-price') || 0),
++          },
++        });
++        if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
++        showToast('已新增 1 间房', 'check');
++        render();
++      } catch (err) {
++        showToast(err?.message || '新增房间失败', 'alert');
++      }
++      break;
++    }
++
++    case 'rm2-clear-unlocked': {
++      const tid = target.getAttribute('data-id');
++      const hid = target.getAttribute('data-hid') || '';
++      if (!tid) return;
++      try {
++        const res = await callAppTool('app_logistics_room_action', {
++          task_id: tid,
++          action: 'clear_unlocked',
++          payload: { hotel_id: hid },
++        });
++        const sc = res?.structuredContent;
++        if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
++        showToast(`已清空 ${sc?.action_result?.cleared || 0} 间未锁房间（锁定房未受影响）`, 'check');
++        render();
++      } catch (err) {
++        showToast(err?.message || '清空失败', 'alert');
++      }
++      break;
++    }
++
++    case 'rm2-rough-assign': {
++      const tid = target.getAttribute('data-id');
++      const hid = target.getAttribute('data-hid') || '';
++      if (!tid) return;
++      try {
++        const res = await callAppTool('app_logistics_room_action', {
++          task_id: tid,
++          action: 'rough_assign',
++          payload: { hotel_id: hid },
++        });
++        const sc = res?.structuredContent;
++        if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
++        showToast(`已按「男女分开 · 同部门优先」粗排 ${sc?.action_result?.placed || 0} 人`, 'check');
++        render();
++      } catch (err) {
++        showToast(err?.message || '自动粗排失败', 'alert');
++      }
++      break;
++    }
++
++    case 'rm2-open-hotel-modal': {
++      const tid = target.getAttribute('data-id');
++      const mode = target.getAttribute('data-mode') || 'add';
++      const hid = target.getAttribute('data-hid') || '';
++      const board = state.logisticsBoards?.[tid];
++      if (!tid || !board) return;
++      if (mode === 'add') {
++        state.hotelConfigModal = {
++          taskId: tid,
++          mode: 'add',
++          hotelId: '',
++          confirmDelete: false,
++          name: '',
++          types: [
++            { id: '', name: '套房', cap: 1, count: 1, unit_price: 880 },
++            { id: '', name: '大床房', cap: 1, count: 10, unit_price: 420 },
++            { id: '', name: '标间', cap: 2, count: 10, unit_price: 380 },
++          ],
++        };
++      } else {
++        const cfg = Array.isArray(board.hotels_config) ? board.hotels_config : [];
++        const h = cfg.find((x) => x.id === hid);
++        const hRooms = (board.rooms || []).filter((r) => (r.hotel_id ? r.hotel_id === hid : false));
++        state.hotelConfigModal = {
++          taskId: tid,
++          mode: 'edit',
++          hotelId: hid,
++          confirmDelete: false,
++          name: h?.name || '酒店',
++          types: (h?.roomTypes || []).map((t) => ({
++            id: t.id,
++            name: t.name,
++            cap: t.cap,
++            count: hRooms.filter((r) => r.room_type_id === t.id).length || t.count || 1,
++            unit_price: t.unit_price || 0,
++          })),
++        };
++      }
++      render();
++      break;
++    }
++
++    case 'rm2-close-hotel-modal': {
++      state.hotelConfigModal = null;
++      render();
++      break;
++    }
++
++    case 'rm2-hm-add-type': {
++      if (state.hotelConfigModal) {
++        state.hotelConfigModal.types.push({ id: '', name: '三人间', cap: 3, count: 2, unit_price: 500 });
++        render();
++      }
++      break;
++    }
++
++    case 'rm2-hm-del-type': {
++      const idx = Number(target.getAttribute('data-idx'));
++      if (state.hotelConfigModal && state.hotelConfigModal.types.length > 1) {
++        state.hotelConfigModal.types.splice(idx, 1);
++        render();
++      }
++      break;
++    }
++
++    case 'rm2-hm-arm-del': {
++      if (state.hotelConfigModal) {
++        state.hotelConfigModal.confirmDelete = true;
++        render();
++      }
++      break;
++    }
++
++    case 'rm2-hm-confirm-del': {
++      const tid = target.getAttribute('data-id');
++      const hm = state.hotelConfigModal;
++      const board = state.logisticsBoards?.[tid];
++      if (!tid || !hm || !board) return;
++      const nextCfg = (board.hotels_config || []).filter((h) => h.id !== hm.hotelId);
++      try {
++        const res = await callAppTool('app_save_hotels_config', { task_id: tid, hotels_config: nextCfg, sync_rooms: true });
++        if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
++        state.hotelConfigModal = null;
++        state.roomSelectedByTask[tid] = '';
++        showToast('已删除该酒店，原入住人员已退回待分房', 'check');
++        render();
++      } catch (err) {
++        showToast(err?.message || '删除酒店失败', 'alert');
++      }
++      break;
++    }
++
++    case 'rm2-hm-save': {
++      const tid = target.getAttribute('data-id');
++      const hm = state.hotelConfigModal;
++      const board = state.logisticsBoards?.[tid];
++      if (!tid || !hm || !board) return;
++      const hName = (hm.name || '').trim();
++      if (!hName) { showToast('请输入酒店名称', 'alert'); return; }
++      const existingCfg = Array.isArray(board.hotels_config) ? JSON.parse(JSON.stringify(board.hotels_config)) : [];
++      let nextHotelId = hm.hotelId;
++      if (hm.mode === 'add') {
++        nextHotelId = `h_${Date.now()}`;
++        existingCfg.push({
++          id: nextHotelId,
++          name: hName,
++          billing_mode: 'checked_in',
++          nights: 1,
++          discount: 1.0,
++          roomTypes: hm.types.map((t, i) => ({
++            id: `${nextHotelId}_rt_${i + 1}`,
++            name: (t.name || '标间').trim(),
++            cap: Math.max(1, Number(t.cap) || 1),
++            count: Math.max(1, Number(t.count) || 1),
++            unit_price: Math.max(0, Number(t.unit_price) || 0),
++            order: i + 1,
++          })),
++        });
++      } else {
++        const tgt = existingCfg.find((h) => h.id === hm.hotelId);
++        if (tgt) {
++          tgt.name = hName;
++          tgt.roomTypes = hm.types.map((t, i) => ({
++            id: t.id || `${tgt.id}_rt_${Date.now()}_${i}`,
++            name: (t.name || '标间').trim(),
++            cap: Math.max(1, Number(t.cap) || 1),
++            count: Math.max(1, Number(t.count) || 1),
++            unit_price: Math.max(0, Number(t.unit_price) || 0),
++            order: i + 1,
++          }));
++        }
++      }
++      try {
++        const res = await callAppTool('app_save_hotels_config', { task_id: tid, hotels_config: existingCfg, sync_rooms: true });
++        if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
++        state.roomActiveHotelByTask[tid] = nextHotelId;
++        state.hotelConfigModal = null;
++        showToast(`已保存「${hName}」酒店配置`, 'check');
++        render();
++      } catch (err) {
++        showToast(err?.message || '保存酒店配置失败', 'alert');
++      }
++      break;
++    }
++
++    case 'rm2-open-fee-modal': {
++      const tid = target.getAttribute('data-id');
++      const hid = target.getAttribute('data-hid');
++      const board = state.logisticsBoards?.[tid];
++      const h = (board?.hotels_config || []).find((x) => x.id === hid);
++      if (!tid || !hid) return;
++      state.roomFeeModal = {
++        taskId: tid,
++        hotelId: hid,
++        billing_mode: h?.billing_mode || 'checked_in',
++        nights: h?.nights || 1,
++        discount: h?.discount || 1.0,
++      };
++      render();
++      break;
++    }
++
++    case 'rm2-close-fee-modal': {
++      state.roomFeeModal = null;
++      render();
++      break;
++    }
++
++    case 'rm2-save-fee-settings': {
++      const tid = target.getAttribute('data-id');
++      const fm = state.roomFeeModal;
++      const board = state.logisticsBoards?.[tid];
++      if (!tid || !fm || !board) return;
++      const cfg = JSON.parse(JSON.stringify(board.hotels_config || []));
++      const h = cfg.find((x) => x.id === fm.hotelId);
++      if (h) {
++        h.billing_mode = fm.billing_mode || 'checked_in';
++        h.nights = Math.max(1, Number(fm.nights || 1));
++        h.discount = Math.max(0.1, Math.min(1, Number(fm.discount || 1)));
++      }
++      try {
++        const res = await callAppTool('app_save_hotels_config', { task_id: tid, hotels_config: cfg, sync_rooms: false });
++        if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
++        state.roomFeeModal = null;
++        showToast('已保存房费核算口径', 'check');
++        render();
++      } catch (err) {
++        showToast(err?.message || '保存失败', 'alert');
+       }
+       break;
+     }
+@@ -1579,7 +2041,7 @@ document.addEventListener('click', async (ev) => {
+       try {
+         const res = await callAppTool('app_export_logistics_excel', { task_id: tid, kind });
+         const paths = res?.structuredContent?.exported_paths || [];
+-        showToast(`已导出 ${paths.length} 份保障表格至「保障导出」目录`, 'check');
++        state.logisticsExportMenuOpen = false; render(); showToast(`已导出 ${paths.length} 份保障表格至「保障导出」目录`, 'check');
+       } catch (err) {
+         showToast(err?.message || '导出表格失败', 'alert');
+       }
+@@ -2818,3 +3280,192 @@ window.addEventListener('focus', () => {
+       if (k) state.logisticsNoteDrafts[k] = el.value;
+     }
+   });
++
++// v1.1.3 Logistics & Rooms v2 interactive delegated listeners
++(() => {
++  let rm2DragGuest = null;
++
++  document.addEventListener('click', (e) => {
++    const t = e.target;
++    if (!t || !t.closest) return;
++    if (t.closest('[data-action]') || t.closest('[data-stop-prop]') || t.closest('input,select')) return;
++    const card = t.closest('[data-rm2-room-card]');
++    if (card) {
++      const tid = card.getAttribute('data-task-id');
++      const rid = card.getAttribute('data-rm2-room-card');
++      if (tid && rid) {
++        state.roomSelectedByTask[tid] = state.roomSelectedByTask[tid] === rid ? '' : rid;
++        render();
++      }
++    }
++  });
++
++  document.addEventListener('input', (e) => {
++    const el = e.target;
++    if (!el || !el.matches) return;
++    if (el.matches('input[data-colmap-key]')) {
++      const tid = el.getAttribute('data-id');
++      const k = el.getAttribute('data-colmap-key');
++      if (tid && k) {
++        state.logisticsColMapDraft[tid] = { ...(state.logisticsBoards?.[tid]?.trip_column_map || {}), ...(state.logisticsColMapDraft[tid] || {}), [k]: el.value.toUpperCase() };
++      }
++      return;
++    }
++    if (el.matches('input[data-rm2-search-id]')) {
++      const tid = el.getAttribute('data-rm2-search-id');
++      if (tid) {
++        state.roomSearchByTask[tid] = el.value;
++        render();
++        const ref = document.querySelector(`input[data-rm2-search-id="${tid}"]`);
++        if (ref) { ref.focus(); ref.setSelectionRange(ref.value.length, ref.value.length); }
++      }
++      return;
++    }
++    if (el.id === 'rm2PickerInput' && state.roomPickerModal) {
++      state.roomPickerModal.query = el.value;
++      render();
++      const ref = document.getElementById('rm2PickerInput');
++      if (ref) { ref.focus(); ref.setSelectionRange(ref.value.length, ref.value.length); }
++      return;
++    }
++    if (el.matches('input[data-hm-field="name"]') && state.hotelConfigModal) {
++      state.hotelConfigModal.name = el.value;
++      return;
++    }
++    if (el.matches('input[data-hm-idx]') && state.hotelConfigModal) {
++      const idx = Number(el.getAttribute('data-hm-idx'));
++      const tf = el.getAttribute('data-hm-tf');
++      if (state.hotelConfigModal.types[idx]) {
++        state.hotelConfigModal.types[idx][tf] = tf === 'name' ? el.value : Number(el.value || 0);
++        if (tf === 'cap' || tf === 'count') render();
++      }
++      return;
++    }
++    if (el.matches('[data-fee-field]') && state.roomFeeModal) {
++      const fld = el.getAttribute('data-fee-field');
++      state.roomFeeModal[fld] = fld === 'billing_mode' ? el.value : Number(el.value || 1);
++      render();
++    }
++  });
++
++  document.addEventListener('change', async (e) => {
++    const el = e.target;
++    if (!el || !el.matches) return;
++    if (el.matches('select[data-att-guest]')) {
++      const tid = el.getAttribute('data-id');
++      const gid = el.getAttribute('data-att-guest');
++      const st = el.value;
++      if (!tid || !gid) return;
++      try {
++        const res = await callAppTool('app_update_guest_attendance', {
++          task_id: tid,
++          guest_id: gid,
++          attendance_status: st,
++          release_assignments: false,
++        });
++        if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
++        showToast(st === 'cancelled' ? '已标为未成行（行程已留痕，如有占房/接机请点上方核实释放）' : '已更新参会状态', 'check');
++        render();
++      } catch (err) {
++        showToast(err?.message || '更新参会状态失败', 'alert');
++      }
++      return;
++    }
++    if (el.matches('input[data-rm2-room-no]')) {
++      const tid = el.getAttribute('data-task-id');
++      const rid = el.getAttribute('data-rm2-room-no');
++      const rno = el.value.trim();
++      if (!tid || !rid || !rno) return;
++      try {
++        const res = await callAppTool('app_logistics_room_action', {
++          task_id: tid,
++          action: 'rename_room',
++          payload: { room_id: rid, room_no: rno },
++        });
++        if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
++        showToast(`房号已更新为 ${rno}`, 'check');
++        render();
++      } catch (err) {
++        showToast(err?.message || '修改房号失败', 'alert');
++      }
++      return;
++    }
++    if (el.matches('select[data-fee-field]') && state.roomFeeModal) {
++      state.roomFeeModal.billing_mode = el.value;
++      render();
++    }
++  });
++
++  document.addEventListener('dragstart', (e) => {
++    const chip = e.target?.closest?.('[data-rm2-drag-guest]');
++    if (!chip) return;
++    rm2DragGuest = {
++      taskId: chip.getAttribute('data-task-id'),
++      guestId: chip.getAttribute('data-rm2-drag-guest'),
++    };
++    e.dataTransfer?.setData('text/plain', rm2DragGuest.guestId || '');
++    document.querySelectorAll('.rm2-card').forEach((c) => c.classList.add('is-drag-ready'));
++  });
++
++  document.addEventListener('dragend', () => {
++    rm2DragGuest = null;
++    document.querySelectorAll('.rm2-card').forEach((c) => c.classList.remove('is-drag-ready', 'is-snap-hover'));
++    document.querySelectorAll('.rm2-pool-list').forEach((p) => p.classList.remove('is-drop-over'));
++  });
++
++  document.addEventListener('dragover', (e) => {
++    if (!rm2DragGuest) return;
++    const card = e.target?.closest?.('[data-rm2-room-card]');
++    if (card) {
++      e.preventDefault();
++      document.querySelectorAll('.rm2-card.is-snap-hover').forEach((c) => { if (c !== card) c.classList.remove('is-snap-hover'); });
++      card.classList.add('is-snap-hover');
++      return;
++    }
++    const pool = e.target?.closest?.('[data-rm2-pool-drop]');
++    if (pool) {
++      e.preventDefault();
++      pool.classList.add('is-drop-over');
++    }
++  });
++
++  document.addEventListener('drop', async (e) => {
++    if (!rm2DragGuest) return;
++    const { taskId, guestId } = rm2DragGuest;
++    const card = e.target?.closest?.('[data-rm2-room-card]');
++    const pool = e.target?.closest?.('[data-rm2-pool-drop]');
++    rm2DragGuest = null;
++    document.querySelectorAll('.rm2-card').forEach((c) => c.classList.remove('is-drag-ready', 'is-snap-hover'));
++    document.querySelectorAll('.rm2-pool-list').forEach((p) => p.classList.remove('is-drop-over'));
++
++    if (card && taskId && guestId) {
++      e.preventDefault();
++      const rid = card.getAttribute('data-rm2-room-card');
++      try {
++        const res = await callAppTool('app_logistics_room_action', {
++          task_id: taskId,
++          action: 'place_guest',
++          payload: { room_id: rid, guest_id: guestId },
++        });
++        if (res?.structuredContent?.logistics_board) state.logisticsBoards[taskId] = res.structuredContent.logistics_board;
++        render();
++      } catch (err) {
++        showToast(err?.message || '分房失败', 'alert');
++      }
++    } else if (pool && taskId && guestId) {
++      e.preventDefault();
++      try {
++        const res = await callAppTool('app_logistics_room_action', {
++          task_id: taskId,
++          action: 'remove_guest_from_all',
++          payload: { guest_id: guestId },
++        });
++        if (res?.structuredContent?.logistics_board) state.logisticsBoards[taskId] = res.structuredContent.logistics_board;
++        showToast('已退回待分房列表', 'check');
++        render();
++      } catch (err) {
++        showToast(err?.message || '退回失败', 'alert');
++      }
++    }
++  });
++})();
+diff --git a/ui/src/state.js b/ui/src/state.js
+index 45f2905..1f9544d 100644
+--- a/ui/src/state.js
++++ b/ui/src/state.js
+@@ -79,6 +79,17 @@ export const state = {
+   logisticsPage: {},
+   logisticsPageSize: {},
+   logisticsNoteDrafts: {},
++  logisticsColMapOpen: false,
++  logisticsColMapDraft: {},
++  logisticsExportMenuOpen: false,
++  roomActiveHotelByTask: {},
++  roomPoolCollapsedByTask: {},
++  roomSelectedByTask: {},
++  roomSearchByTask: {},
++  roomSexFilterByTask: {},
++  roomPickerModal: null,
++  hotelConfigModal: null,
++  roomFeeModal: null,
+   deptDrafts: {},
+   editingDeptNodeId: '',
+ 
+diff --git a/ui/src/style.css b/ui/src/style.css
+index 6e4cf8f..9ee5a9f 100644
+--- a/ui/src/style.css
++++ b/ui/src/style.css
+@@ -6044,3 +6044,370 @@ html.theme-animating * {
+   font-size: 12.5px;
+ }
+ .lg-composer-input:focus { outline: none; }
++
++/* ==========================================================================
++   v1.1.3: Sidebar Project Subnav, Trips Column Map & Linkage, Rooms v2 Canvas
++   ========================================================================== */
++.sb-proj-subnav {
++  display: flex;
++  flex-direction: column;
++  gap: 2px;
++  margin: 2px 0 6px 18px;
++  padding-left: 10px;
++  border-left: 1px solid var(--border);
++}
++.sb-proj-subitem {
++  width: 100%;
++  height: 26px;
++  padding: 0 8px;
++  border: none;
++  border-radius: 5px;
++  background: transparent;
++  color: var(--text-2);
++  font-size: 12px;
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  cursor: pointer;
++  text-align: left;
++  transition: background 140ms ease, color 140ms ease;
++}
++.sb-proj-subitem:hover { background: var(--bg-hover); color: var(--text-1); }
++.sb-proj-subitem.is-active { background: var(--bg-card); color: var(--text-1); font-weight: 600; }
++.sb-sub-badge {
++  font-size: 10px;
++  padding: 0 5px;
++  border-radius: 999px;
++  background: var(--bg-input);
++  color: var(--accent);
++}
++
++/* Export Dropdown & Column Map Popover */
++.lg-export-wrap, .lg-colmap-wrap { position: relative; display: inline-flex; align-items: center; }
++.lg-export-caret { padding: 0 5px !important; margin-left: -1px; border-top-left-radius: 0 !important; border-bottom-left-radius: 0 !important; }
++.lg-export-menu {
++  position: absolute;
++  top: calc(100% + 4px);
++  right: 0;
++  min-width: 196px;
++  padding: 4px;
++  border-radius: 8px;
++  background: var(--bg-card);
++  border: 1px solid var(--border-strong);
++  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
++  display: flex;
++  flex-direction: column;
++  gap: 2px;
++  z-index: 60;
++}
++.lg-export-opt {
++  width: 100%;
++  padding: 6px 8px;
++  border: none;
++  border-radius: 5px;
++  background: transparent;
++  color: var(--text-1);
++  font-size: 12px;
++  text-align: left;
++  cursor: pointer;
++}
++.lg-export-opt:hover { background: var(--bg-hover); }
++
++.lg-colmap-popover {
++  position: absolute;
++  top: calc(100% + 6px);
++  right: 0;
++  width: 310px;
++  padding: 12px;
++  border-radius: 10px;
++  background: var(--bg-card);
++  border: 1px solid var(--border-strong);
++  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
++  display: flex;
++  flex-direction: column;
++  gap: 10px;
++  z-index: 65;
++}
++.lg-colmap-title { font-size: 12px; font-weight: 600; color: var(--text-1); }
++.lg-colmap-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
++.lg-colmap-grid label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--text-2); }
++.lg-colmap-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 6px; border-top: 1px solid var(--border); }
++
++/* Cross-table linkage banner */
++.lg-linkage-banner {
++  padding: 8px 12px;
++  border-radius: 8px;
++  background: rgba(245, 158, 11, 0.08);
++  border: 1px solid rgba(245, 158, 11, 0.35);
++  display: flex;
++  flex-direction: column;
++  gap: 6px;
++  font-size: 12px;
++}
++.lg-linkage-head { font-weight: 600; color: var(--accent); }
++.lg-linkage-list { display: flex; flex-direction: column; gap: 4px; }
++.lg-linkage-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
++
++/* Attendance selector & row states */
++.lg-att-select {
++  height: 22px;
++  padding: 0 5px;
++  border-radius: 4px;
++  border: 1px solid var(--border);
++  background: var(--bg-input);
++  color: var(--text-2);
++  font-size: 11px;
++  cursor: pointer;
++}
++.lg-att-select.is-delayed { color: var(--accent); border-color: rgba(245, 158, 11, 0.4); }
++.lg-att-select.is-cancelled { color: var(--danger); border-color: rgba(239, 68, 68, 0.4); }
++.is-cancelled-row { opacity: 0.56; }
++.is-cancelled-row td:not(:first-child) { text-decoration: line-through; }
++.is-conflict-row { background: rgba(239, 68, 68, 0.06); }
++.lg-dirty-tag {
++  font-size: 10.5px;
++  padding: 1px 5px;
++  border-radius: 4px;
++  background: rgba(245, 158, 11, 0.14);
++  color: var(--accent);
++}
++
++/* Rooms v2 Canvas */
++.rm2-panel { display: flex; flex-direction: column; gap: 8px; }
++.rm2-topbar { flex-wrap: wrap; gap: 8px; }
++.rm2-hotel-tabs { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
++.rm2-hotel-tab {
++  height: 28px;
++  padding: 0 9px;
++  border-radius: 6px;
++  border: 1px solid var(--border);
++  background: transparent;
++  color: var(--text-2);
++  font-size: 12px;
++  display: inline-flex;
++  align-items: center;
++  gap: 5px;
++  cursor: pointer;
++}
++.rm2-hotel-tab:hover { background: var(--bg-card); color: var(--text-1); }
++.rm2-hotel-tab.is-active { background: var(--bg-card); color: var(--text-1); border-color: var(--border-strong); font-weight: 600; }
++.rm2-hotel-cap { font-size: 10.5px; color: var(--text-3); font-weight: 400; }
++
++.rm2-legend {
++  display: inline-flex;
++  align-items: center;
++  gap: 9px;
++  padding: 0 8px;
++  height: 26px;
++  border-radius: 6px;
++  border: 1px solid var(--border);
++  background: var(--bg-card);
++  font-size: 11px;
++  color: var(--text-2);
++}
++.rm2-legend span { display: inline-flex; align-items: center; gap: 4px; }
++.rm2-sw { width: 8px; height: 8px; border-radius: 2px; display: inline-block; border: 1px solid transparent; }
++.rm2-sw.sw-empty { background: var(--bg-card); border-color: var(--border-strong); }
++.rm2-sw.sw-partial { background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.45); }
++.rm2-sw.sw-full { background: rgba(16, 185, 129, 0.14); border-color: rgba(16, 185, 129, 0.45); }
++.rm2-sw.sw-locked { background: rgba(139, 92, 246, 0.15); border-color: rgba(139, 92, 246, 0.48); }
++.rm2-sw.sw-checkin { background: #10b981; border-color: #10b981; }
++
++.rm2-split { display: flex; gap: 12px; min-height: 440px; max-height: calc(100vh - 230px); overflow: hidden; }
++.rm2-pool {
++  width: 204px;
++  flex-shrink: 0;
++  border: 1px solid var(--border);
++  border-radius: 8px;
++  background: var(--bg-card);
++  padding: 8px;
++  display: flex;
++  flex-direction: column;
++  gap: 7px;
++  overflow: hidden;
++}
++.rm2-pool-head { display: flex; align-items: center; justify-content: space-between; font-size: 12px; }
++.rm2-sex-pills { display: flex; gap: 4px; }
++.rm2-pool-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; padding: 2px; border-radius: 5px; }
++.rm2-pool-list.is-drop-over { background: rgba(245, 158, 11, 0.1); outline: 1.5px dashed var(--accent); }
++.rm2-guest-chip {
++  padding: 5px 7px;
++  border-radius: 5px;
++  border: 1px solid var(--border);
++  background: var(--bg-input);
++  cursor: grab;
++  user-select: none;
++  font-size: 12px;
++}
++.rm2-guest-chip.sex-male { background: rgba(56, 189, 248, 0.09); border-color: rgba(56, 189, 248, 0.24); }
++.rm2-guest-chip.sex-female { background: rgba(244, 114, 182, 0.09); border-color: rgba(244, 114, 182, 0.24); }
++.rm2-name-row { display: flex; align-items: center; gap: 5px; font-weight: 500; }
++.rm2-guest-dept { font-size: 10.5px; color: var(--text-3); padding-left: 11px; }
++.rm2-sex-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; display: inline-block; }
++.rm2-sex-dot.male { background: #38bdf8; }
++.rm2-sex-dot.female { background: #f472b6; }
++.rm2-late-tag { font-size: 10px; padding: 0 4px; border-radius: 3px; background: rgba(245, 158, 11, 0.16); color: var(--accent); }
++
++.rm2-canvas { flex: 1; min-width: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; padding-right: 2px; }
++.rm2-context-bar {
++  position: sticky;
++  top: 0;
++  z-index: 15;
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  flex-wrap: wrap;
++  gap: 8px;
++  padding: 7px 10px;
++  border-radius: 8px;
++  background: var(--bg-card);
++  border: 1px solid var(--border);
++  font-size: 12px;
++}
++.rm2-context-bar.is-selected { border-color: var(--border-strong); background: var(--bg-input); }
++.rm2-stats { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; color: var(--text-2); }
++.rm2-stats strong { color: var(--text-1); }
++.rm2-sel-actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
++
++.rm2-band { display: flex; flex-direction: column; gap: 7px; }
++.rm2-band-head { display: flex; align-items: center; justify-content: space-between; }
++.rm2-band-title { display: flex; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 600; }
++
++/* Zoom-safe responsive grid: never crushes below 142px, auto-wraps cleanly on zoom */
++.rm2-grid {
++  display: grid;
++  grid-template-columns: repeat(auto-fill, minmax(142px, 1fr));
++  gap: 8px;
++}
++
++.rm2-card {
++  height: 92px;
++  padding: 6px 7px;
++  border-radius: 8px;
++  background: var(--bg-card);
++  border: 1px solid var(--border);
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++  overflow: hidden;
++  cursor: pointer;
++  transition: transform 130ms ease, border-color 130ms ease, box-shadow 130ms ease, background 130ms ease;
++}
++.rm2-card:hover { border-color: var(--border-strong); }
++.rm2-card.state-partial { background: rgba(245, 158, 11, 0.07); border-color: rgba(245, 158, 11, 0.36); }
++.rm2-card.state-full { background: rgba(16, 185, 129, 0.08); border-color: rgba(16, 185, 129, 0.38); }
++.rm2-card.state-locked { background: rgba(139, 92, 246, 0.09); border-color: rgba(139, 92, 246, 0.44); }
++.rm2-card.state-conflict { background: rgba(239, 68, 68, 0.09); border-color: rgba(239, 68, 68, 0.55); }
++.rm2-card.is-selected { box-shadow: 0 0 0 1.5px var(--text-1); border-color: var(--text-1); }
++.rm2-card.is-drag-ready { border-style: dashed; }
++.rm2-card.is-snap-hover { transform: translateY(-2px) scale(1.02); border-color: var(--accent); border-style: solid; box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.25); z-index: 5; }
++
++.rm2-card-head { display: flex; align-items: center; justify-content: space-between; gap: 3px; height: 20px; flex-shrink: 0; min-width: 0; }
++.rm2-no-input {
++  flex: 1;
++  min-width: 0;
++  width: 100%;
++  height: 20px;
++  background: transparent;
++  border: 1px solid transparent;
++  border-radius: 3px;
++  color: var(--text-2);
++  font-size: 11.5px;
++  font-weight: 600;
++  padding: 0 2px;
++}
++.rm2-no-input:hover, .rm2-no-input:focus { border-color: var(--border); background: var(--bg-input); color: var(--text-1); outline: none; }
++.rm2-head-btns { display: inline-flex; align-items: center; gap: 1px; flex-shrink: 0; }
++.rm2-ico-btn {
++  width: 18px;
++  height: 18px;
++  border: none;
++  border-radius: 4px;
++  background: transparent;
++  color: var(--text-3);
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  cursor: pointer;
++  padding: 0;
++}
++.rm2-ico-btn:hover { background: var(--bg-hover); color: var(--text-1); }
++.rm2-ico-btn.is-locked { color: #a78bfa; }
++.rm2-ico-btn.is-checkin { color: #10b981; background: rgba(16, 185, 129, 0.14); }
++
++.rm2-slots { display: flex; flex-direction: column; gap: 4px; flex: 1; min-height: 0; overflow: hidden; }
++.rm2-slots.is-dense { gap: 2px; }
++.rm2-slot-guest, .rm2-slot-ph, .rm2-slot-empty {
++  height: 24px;
++  padding: 0 5px;
++  border-radius: 4px;
++  font-size: 11.5px;
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 3px;
++  flex-shrink: 0;
++  min-width: 0;
++}
++.rm2-slot-guest { background: var(--bg-input); border: 1px solid var(--border); color: var(--text-1); cursor: grab; user-select: none; }
++.rm2-slot-guest.sex-male { background: rgba(56, 189, 248, 0.1); border-color: rgba(56, 189, 248, 0.25); }
++.rm2-slot-guest.sex-female { background: rgba(244, 114, 182, 0.1); border-color: rgba(244, 114, 182, 0.25); }
++.rm2-slot-ph { border: 1px dashed rgba(139, 92, 246, 0.45); color: var(--text-3); font-size: 10.5px; }
++.rm2-slot-empty { border: 1px dashed var(--border); color: var(--text-3); font-size: 10.5px; justify-content: center; opacity: 0.45; }
++.rm2-slots.is-dense .rm2-slot-guest,
++.rm2-slots.is-dense .rm2-slot-ph,
++.rm2-slots.is-dense .rm2-slot-empty { height: 17px; font-size: 10.5px; padding: 0 4px; }
++.rm2-slot-txt { display: inline-flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
++.rm2-slot-x { border: none; background: transparent; color: var(--text-3); cursor: pointer; font-size: 12px; padding: 0 1px; line-height: 1; flex-shrink: 0; }
++.rm2-slot-x:hover { color: var(--danger); }
++
++/* Modals */
++.rm2-modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.52); display: flex; align-items: center; justify-content: center; z-index: 120; }
++.rm2-modal {
++  width: 500px;
++  max-width: 92vw;
++  background: var(--bg-card);
++  border: 1px solid var(--border-strong);
++  border-radius: 12px;
++  padding: 16px;
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
++}
++.rm2-modal-sm { width: 380px; }
++.rm2-modal-head { display: flex; align-items: center; justify-content: space-between; font-weight: 600; font-size: 13.5px; }
++.rm2-field { display: flex; flex-direction: column; gap: 4px; }
++.rm2-input {
++  height: 28px;
++  padding: 0 8px;
++  border-radius: 5px;
++  border: 1px solid var(--border);
++  background: var(--bg-input);
++  color: var(--text-1);
++  font-size: 12px;
++  width: 100%;
++}
++.rm2-hm-grid { display: grid; grid-template-columns: 1.4fr 0.7fr 0.75fr 0.85fr 26px; gap: 6px; align-items: center; }
++.rm2-hm-list { display: flex; flex-direction: column; gap: 6px; max-height: 210px; overflow-y: auto; }
++.rm2-modal-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 8px; border-top: 1px solid var(--border); flex-wrap: wrap; }
++.rm2-picker-list { max-height: 280px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
++.rm2-picker-item {
++  width: 100%;
++  padding: 7px 9px;
++  border-radius: 6px;
++  border: 1px solid var(--border);
++  background: var(--bg-input);
++  color: var(--text-1);
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 8px;
++  cursor: pointer;
++  font-size: 12px;
++}
++.rm2-picker-item:hover:not(:disabled) { border-color: var(--border-strong); background: var(--bg-hover); }
++.rm2-picker-item:disabled { opacity: 0.45; cursor: default; }
++.rm2-picker-loc { font-size: 11px; color: var(--text-3); }
++.rm2-picker-loc.is-move { color: var(--accent); }
++.rm2-fee-controls { display: grid; grid-template-columns: 1.8fr 0.8fr 0.9fr; gap: 8px; }
+diff --git a/ui/src/views/logistics.js b/ui/src/views/logistics.js
+index c091baf..ca34956 100644
+--- a/ui/src/views/logistics.js
++++ b/ui/src/views/logistics.js
+@@ -1,6 +1,11 @@
+ import { icon } from '../icons.js';
+ import { esc, state } from '../state.js';
+ 
++const ICON_LOCK_CLOSED = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>`;
++const ICON_LOCK_OPEN = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.6-1.6"/></svg>`;
++const ICON_PLUS_SM = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>`;
++const ICON_CHECK_SM = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
++
+ const DEFAULT_COLORS = {
+   agent_pending: '#38bdf8',
+   human_edited: '#f59e0b',
+@@ -11,18 +16,28 @@ function getColors(board) {
+   return { ...DEFAULT_COLORS, ...(board?.colors || {}) };
+ }
+ 
+-function stateBorderStyle(reviewState, hasConflict, colors) {
+-  if (hasConflict) return `border-left: 3px solid ${colors.conflict};`;
+-  if (reviewState === 'human_edited') return `border-left: 3px solid ${colors.human_edited};`;
+-  if (reviewState === 'agent_pending') return `border-left: 3px solid ${colors.agent_pending};`;
+-  return '';
++function getDuplicateNameSet(guests) {
++  const counts = {};
++  for (const g of guests) {
++    const nm = String(g.name || '').trim();
++    if (nm) counts[nm] = (counts[nm] || 0) + 1;
++  }
++  const dups = new Set();
++  for (const [k, v] of Object.entries(counts)) if (v > 1) dups.add(k);
++  return dups;
++}
++
++function getIdLast4(g) {
++  const raw = String(g?.id_card || '').trim();
++  return raw.length >= 4 ? raw.slice(-4) : '';
+ }
+ 
+-function stateDot(reviewState, hasConflict, colors, tipText = '') {
+-  if (hasConflict) return `<span class="lg-dot" style="background:${colors.conflict}" data-tip="${esc(tipText || '规则检出冲突/异常')}"></span>`;
+-  if (reviewState === 'human_edited') return `<span class="lg-dot" style="background:${colors.human_edited}" data-tip="人工微调已锁定"></span>`;
+-  if (reviewState === 'agent_pending') return `<span class="lg-dot" style="background:${colors.agent_pending}" data-tip="AGY 刚整理待过目"></span>`;
+-  return `<span class="lg-dot is-ok" data-tip="已确认"></span>`;
++function formatGuestDisplay(g, dupSet) {
++  if (!g) return '';
++  const nm = String(g.name || '').trim();
++  if (!dupSet.has(nm)) return nm;
++  const tail = getIdLast4(g);
++  return tail ? `${nm}${tail}` : `${nm}(${g.dept || ''})`;
+ }
+ 
+ function buildTransferWechatText(tf, guestMap, tripMap) {
+@@ -47,6 +62,49 @@ function buildTransferWechatText(tf, guestMap, tripMap) {
+   return lines.join('\n');
+ }
+ 
++function renderLinkageBanner(project, cancelledOccupied) {
++  if (!Array.isArray(cancelledOccupied) || cancelledOccupied.length === 0) return '';
++  return `
++    <div class="lg-linkage-banner">
++      <div class="lg-linkage-head">
++        <span>联动待核实（${cancelledOccupied.length} 人已标为未成行，仍占接机或床位）</span>
++      </div>
++      <div class="lg-linkage-list">
++        ${cancelledOccupied.map((item) => {
++          const occ = [
++            item.transfers?.length ? `接送：${item.transfers.join('、')}` : '',
++            item.rooms?.length ? `住宿：${item.rooms.join('、')}` : '',
++          ].filter(Boolean).join(' · ');
++          return `
++            <div class="lg-linkage-row">
++              <span><strong>${esc(item.name)}</strong>${item.dept ? `（${esc(item.dept)}）` : ''} 仍占 ${esc(occ)}</span>
++              <button type="button" class="btn-secondary btn-xs" data-action="release-cancelled-guest" data-id="${esc(project.id)}" data-gid="${esc(item.guest_id)}">一键移出接机并退房</button>
++            </div>
++          `;
++        }).join('')}
++      </div>
++    </div>
++  `;
++}
++
++function renderExportMenu(project, activeTab) {
++  const labelMap = { trips: '导出行程表', rooms: '导出分房表', meals: '导出排桌表' };
++  const curKind = activeTab === 'trips' ? 'trips' : activeTab === 'rooms' ? 'rooms' : 'meals';
++  const menuOpen = Boolean(state.logisticsExportMenuOpen);
++  return `
++    <div class="lg-export-wrap">
++      <button type="button" class="btn-secondary btn-xs" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="${curKind}" data-tip="仅导出当前板块表格">${icon('external')} <span>${labelMap[activeTab] || '导出'}</span></button>
++      <button type="button" class="btn-secondary btn-xs lg-export-caret" data-action="toggle-logistics-export-menu" data-tip="更多导出选项">▾</button>
++      ${menuOpen ? `
++        <div class="lg-export-menu">
++          <button type="button" class="lg-export-opt" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="${curKind}">仅导出当前：${labelMap[activeTab]}</button>
++          <button type="button" class="lg-export-opt" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="all">导出全套保障汇总（3张表）</button>
++        </div>
++      ` : ''}
++    </div>
++  `;
++}
++
+ function renderDomainInputBar(project, activeTab) {
+   const isRunning = project.status === 'running';
+   const draft = state.logisticsNoteDrafts?.[`${project.id}:${activeTab}`] || '';
+@@ -86,6 +144,458 @@ function renderDomainInputBar(project, activeTab) {
+   `;
+ }
+ 
++function getEffectiveHotels(board) {
++  const cfg = Array.isArray(board.hotels_config) ? board.hotels_config : [];
++  if (cfg.length > 0) return cfg;
++  // Backward-compatible fallback if rooms exist before hotel_config was created
++  const rooms = Array.isArray(board.rooms) ? board.rooms : [];
++  if (!rooms.length) return [];
++  const byHotel = new Map();
++  for (const rm of rooms) {
++    const hName = rm.hotel_name || '主酒店';
++    const hid = rm.hotel_id || `legacy_${hName}`;
++    if (!byHotel.has(hid)) {
++      byHotel.set(hid, { id: hid, name: hName, billing_mode: 'checked_in', nights: 1, discount: 1.0, roomTypes: [] });
++    }
++    const h = byHotel.get(hid);
++    const rtName = rm.room_type || '标间';
++    const rtid = rm.room_type_id || `${hid}_${rtName}`;
++    if (!h.roomTypes.some((t) => t.id === rtid)) {
++      h.roomTypes.push({ id: rtid, name: rtName, cap: Number(rm.capacity || 2), count: 0, unit_price: Number(rm.unit_price || 0), order: h.roomTypes.length + 1 });
++    }
++  }
++  return Array.from(byHotel.values());
++}
++
++function getRoomVisualState(rm, guestMap) {
++  const maxCap = Number(rm.capacity || 2) + Number(rm.extra_cap || 0);
++  const slots = Array.isArray(rm.slots) ? rm.slots : [];
++  if (slots.length > maxCap) return 'conflict';
++  const sexes = new Set();
++  for (const sl of slots) {
++    if (sl.type === 'guest') {
++      const g = guestMap[sl.guest_id];
++      if (g && (g.gender === '男' || g.gender === '女')) sexes.add(g.gender);
++    }
++  }
++  const isLocked = Boolean(rm.locked) || rm.review_state === 'human_edited';
++  if (sexes.size > 1 && !isLocked) return 'conflict';
++  const hasPlaceholder = slots.some((sl) => sl.type === 'placeholder');
++  if (isLocked || Number(rm.extra_cap || 0) > 0 || hasPlaceholder) return 'locked';
++  if (slots.length === 0) return 'empty';
++  if (slots.length < maxCap) return 'partial';
++  return 'full';
++}
++
++function renderRoomsV2(project, board, guestMap) {
++  const guests = Array.isArray(board.guests) ? board.guests : [];
++  const rooms = Array.isArray(board.rooms) ? board.rooms : [];
++  const dupSet = getDuplicateNameSet(guests);
++  const hotels = getEffectiveHotels(board);
++  const activeHotelId = state.roomActiveHotelByTask?.[project.id] && hotels.some((h) => h.id === state.roomActiveHotelByTask[project.id])
++    ? state.roomActiveHotelByTask[project.id]
++    : (hotels[0]?.id || '');
++  const activeHotel = hotels.find((h) => h.id === activeHotelId) || null;
++  const poolCollapsed = Boolean(state.roomPoolCollapsedByTask?.[project.id]);
++  const selectedRoomId = state.roomSelectedByTask?.[project.id] || '';
++  const searchQ = (state.roomSearchByTask?.[project.id] || '').trim().toLowerCase();
++  const sexFilter = state.roomSexFilterByTask?.[project.id] || '';
++
++  // Map guest_id -> current location across all rooms
++  const locMap = {};
++  for (const rm of rooms) {
++    for (const sl of (rm.slots || [])) {
++      if (sl.type === 'guest') {
++        locMap[sl.guest_id] = { roomId: rm.room_id, roomNo: rm.room_no || rm.room_id, hotelName: rm.hotel_name || '' };
++      }
++    }
++  }
++
++  const activeGuests = guests.filter((g) => g.attendance_status !== 'cancelled');
++  const unassignedAll = activeGuests.filter((g) => !locMap[g.guest_id]);
++  const unassignedFiltered = unassignedAll.filter((g) => {
++    if (sexFilter && g.gender !== sexFilter) return false;
++    if (searchQ) {
++      const hay = `${g.name}${getIdLast4(g)} ${g.dept || ''}`.toLowerCase();
++      if (!hay.includes(searchQ)) return false;
++    }
++    return true;
++  });
++
++  const hotelRooms = activeHotel
++    ? rooms.filter((r) => (r.hotel_id ? r.hotel_id === activeHotel.id : (r.hotel_name || '主酒店') === activeHotel.name))
++    : [];
++
++  let stEmpty = 0, stPartial = 0, stFull = 0, stLocked = 0, stCheckedIn = 0, totalCap = 0, totalUsed = 0, realGuests = 0;
++  for (const rm of hotelRooms) {
++    const cap = Number(rm.capacity || 2) + Number(rm.extra_cap || 0);
++    const sls = rm.slots || [];
++    totalCap += cap;
++    totalUsed += sls.length;
++    realGuests += sls.filter((s) => s.type === 'guest').length;
++    if (rm.checked_in) stCheckedIn += 1;
++    const vs = getRoomVisualState(rm, guestMap);
++    if (vs === 'empty') stEmpty += 1;
++    else if (vs === 'partial') stPartial += 1;
++    else if (vs === 'full') stFull += 1;
++    else stLocked += 1;
++  }
++
++  const selectedRoom = hotelRooms.find((r) => r.room_id === selectedRoomId) || null;
++
++  const hotelTabsBar = `
++    <div class="lg-toolbar rm2-topbar">
++      <div class="rm2-hotel-tabs">
++        ${hotels.map((h) => {
++          const hRms = rooms.filter((r) => (r.hotel_id ? r.hotel_id === h.id : (r.hotel_name || '主酒店') === h.name));
++          const hCap = hRms.reduce((s, r) => s + Number(r.capacity || 2) + Number(r.extra_cap || 0), 0);
++          return `
++            <button type="button" class="rm2-hotel-tab ${h.id === activeHotelId ? 'is-active' : ''}" data-action="rm2-select-hotel" data-id="${esc(project.id)}" data-hid="${esc(h.id)}">
++              <span>${esc(h.name)}</span>
++              <span class="rm2-hotel-cap tabular">${hRms.length}间·${hCap}人</span>
++            </button>
++          `;
++        }).join('')}
++        <button type="button" class="btn-secondary btn-xs" data-action="rm2-open-hotel-modal" data-id="${esc(project.id)}" data-mode="add">+ 添加酒店</button>
++        ${activeHotel ? `<button type="button" class="btn-ghost-xs" data-action="rm2-open-hotel-modal" data-id="${esc(project.id)}" data-mode="edit" data-hid="${esc(activeHotel.id)}">酒店与房型设置</button>` : ''}
++        ${activeHotel ? `<button type="button" class="btn-ghost-xs" data-action="rm2-open-fee-modal" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}">房费核算</button>` : ''}
++      </div>
++      <div class="lg-toolbar-actions">
++        ${activeHotel ? `
++          <div class="rm2-legend tabular">
++            <span><i class="rm2-sw sw-empty"></i>空房 ${stEmpty}</span>
++            <span><i class="rm2-sw sw-partial"></i>未住满 ${stPartial}</span>
++            <span><i class="rm2-sw sw-full"></i>已满员 ${stFull}</span>
++            <span><i class="rm2-sw sw-locked"></i>锁定 ${stLocked}</span>
++            <span><i class="rm2-sw sw-checkin"></i>已入住 ${stCheckedIn}</span>
++          </div>
++          <button type="button" class="btn-ghost-xs" data-action="rm2-clear-unlocked" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}">清空未锁排房</button>
++          <button type="button" class="btn-primary btn-xs" data-action="rm2-rough-assign" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}">自动粗排</button>
++        ` : ''}
++        ${renderExportMenu(project, 'rooms')}
++      </div>
++    </div>
++  `;
++
++  if (!activeHotel) {
++    return `
++      ${hotelTabsBar}
++      ${renderLinkageBanner(project, board.cancelled_occupied)}
++      <div class="lg-empty">
++        <div class="meta-caption">尚未配置酒店与房型配额。点击上方「+ 添加酒店」输入酒店名称、房型、核定人数与房间数量，即可开始可视化分房。</div>
++      </div>
++    `;
++  }
++
++  const contextBarHtml = selectedRoom ? `
++    <div class="rm2-context-bar is-selected">
++      <div class="rm2-stats tabular">
++        <span>已选中 <strong>${esc(selectedRoom.room_no || selectedRoom.room_id)}</strong></span>
++        <span>${esc(selectedRoom.room_type)} · 核定 ${selectedRoom.capacity}人${Number(selectedRoom.extra_cap || 0) > 0 ? `（加床 +${selectedRoom.extra_cap}）` : ''}</span>
++        <span>${selectedRoom.checked_in ? '已确认入住' : '未确认入住'}</span>
++      </div>
++      <div class="rm2-sel-actions">
++        <button type="button" class="btn-secondary btn-xs" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="add_placeholder" data-rid="${esc(selectedRoom.room_id)}">设为单住占位</button>
++        <button type="button" class="btn-secondary btn-xs" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="extra_bed" data-rid="${esc(selectedRoom.room_id)}">增加床位 (+1)</button>
++        ${Number(selectedRoom.extra_cap || 0) > 0 ? `<button type="button" class="btn-secondary btn-xs" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="reduce_bed" data-rid="${esc(selectedRoom.room_id)}">减少床位 (-1)</button>` : ''}
++        <button type="button" class="btn-secondary btn-xs" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="toggle_checkin" data-rid="${esc(selectedRoom.room_id)}">${selectedRoom.checked_in ? '取消入住确认' : '确认入住'}</button>
++        <button type="button" class="btn-secondary btn-xs" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="toggle_lock" data-rid="${esc(selectedRoom.room_id)}">${selectedRoom.locked ? '解锁房间' : '锁定房间'}</button>
++        <button type="button" class="btn-ghost-danger btn-xs" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="delete_room" data-rid="${esc(selectedRoom.room_id)}">删除房间</button>
++        <button type="button" class="btn-ghost-xs" data-action="rm2-clear-sel" data-id="${esc(project.id)}">取消选中</button>
++      </div>
++    </div>
++  ` : `
++    <div class="rm2-context-bar">
++      <div class="rm2-stats tabular">
++        ${poolCollapsed ? `<button type="button" class="btn-secondary btn-xs" data-action="rm2-toggle-pool" data-id="${esc(project.id)}">展开待分房 (${unassignedAll.length})</button>` : ''}
++        <span><strong>${esc(activeHotel.name)}</strong></span>
++        <span>共 <strong>${hotelRooms.length}</strong> 间</span>
++        <span>总容量 <strong>${totalCap}</strong> 人</span>
++        <span>已入住 <strong>${realGuests}</strong> 人</span>
++        <span>空床 <strong>${Math.max(0, totalCap - totalUsed)}</strong></span>
++        <span>核验入住 <strong>${stCheckedIn}/${hotelRooms.length}</strong> 间</span>
++      </div>
++      <span class="meta-caption">点击房间可选中配置占位/加床/删房 · 卡片右上角 ✓ 核验入住 · + 全局搜人调房</span>
++    </div>
++  `;
++
++  const sortedTypes = [...(activeHotel.roomTypes || [])].sort((a, b) => (a.order || 0) - (b.order || 0));
++
++  // Modals (Picker / Hotel Config / Fee Calculator)
++  let modalsHtml = '';
++  if (state.roomPickerModal && state.roomPickerModal.taskId === project.id) {
++    const pRoom = rooms.find((r) => r.room_id === state.roomPickerModal.roomId);
++    if (pRoom) {
++      const pq = (state.roomPickerModal.query || '').trim().toLowerCase();
++      const candidates = activeGuests.filter((g) => {
++        if (!pq) return true;
++        return `${g.name}${getIdLast4(g)} ${g.dept || ''} ${g.gender || ''}`.toLowerCase().includes(pq);
++      }).sort((a, b) => (locMap[a.guest_id] ? 1 : 0) - (locMap[b.guest_id] ? 1 : 0) || (a.dept || '').localeCompare(b.dept || '', 'zh-CN'));
++      modalsHtml += `
++        <div class="rm2-modal-backdrop" data-action="rm2-close-picker">
++          <div class="rm2-modal rm2-modal-sm" data-stop-prop="1">
++            <div class="rm2-modal-head">
++              <span>调入人员至 ${esc(pRoom.room_no || pRoom.room_id)}</span>
++              <button type="button" class="btn-ghost-xs" data-action="rm2-close-picker">关闭</button>
++            </div>
++            <input type="text" class="rm2-input" id="rm2PickerInput" value="${esc(state.roomPickerModal.query || '')}" placeholder="搜索姓名 / 部门 / 身份证后4位…" />
++            <div class="rm2-picker-list">
++              ${candidates.length ? candidates.map((g) => {
++                const loc = locMap[g.guest_id];
++                const isHere = loc && loc.roomId === pRoom.room_id;
++                const dotCls = g.gender === '男' ? 'male' : 'female';
++                const disp = formatGuestDisplay(g, dupSet);
++                const locTxt = isHere ? '已在本房' : loc ? `调离 ${loc.hotelName} ${loc.roomNo}` : '待分房';
++                return `
++                  <button type="button" class="rm2-picker-item" data-action="rm2-pick-guest" data-id="${esc(project.id)}" data-rid="${esc(pRoom.room_id)}" data-gid="${esc(g.guest_id)}" ${isHere ? 'disabled' : ''}>
++                    <span class="rm2-name-row"><i class="rm2-sex-dot ${dotCls}"></i><span class="tabular">${esc(disp)}</span><span class="meta-caption">${esc(g.dept || '')}</span></span>
++                    <span class="rm2-picker-loc ${loc && !isHere ? 'is-move' : ''}">${esc(locTxt)}</span>
++                  </button>
++                `;
++              }).join('') : `<div class="meta-caption" style="text-align:center;padding:16px 0;">无匹配人员</div>`}
++            </div>
++          </div>
++        </div>
++      `;
++    }
++  }
++
++  if (state.hotelConfigModal && state.hotelConfigModal.taskId === project.id) {
++    const hm = state.hotelConfigModal;
++    const totalCapEst = (hm.types || []).reduce((s, t) => s + (Number(t.cap) || 0) * (Number(t.count) || 0), 0);
++    modalsHtml += `
++      <div class="rm2-modal-backdrop" data-action="rm2-close-hotel-modal">
++        <div class="rm2-modal" data-stop-prop="1">
++          <div class="rm2-modal-head">
++            <span>${hm.mode === 'add' ? '添加酒店与房型配额' : '酒店与房型设置'}</span>
++            <button type="button" class="btn-ghost-xs" data-action="rm2-close-hotel-modal">关闭</button>
++          </div>
++          <div class="rm2-field">
++            <label class="meta-caption">酒店名称</label>
++            <input type="text" class="rm2-input" data-hm-field="name" value="${esc(hm.name || '')}" placeholder="例如：四季酒店" />
++          </div>
++          <div class="rm2-field">
++            <div style="display:flex;justify-content:space-between;align-items:center;">
++              <label class="meta-caption">房型配置（名称 / 人数 / 房间数 / 单价元）</label>
++              <button type="button" class="btn-ghost-xs" data-action="rm2-hm-add-type">+ 新增房型</button>
++            </div>
++            <div class="rm2-hm-grid rm2-hm-head meta-caption">
++              <span>房型名称</span><span>人/间</span><span>房间数</span><span>单价(元)</span><span></span>
++            </div>
++            <div class="rm2-hm-list">
++              ${(hm.types || []).map((t, idx) => `
++                <div class="rm2-hm-grid">
++                  <input type="text" class="rm2-input" data-hm-idx="${idx}" data-hm-tf="name" value="${esc(t.name)}" />
++                  <input type="number" min="1" max="6" class="rm2-input tabular" data-hm-idx="${idx}" data-hm-tf="cap" value="${t.cap}" />
++                  <input type="number" min="1" max="200" class="rm2-input tabular" data-hm-idx="${idx}" data-hm-tf="count" value="${t.count}" />
++                  <input type="number" min="0" step="10" class="rm2-input tabular" data-hm-idx="${idx}" data-hm-tf="unit_price" value="${t.unit_price || 0}" />
++                  <button type="button" class="btn-ghost-xs" data-action="rm2-hm-del-type" data-idx="${idx}">×</button>
++                </div>
++              `).join('')}
++            </div>
++          </div>
++          <div class="rm2-modal-foot">
++            <div style="display:flex;align-items:center;gap:8px;">
++              ${hm.mode === 'edit' ? (
++                hm.confirmDelete
++                  ? `<button type="button" class="btn-ghost-danger btn-xs" data-action="rm2-hm-confirm-del" data-id="${esc(project.id)}">确认删除此酒店？</button>`
++                  : `<button type="button" class="btn-ghost-danger btn-xs" data-action="rm2-hm-arm-del">删除酒店</button>`
++              ) : ''}
++              <span class="meta-caption tabular">可住 <strong>${totalCapEst}</strong> 人</span>
++            </div>
++            <div style="display:flex;gap:6px;">
++              <button type="button" class="btn-secondary btn-xs" data-action="rm2-close-hotel-modal">取消</button>
++              <button type="button" class="btn-primary btn-xs" data-action="rm2-hm-save" data-id="${esc(project.id)}">保存配置</button>
++            </div>
++          </div>
++        </div>
++      </div>
++    `;
++  }
++
++  if (state.roomFeeModal && state.roomFeeModal.taskId === project.id) {
++    const fm = state.roomFeeModal;
++    const feeHotel = hotels.find((h) => h.id === fm.hotelId) || activeHotel;
++    const fRooms = rooms.filter((r) => (r.hotel_id ? r.hotel_id === feeHotel.id : (r.hotel_name || '主酒店') === feeHotel.name));
++    const mode = fm.billing_mode || 'checked_in';
++    const nights = Math.max(1, Number(fm.nights || 1));
++    const discount = Math.max(0.1, Math.min(1, Number(fm.discount || 1)));
++    let grandTotal = 0;
++    const breakdownRows = (feeHotel.roomTypes || []).map((rt) => {
++      const rtRms = fRooms.filter((r) => (r.room_type_id ? r.room_type_id === rt.id : r.room_type === rt.name));
++      const bookedCnt = rtRms.length;
++      const checkedCnt = rtRms.filter((r) => Boolean(r.checked_in)).length;
++      const billCnt = mode === 'booked' ? bookedCnt : checkedCnt;
++      const price = Number(rt.unit_price || 0);
++      const sub = billCnt * price * nights * discount;
++      grandTotal += sub;
++      return { name: rt.name, price, bookedCnt, checkedCnt, billCnt, sub };
++    });
++
++    modalsHtml += `
++      <div class="rm2-modal-backdrop" data-action="rm2-close-fee-modal">
++        <div class="rm2-modal" data-stop-prop="1">
++          <div class="rm2-modal-head">
++            <span>房费核算 · ${esc(feeHotel.name)}</span>
++            <button type="button" class="btn-ghost-xs" data-action="rm2-close-fee-modal">关闭</button>
++          </div>
++          <div class="rm2-fee-controls">
++            <label class="rm2-field">
++              <span class="meta-caption">计费口径</span>
++              <select class="lg-select" data-fee-field="billing_mode">
++                <option value="checked_in" ${mode === 'checked_in' ? 'selected' : ''}>按实际确认入住房间收费</option>
++                <option value="booked" ${mode === 'booked' ? 'selected' : ''}>按预定全部房间收费</option>
++              </select>
++            </label>
++            <label class="rm2-field">
++              <span class="meta-caption">晚数</span>
++              <input type="number" min="1" max="30" class="rm2-input tabular" data-fee-field="nights" value="${nights}" />
++            </label>
++            <label class="rm2-field">
++              <span class="meta-caption">折扣 (0.1~1)</span>
++              <input type="number" min="0.1" max="1" step="0.05" class="rm2-input tabular" data-fee-field="discount" value="${discount}" />
++            </label>
++          </div>
++          <table class="md-table lg-table tabular">
++            <thead>
++              <tr><th>房型</th><th>单价</th><th>预定</th><th>已入住</th><th>计费间数</th><th>小计(元)</th></tr>
++            </thead>
++            <tbody>
++              ${breakdownRows.map((b) => `
++                <tr>
++                  <td>${esc(b.name)}</td>
++                  <td>${b.price > 0 ? `¥${b.price}` : '未填'}</td>
++                  <td>${b.bookedCnt}</td>
++                  <td>${b.checkedCnt}</td>
++                  <td><strong>${b.billCnt}</strong></td>
++                  <td><strong>¥${b.sub.toFixed(0)}</strong></td>
++                </tr>
++              `).join('')}
++            </tbody>
++          </table>
++          <div class="rm2-modal-foot">
++            <span class="tabular" style="font-size:13px;">预计总房费：<strong style="font-size:15px;">¥${grandTotal.toFixed(0)}</strong>（${nights}晚 × ${(discount * 10).toFixed(1)}折）</span>
++            <div style="display:flex;gap:6px;">
++              <button type="button" class="btn-secondary btn-xs" data-action="rm2-close-fee-modal">关闭</button>
++              <button type="button" class="btn-primary btn-xs" data-action="rm2-save-fee-settings" data-id="${esc(project.id)}">保存核算口径</button>
++            </div>
++          </div>
++        </div>
++      </div>
++    `;
++  }
++
++  return `
++    ${hotelTabsBar}
++    ${renderLinkageBanner(project, board.cancelled_occupied)}
++    <div class="rm2-split ${poolCollapsed ? 'is-pool-collapsed' : ''}">
++      ${poolCollapsed ? '' : `
++        <aside class="rm2-pool">
++          <div class="rm2-pool-head">
++            <span>待分房 <strong class="tabular">${unassignedAll.length}</strong></span>
++            <button type="button" class="btn-ghost-xs" data-action="rm2-toggle-pool" data-id="${esc(project.id)}">收起列表</button>
++          </div>
++          <input type="text" class="rm2-input" data-rm2-search-id="${esc(project.id)}" value="${esc(state.roomSearchByTask?.[project.id] || '')}" placeholder="搜姓名 / 部门 / 尾号…" />
++          <div class="rm2-sex-pills">
++            <button type="button" class="lg-pill ${sexFilter === '' ? 'is-active' : ''}" data-action="rm2-sex-filter" data-id="${esc(project.id)}" data-sex="">全部</button>
++            <button type="button" class="lg-pill ${sexFilter === '男' ? 'is-active' : ''}" data-action="rm2-sex-filter" data-id="${esc(project.id)}" data-sex="男">男</button>
++            <button type="button" class="lg-pill ${sexFilter === '女' ? 'is-active' : ''}" data-action="rm2-sex-filter" data-id="${esc(project.id)}" data-sex="女">女</button>
++          </div>
++          <div class="rm2-pool-list" data-rm2-pool-drop="${esc(project.id)}">
++            ${unassignedFiltered.length ? unassignedFiltered.map((g) => {
++              const sexCls = g.gender === '男' ? 'sex-male' : 'sex-female';
++              const dotCls = g.gender === '男' ? 'male' : 'female';
++              const disp = formatGuestDisplay(g, dupSet);
++              return `
++                <div class="rm2-guest-chip ${sexCls}" draggable="true" data-rm2-drag-guest="${esc(g.guest_id)}" data-task-id="${esc(project.id)}">
++                  <div class="rm2-name-row">
++                    <i class="rm2-sex-dot ${dotCls}"></i>
++                    <span class="tabular">${esc(disp)}</span>
++                    ${g.attendance_status === 'delayed' ? '<span class="rm2-late-tag">晚到</span>' : ''}
++                  </div>
++                  <div class="rm2-guest-dept">${esc(g.dept || '')}</div>
++                </div>
++              `;
++            }).join('') : `<div class="meta-caption" style="text-align:center;padding:16px 4px;">已全部入房<br/>可点「收起列表」腾出画布</div>`}
++          </div>
++        </aside>
++      `}
++
++      <div class="rm2-canvas" data-rm2-canvas="${esc(project.id)}">
++        ${contextBarHtml}
++        ${sortedTypes.map((rt) => {
++          const rtRooms = hotelRooms.filter((r) => (r.room_type_id ? r.room_type_id === rt.id : r.room_type === rt.name));
++          const rtCap = rtRooms.reduce((s, r) => s + Number(r.capacity || 2) + Number(r.extra_cap || 0), 0);
++          const rtUsed = rtRooms.reduce((s, r) => s + (r.slots || []).length, 0);
++          return `
++            <div class="rm2-band">
++              <div class="rm2-band-head">
++                <div class="rm2-band-title">
++                  <span>${esc(rt.name)}</span>
++                  <span class="meta-caption tabular">${rt.cap}人/间 · ${rtRooms.length}间 · 已占 ${rtUsed}/${rtCap}${Number(rt.unit_price || 0) > 0 ? ` · ¥${rt.unit_price}/晚` : ''}</span>
++                </div>
++                <button type="button" class="btn-ghost-xs" data-action="rm2-add-one-room" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-hname="${esc(activeHotel.name)}" data-rtid="${esc(rt.id)}" data-rtname="${esc(rt.name)}" data-cap="${rt.cap}" data-price="${rt.unit_price || 0}">+ 新增房间</button>
++              </div>
++              <div class="rm2-grid">
++                ${rtRooms.map((rm) => {
++                  const maxCap = Number(rm.capacity || 2) + Number(rm.extra_cap || 0);
++                  const slots = rm.slots || [];
++                  const emptySlots = Math.max(0, maxCap - slots.length);
++                  const vState = getRoomVisualState(rm, guestMap);
++                  const isDense = maxCap > 2 || slots.length > 2;
++                  const isSel = selectedRoomId === rm.room_id;
++                  const isCheckedIn = Boolean(rm.checked_in);
++                  const isLocked = Boolean(rm.locked);
++                  return `
++                    <div
++                      class="rm2-card state-${vState} ${isSel ? 'is-selected' : ''} ${isCheckedIn ? 'is-checked-in' : ''}"
++                      data-rm2-room-card="${esc(rm.room_id)}"
++                      data-task-id="${esc(project.id)}"
++                    >
++                      <div class="rm2-card-head">
++                        <input type="text" class="rm2-no-input tabular" data-rm2-room-no="${esc(rm.room_id)}" data-task-id="${esc(project.id)}" value="${esc(rm.room_no || rm.room_id)}" />
++                        <div class="rm2-head-btns">
++                          <button type="button" class="rm2-ico-btn ${isCheckedIn ? 'is-checkin' : ''}" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="toggle_checkin" data-rid="${esc(rm.room_id)}" data-tip="${isCheckedIn ? '已确认入住（点击取消）' : '确认实际入住'}">${ICON_CHECK_SM}</button>
++                          <button type="button" class="rm2-ico-btn ${isLocked ? 'is-locked' : ''}" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="toggle_lock" data-rid="${esc(rm.room_id)}" data-tip="${isLocked ? '已锁定（粗排跳过）' : '锁定房间'}">${isLocked ? ICON_LOCK_CLOSED : ICON_LOCK_OPEN}</button>
++                          <button type="button" class="rm2-ico-btn" data-action="rm2-open-picker" data-id="${esc(project.id)}" data-rid="${esc(rm.room_id)}" data-tip="全局搜人调入本房">${ICON_PLUS_SM}</button>
++                        </div>
++                      </div>
++                      <div class="rm2-slots ${isDense ? 'is-dense' : ''}">
++                        ${slots.map((sl, idx) => {
++                          if (sl.type === 'placeholder') {
++                            return `
++                              <div class="rm2-slot-ph">
++                                <span class="rm2-slot-txt">${esc(sl.label || '单住占位')}</span>
++                                <button type="button" class="rm2-slot-x" data-action="rm2-rm-slot" data-id="${esc(project.id)}" data-rid="${esc(rm.room_id)}" data-idx="${idx}">×</button>
++                              </div>
++                            `;
++                          }
++                          const g = guestMap[sl.guest_id] || { name: sl.guest_id, gender: '' };
++                          const sexCls = g.gender === '男' ? 'sex-male' : 'sex-female';
++                          const dotCls = g.gender === '男' ? 'male' : 'female';
++                          const disp = formatGuestDisplay(g, dupSet);
++                          return `
++                            <div class="rm2-slot-guest ${sexCls}" draggable="true" data-rm2-drag-guest="${esc(sl.guest_id)}" data-task-id="${esc(project.id)}">
++                              <span class="rm2-slot-txt"><i class="rm2-sex-dot ${dotCls}"></i><span class="tabular">${esc(disp)}</span></span>
++                              <button type="button" class="rm2-slot-x" data-action="rm2-rm-slot" data-id="${esc(project.id)}" data-rid="${esc(rm.room_id)}" data-idx="${idx}">×</button>
++                            </div>
++                          `;
++                        }).join('')}
++                        ${Array.from({ length: emptySlots }).map(() => `<div class="rm2-slot-empty">空床</div>`).join('')}
++                      </div>
++                    </div>
++                  `;
++                }).join('')}
++              </div>
++            </div>
++          `;
++        }).join('')}
++      </div>
++    </div>
++    ${modalsHtml}
++  `;
++}
++
+ export function renderLogisticsSubView(project, activeTab) {
+   const board = state.logisticsBoards?.[project.id];
+   if (!board) {
+@@ -102,13 +612,38 @@ export function renderLogisticsSubView(project, activeTab) {
+   const guests = Array.isArray(board.guests) ? board.guests : [];
+   const trips = Array.isArray(board.trips) ? board.trips : [];
+   const transfers = Array.isArray(board.transfers) ? board.transfers : [];
+-  const rooms = Array.isArray(board.rooms) ? board.rooms : [];
+   const meals = Array.isArray(board.meals) ? board.meals : [];
+   const conflicts = Array.isArray(board.conflicts) ? board.conflicts : [];
+-  const colorOpen = Boolean(state.logisticsColorOpen);
+ 
+   const guestMap = {};
+   for (const g of guests) guestMap[g.guest_id] = g;
++
++  if (guests.length === 0) {
++    return `
++      <section class="lg-panel">
++        <div class="lg-toolbar">
++          <span class="meta-caption">保障台账尚未同步名单</span>
++          <div class="lg-toolbar-actions">
++            <button type="button" class="btn-primary btn-xs" data-action="sync-logistics-guests" data-id="${esc(project.id)}">${icon('refresh')} <span>从主表同步名单</span></button>
++          </div>
++        </div>
++        <div class="lg-empty">
++          <div class="meta-caption">点击右上角「从主表同步名单」导入人员后，即可开始行程清洗与分房。</div>
++        </div>
++        ${renderDomainInputBar(project, activeTab)}
++      </section>
++    `;
++  }
++
++  if (activeTab === 'rooms') {
++    return `
++      <section class="lg-panel rm2-panel">
++        ${renderRoomsV2(project, board, guestMap)}
++        ${renderDomainInputBar(project, 'rooms')}
++      </section>
++    `;
++  }
++
+   const arrTripByGuest = {};
+   const depTripByGuest = {};
+   for (const tr of trips) {
+@@ -129,44 +664,6 @@ export function renderLogisticsSubView(project, activeTab) {
+     conflictsByTarget[c.target_id].push(c.desc);
+   }
+ 
+-  const toolbarHtml = `
+-    <div class="lg-toolbar">
+-      <div class="lg-legend-group">
+-        <button type="button" class="lg-color-trigger" data-action="toggle-logistics-colors" data-tip="点击自定义蓝/黄/红三色标识">
+-          <span class="lg-dot" style="background:${colors.agent_pending}"></span><span>AGY待过目 ${counts.blue_pending || 0}</span>
+-          <span class="lg-dot" style="background:${colors.human_edited}"></span><span>人工锁定 ${counts.yellow_locked || 0}</span>
+-          <span class="lg-dot" style="background:${colors.conflict}"></span><span>规则冲突 ${counts.red_conflicts || 0}</span>
+-        </button>
+-        ${colorOpen ? `
+-          <div class="lg-color-popover">
+-            <label class="lg-color-item"><span>AGY 整理</span><input type="color" data-lg-color="agent_pending" data-id="${esc(project.id)}" value="${esc(colors.agent_pending)}" /></label>
+-            <label class="lg-color-item"><span>人工微调</span><input type="color" data-lg-color="human_edited" data-id="${esc(project.id)}" value="${esc(colors.human_edited)}" /></label>
+-            <label class="lg-color-item"><span>冲突异常</span><input type="color" data-lg-color="conflict" data-id="${esc(project.id)}" value="${esc(colors.conflict)}" /></label>
+-          </div>
+-        ` : ''}
+-      </div>
+-      <div class="lg-toolbar-actions">
+-        <button type="button" class="btn-secondary btn-xs" data-action="sync-logistics-guests" data-id="${esc(project.id)}" data-tip="从主汇总表直接同步最新人员">${icon('refresh')} <span>同步</span></button>
+-        ${(counts.blue_pending || 0) > 0 ? `
+-          <button type="button" class="btn-primary btn-xs" data-action="approve-logistics-blue" data-id="${esc(project.id)}" data-tip="一键确认全部 AGY 整理项">${icon('check')} <span>通过 ${counts.blue_pending}</span></button>
+-        ` : ''}
+-        <button type="button" class="btn-secondary btn-xs" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="all" data-tip="导出派车单/分房表/排桌表 Excel">${icon('external')} <span>导出</span></button>
+-      </div>
+-    </div>
+-  `;
+-
+-  if (guests.length === 0) {
+-    return `
+-      <section class="lg-panel">
+-        ${toolbarHtml}
+-        <div class="lg-empty">
+-          <div class="meta-caption">保障台账暂无人员，点击上方「同步」直接从项目主汇总表导入名单。</div>
+-        </div>
+-        ${renderDomainInputBar(project, activeTab)}
+-      </section>
+-    `;
+-  }
+-
+   let bodyHtml = '';
+ 
+   if (activeTab === 'trips') {
+@@ -175,7 +672,7 @@ export function renderLogisticsSubView(project, activeTab) {
+     const deptFilter = state.logisticsDeptFilter?.[project.id] || '';
+     const dateFilter = state.logisticsDateFilter?.[project.id] || '';
+     const searchQ = (state.logisticsSearch?.[project.id] || '').trim().toLowerCase();
+-    const pageSize = Number(state.logisticsPageSize?.[project.id] || 50);
++    const pageSize = Number(state.logisticsPageSize?.[project.id] ?? 50);
+     const curPage = Math.max(1, Number(state.logisticsPage?.[project.id] || 1));
+ 
+     const tripMap = dir === 'departure' ? depTripByGuest : arrTripByGuest;
+@@ -184,24 +681,22 @@ export function renderLogisticsSubView(project, activeTab) {
+     const tfLabel = dir === 'departure' ? '送机' : '接机';
+ 
+     const allDepts = Array.from(new Set(guests.map((g) => g.dept || '').filter(Boolean))).sort();
+-    const allDates = Array.from(new Set(
+-      Object.values(tripMap).map((tr) => tr.trip_date || '').filter(Boolean)
+-    )).sort();
++    const allDates = Array.from(new Set(Object.values(tripMap).map((tr) => tr.trip_date || '').filter(Boolean))).sort();
+ 
+     const rows = guests.map((g) => {
+       const tr = tripMap[g.guest_id] || null;
+       const tf = tfMap[g.guest_id] || null;
+-      const missingTrip = !tr || !tr.transport_no;
+-      const missingTransfer = !missingTrip && !tf;
+-      const isBlue = g.review_state === 'agent_pending' || tr?.review_state === 'agent_pending';
+-      const isYellow = g.review_state === 'human_edited' || tr?.review_state === 'human_edited';
++      const att = g.attendance_status || 'confirmed';
++      const missingTrip = att !== 'cancelled' && (!tr || !tr.transport_no);
++      const missingTransfer = att !== 'cancelled' && !missingTrip && !tf;
++      const isDirty = Boolean(tr && tr.parse_status === 'dirty');
++      const isBlue = tr?.review_state === 'agent_pending';
+       const cfMsgs = [
+         ...(conflictsByTarget[g.guest_id] || []),
+         ...(tf ? (conflictsByTarget[tf.transfer_id] || []) : []),
+       ];
+       const hasConflict = cfMsgs.length > 0;
+-      const rowState = isYellow ? 'human_edited' : (isBlue ? 'agent_pending' : 'confirmed');
+-      return { g, tr, tf, missingTrip, missingTransfer, isBlue, hasConflict, cfTip: cfMsgs.join('；'), rowState };
++      return { g, tr, tf, att, missingTrip, missingTransfer, isDirty, isBlue, hasConflict, cfTip: cfMsgs.join('；') };
+     });
+ 
+     const filtered = rows.filter((r) => {
+@@ -209,10 +704,11 @@ export function renderLogisticsSubView(project, activeTab) {
+       if (dateFilter && (r.tr?.trip_date || '') !== dateFilter) return false;
+       if (filterKey === 'missing_trip' && !r.missingTrip) return false;
+       if (filterKey === 'missing_transfer' && !r.missingTransfer) return false;
+-      if (filterKey === 'blue' && !r.isBlue) return false;
++      if (filterKey === 'dirty' && !r.isDirty) return false;
+       if (filterKey === 'conflict' && !r.hasConflict) return false;
++      if (filterKey === 'cancelled' && r.att !== 'cancelled') return false;
+       if (searchQ) {
+-        const hay = `${r.g.name} ${r.g.dept} ${r.tr?.transport_no || ''} ${r.tr?.route || ''} ${r.tr?.remark || ''}`.toLowerCase();
++        const hay = `${r.g.name} ${r.g.dept || ''} ${r.tr?.transport_no || ''} ${r.tr?.route || ''} ${r.tr?.remark || ''}`.toLowerCase();
+         if (!hay.includes(searchQ)) return false;
+       }
+       return true;
+@@ -221,13 +717,50 @@ export function renderLogisticsSubView(project, activeTab) {
+     const totalFiltered = filtered.length;
+     const totalPages = pageSize > 0 ? Math.max(1, Math.ceil(totalFiltered / pageSize)) : 1;
+     const safePage = Math.min(curPage, totalPages);
+-    const pagedRows = pageSize > 0
+-      ? filtered.slice((safePage - 1) * pageSize, safePage * pageSize)
+-      : filtered;
+-
++    const pagedRows = pageSize > 0 ? filtered.slice((safePage - 1) * pageSize, safePage * pageSize) : filtered;
+     const dirTransfers = transfers.filter((t) => (dir === 'departure' ? t.direction === 'dropoff' : t.direction !== 'dropoff'));
+ 
++    const colMap = { ...(board.trip_column_map || {}), ...(state.logisticsColMapDraft?.[project.id] || {}) };
++    const dirtyCnt = Number(board.dirty_trips_count || 0);
++    const tripsBlue = Number(counts.trips_blue_pending || 0);
++
++    const tripsToolbarHtml = `
++      <div class="lg-toolbar">
++        <div class="lg-toolbar-left">
++          <span class="meta-caption tabular">总计 ${guests.length} 人 · 缺${dirLabel} ${rows.filter((x) => x.missingTrip).length}${counts.trips_conflicts > 0 ? ` · 异常 ${counts.trips_conflicts}` : ''}</span>
++        </div>
++        <div class="lg-toolbar-actions">
++          <button type="button" class="btn-secondary btn-xs" data-action="sync-logistics-guests" data-id="${esc(project.id)}" data-tip="从主表同步最新人员名单">${icon('refresh')} <span>同步名单</span></button>
++          <div class="lg-colmap-wrap">
++            <button type="button" class="btn-secondary btn-xs" data-action="toggle-colmap-popover" data-id="${esc(project.id)}">原表列映射</button>
++            ${state.logisticsColMapOpen ? `
++              <div class="lg-colmap-popover" data-stop-prop="1">
++                <div class="lg-colmap-title">绑定原表列字母（只读原表，绝不修改原表）</div>
++                <div class="lg-colmap-grid">
++                  <label><span>去程时间列</span><input type="text" maxlength="3" class="rm2-input tabular" data-colmap-key="arr_time_col" data-id="${esc(project.id)}" value="${esc(colMap.arr_time_col || '')}" placeholder="如 T" /></label>
++                  <label><span>去程航班列</span><input type="text" maxlength="3" class="rm2-input tabular" data-colmap-key="arr_no_col" data-id="${esc(project.id)}" value="${esc(colMap.arr_no_col || '')}" placeholder="如 U" /></label>
++                  <label><span>返程时间列</span><input type="text" maxlength="3" class="rm2-input tabular" data-colmap-key="dep_time_col" data-id="${esc(project.id)}" value="${esc(colMap.dep_time_col || '')}" placeholder="如 V" /></label>
++                  <label><span>返程航班列</span><input type="text" maxlength="3" class="rm2-input tabular" data-colmap-key="dep_no_col" data-id="${esc(project.id)}" value="${esc(colMap.dep_no_col || '')}" placeholder="如 W" /></label>
++                  <label><span>备注列</span><input type="text" maxlength="3" class="rm2-input tabular" data-colmap-key="remark_col" data-id="${esc(project.id)}" value="${esc(colMap.remark_col || '')}" placeholder="如 Y" /></label>
++                </div>
++                <div class="lg-colmap-foot">
++                  <span class="meta-caption">留空则按表头自动识别</span>
++                  <button type="button" class="btn-primary btn-xs" data-action="sync-trips-from-master" data-id="${esc(project.id)}">读取原表并预清洗</button>
++                </div>
++              </div>
++            ` : ''}
++          </div>
++          <button type="button" class="btn-secondary btn-xs" data-action="apply-flight-templates" data-id="${esc(project.id)}" data-tip="按「同日期+同航班号」自动补齐时间与出发-到达">同航班补齐</button>
++          ${dirtyCnt > 0 ? `<button type="button" class="btn-primary btn-xs" data-action="clean-dirty-trips-agy" data-id="${esc(project.id)}" data-tip="仅把正则未能拆解的少数原始文本发给 AGY 拆解">AGY 清洗未识别 (${dirtyCnt})</button>` : ''}
++          ${tripsBlue > 0 ? `<button type="button" class="btn-secondary btn-xs" data-action="approve-logistics-blue" data-id="${esc(project.id)}" data-kinds="trips,transfers">确认行程更新 (${tripsBlue})</button>` : ''}
++          ${renderExportMenu(project, 'trips')}
++        </div>
++      </div>
++    `;
++
+     bodyHtml = `
++      ${tripsToolbarHtml}
++      ${renderLinkageBanner(project, board.cancelled_occupied)}
+       <div class="lg-filter-bar">
+         <div class="lg-filter-left">
+           <div class="lg-dir-switch">
+@@ -238,8 +771,9 @@ export function renderLogisticsSubView(project, activeTab) {
+             <button type="button" class="lg-pill ${filterKey === 'all' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="all">全部 ${rows.length}</button>
+             <button type="button" class="lg-pill ${filterKey === 'missing_trip' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="missing_trip">缺${dirLabel} ${rows.filter((x) => x.missingTrip).length}</button>
+             <button type="button" class="lg-pill ${filterKey === 'missing_transfer' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="missing_transfer">未派${tfLabel} ${rows.filter((x) => x.missingTransfer).length}</button>
+-            <button type="button" class="lg-pill ${filterKey === 'blue' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="blue">待过目 ${rows.filter((x) => x.isBlue).length}</button>
+-            <button type="button" class="lg-pill ${filterKey === 'conflict' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="conflict">有冲突 ${rows.filter((x) => x.hasConflict).length}</button>
++            ${rows.some((x) => x.isDirty) ? `<button type="button" class="lg-pill ${filterKey === 'dirty' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="dirty">待清洗 ${rows.filter((x) => x.isDirty).length}</button>` : ''}
++            ${rows.some((x) => x.hasConflict) ? `<button type="button" class="lg-pill ${filterKey === 'conflict' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="conflict">有异常 ${rows.filter((x) => x.hasConflict).length}</button>` : ''}
++            ${rows.some((x) => x.att === 'cancelled') ? `<button type="button" class="lg-pill ${filterKey === 'cancelled' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="cancelled">未成行 ${rows.filter((x) => x.att === 'cancelled').length}</button>` : ''}
+           </div>
+         </div>
+         <div class="lg-filter-right">
+@@ -259,7 +793,7 @@ export function renderLogisticsSubView(project, activeTab) {
+         <table class="md-table lg-table is-sticky">
+           <thead>
+             <tr>
+-              <th>状态</th>
++              <th>参会状态</th>
+               <th>姓名</th>
+               <th>部门</th>
+               <th>${dirLabel}日期</th>
+@@ -267,21 +801,32 @@ export function renderLogisticsSubView(project, activeTab) {
+               <th>时间</th>
+               <th>出发-到达</th>
+               <th>${tfLabel}安排</th>
+-              <th>备注</th>
++              <th>备注 / 原文</th>
+             </tr>
+           </thead>
+           <tbody>
+             ${pagedRows.length ? pagedRows.map((r) => `
+-              <tr style="${stateBorderStyle(r.rowState, r.hasConflict, colors)}">
+-                <td>${stateDot(r.rowState, r.hasConflict, colors, r.cfTip)}</td>
+-                <td><strong>${esc(r.g.name)}</strong></td>
++              <tr class="${r.att === 'cancelled' ? 'is-cancelled-row' : ''} ${r.hasConflict ? 'is-conflict-row' : ''}">
++                <td>
++                  <select class="lg-att-select is-${r.att}" data-att-guest="${esc(r.g.guest_id)}" data-id="${esc(project.id)}" title="${esc(r.cfTip || '切换参会状态（未成行将留痕并提示释放接机与床位）')}">
++                    <option value="confirmed" ${r.att === 'confirmed' ? 'selected' : ''}>正常</option>
++                    <option value="delayed" ${r.att === 'delayed' ? 'selected' : ''}>晚到/改签</option>
++                    <option value="cancelled" ${r.att === 'cancelled' ? 'selected' : ''}>未成行</option>
++                  </select>
++                </td>
++                <td>
++                  ${r.hasConflict ? `<span class="lg-dot" style="background:${colors.conflict};margin-right:4px;" data-tip="${esc(r.cfTip)}"></span>` : ''}
++                  <strong>${esc(r.g.name)}</strong>
++                </td>
+                 <td>${esc(r.g.dept || '—')}</td>
+                 <td class="tabular">${esc(r.tr?.trip_date || '—')}</td>
+-                <td class="tabular">${r.tr?.transport_no ? esc(r.tr.transport_no) : '<span class="meta-caption">未填</span>'}</td>
++                <td class="tabular">
++                  ${r.tr?.transport_no ? esc(r.tr.transport_no) : (r.isDirty ? '<span class="lg-dirty-tag">待清洗</span>' : '<span class="meta-caption">未填</span>')}
++                </td>
+                 <td class="tabular">${esc(r.tr?.trip_time || '—')}</td>
+                 <td>${esc(r.tr?.route || r.tr?.terminal || '—')}</td>
+                 <td>${r.tf ? esc(r.tf.label || r.tf.transfer_id) : '<span class="meta-caption">未派车</span>'}</td>
+-                <td class="lg-remark-cell">${esc(r.tr?.remark || r.tr?.source_note || '—')}</td>
++                <td class="lg-remark-cell">${esc(r.tr?.remark || r.tr?.raw_text || '—')}</td>
+               </tr>
+             `).join('') : `<tr><td colspan="9" class="meta-caption" style="text-align:center;padding:16px;">当前筛选条件下暂无人员</td></tr>`}
+           </tbody>
+@@ -308,23 +853,22 @@ export function renderLogisticsSubView(project, activeTab) {
+         <div class="lg-subhead"><span>${tfLabel}车次（${dirTransfers.length}）</span></div>
+         <div class="lg-card-grid">
+           ${dirTransfers.map((tf) => {
+-            const hasCf = Boolean(conflictsByTarget[tf.transfer_id]?.length);
+             const wxText = buildTransferWechatText(tf, guestMap, tripMap);
+             return `
+-              <div class="lg-card" style="${stateBorderStyle(tf.review_state, hasCf, colors)}">
++              <div class="lg-card">
+                 <div class="lg-card-head">
+-                  <div class="lg-card-title">${stateDot(tf.review_state, hasCf, colors, (conflictsByTarget[tf.transfer_id] || []).join('；'))} <span>${esc(tf.label || tf.transfer_id)}</span></div>
++                  <div class="lg-card-title"><span>${esc(tf.label || tf.transfer_id)}</span></div>
+                   <span class="meta-caption tabular">${(tf.slots || []).length}/${tf.capacity}</span>
+                 </div>
+                 <div class="lg-card-meta">${esc([tf.depart_time, tf.pickup_point, tf.driver_name, tf.driver_phone].filter(Boolean).join(' · ') || '待补充发车信息')}</div>
+                 <div class="lg-slot-chips">
+                   ${(tf.slots || []).map((sl) => sl.type === 'placeholder'
+-                    ? `<span class="lg-slot-chip is-placeholder">${esc(sl.label)}</span>`
++                    ? `<span class="lg-slot-chip is-ph">${esc(sl.label)}</span>`
+                     : `<span class="lg-slot-chip">${esc(guestMap[sl.guest_id]?.name || sl.guest_id)}</span>`
+                   ).join('')}
+                 </div>
+                 <div class="lg-card-foot">
+-                  <button type="button" class="btn-ghost-xs" data-action="copy-transfer-notice" data-text="${esc(wxText)}">复制通知</button>
++                  <button type="button" class="btn-ghost-xs" data-action="copy-text" data-copy="${esc(wxText)}">复制微信通知</button>
+                 </div>
+               </div>
+             `;
+@@ -332,65 +876,45 @@ export function renderLogisticsSubView(project, activeTab) {
+         </div>
+       ` : ''}
+     `;
+-  } else if (activeTab === 'rooms') {
+-    bodyHtml = `
+-      <div class="lg-filter-bar">
+-        <span class="meta-caption">已排 ${rooms.length} 间 · 待分房 ${counts.unassigned_room || 0} 人（下一步将单独定制多酒店房型配额与拖拽画布）</span>
+-        <button type="button" class="btn-secondary btn-xs" data-action="auto-assign-logistics" data-id="${esc(project.id)}" data-kind="rooms">${icon('sparkles')} <span>粗排</span></button>
+-      </div>
+-      <div class="lg-card-grid">
+-        ${rooms.length ? rooms.map((rm) => {
+-          const hasCf = Boolean(conflictsByTarget[rm.room_id]?.length);
+-          return `
+-            <div class="lg-card" style="${stateBorderStyle(rm.review_state, hasCf, colors)}">
+-              <div class="lg-card-head">
+-                <div class="lg-card-title">${stateDot(rm.review_state, hasCf, colors)} <span>${esc(rm.hotel_name)} · ${esc(rm.room_no || rm.room_type)}</span></div>
+-                <span class="meta-caption tabular">${(rm.slots || []).length}/${rm.capacity}</span>
+-              </div>
+-              <div class="lg-slot-chips">
+-                ${(rm.slots || []).map((sl) => sl.type === 'placeholder'
+-                  ? `<span class="lg-slot-chip is-placeholder">${esc(sl.label)}</span>`
+-                  : `<span class="lg-slot-chip">${esc(guestMap[sl.guest_id]?.name || sl.guest_id)}</span>`
+-                ).join('')}
+-              </div>
+-              ${rm.source_note ? `<div class="lg-card-meta">${esc(rm.source_note)}</div>` : ''}
+-            </div>
+-          `;
+-        }).join('') : `<div class="meta-caption">尚未排房，可点击右上「粗排」或在下方直接向 AGY 发送合住/单住需求。</div>`}
+-      </div>
+-    `;
+   } else if (activeTab === 'meals') {
+     bodyHtml = `
+-      <div class="lg-filter-bar">
+-        <span class="meta-caption">已排 ${meals.length} 桌（默认 10 人/桌）</span>
+-        <button type="button" class="btn-secondary btn-xs" data-action="auto-assign-logistics" data-id="${esc(project.id)}" data-kind="meals">${icon('sparkles')} <span>粗排</span></button>
++      <div class="lg-toolbar">
++        <span class="meta-caption tabular">用餐排桌（${meals.length} 桌）</span>
++        <div class="lg-toolbar-actions">
++          <button type="button" class="btn-secondary btn-xs" data-action="auto-assign-logistics" data-id="${esc(project.id)}" data-kind="meals">自动排桌</button>
++          ${renderExportMenu(project, 'meals')}
++        </div>
+       </div>
+-      <div class="lg-card-grid">
+-        ${meals.length ? meals.map((ml) => {
+-          const hasCf = Boolean(conflictsByTarget[ml.meal_id]?.length);
+-          return `
+-            <div class="lg-card" style="${stateBorderStyle(ml.review_state, hasCf, colors)}">
+-              <div class="lg-card-head">
+-                <div class="lg-card-title">${stateDot(ml.review_state, hasCf, colors)} <span>${esc(ml.meal_slot)} · ${esc(ml.table_no || ml.meal_id)}</span></div>
+-                <span class="meta-caption tabular">${(ml.slots || []).length}/${ml.capacity}</span>
+-              </div>
+-              <div class="lg-slot-chips">
+-                ${(ml.slots || []).map((sl) => sl.type === 'placeholder'
+-                  ? `<span class="lg-slot-chip is-placeholder">${esc(sl.label)}</span>`
+-                  : `<span class="lg-slot-chip">${esc(guestMap[sl.guest_id]?.name || sl.guest_id)}</span>`
+-                ).join('')}
++      ${meals.length === 0 ? `<div class="lg-empty"><div class="meta-caption">尚未排桌，点击上方「自动排桌」按同部门 10 人一桌生成草稿。</div></div>` : `
++        <div class="lg-card-grid">
++          ${meals.map((ml) => {
++            const slots = ml.slots || [];
++            const diets = slots
++              .filter((sl) => sl.type === 'guest' && guestMap[sl.guest_id]?.diet_note)
++              .map((sl) => `${guestMap[sl.guest_id].name}:${guestMap[sl.guest_id].diet_note}`);
++            return `
++              <div class="lg-card">
++                <div class="lg-card-head">
++                  <div class="lg-card-title"><span>${esc(ml.table_no || ml.meal_id)}</span><span class="meta-caption">${esc(ml.meal_slot || '')}</span></div>
++                  <span class="meta-caption tabular">${slots.length}/${ml.capacity}</span>
++                </div>
++                ${diets.length ? `<div class="lg-card-meta">忌口：${esc(diets.join('；'))}</div>` : ''}
++                <div class="lg-slot-chips">
++                  ${slots.map((sl) => sl.type === 'placeholder'
++                    ? `<span class="lg-slot-chip is-ph">${esc(sl.label)}</span>`
++                    : `<span class="lg-slot-chip">${esc(guestMap[sl.guest_id]?.name || sl.guest_id)}</span>`
++                  ).join('')}
++                </div>
+               </div>
+-              ${ml.source_note ? `<div class="lg-card-meta">${esc(ml.source_note)}</div>` : ''}
+-            </div>
+-          `;
+-        }).join('') : `<div class="meta-caption">尚未排桌，点击右上「粗排」或在下方直接向 AGY 发送排桌/忌口要求。</div>`}
+-      </div>
++            `;
++          }).join('')}
++        </div>
++      `}
+     `;
+   }
+ 
+   return `
+     <section class="lg-panel">
+-      ${toolbarHtml}
+       ${bodyHtml}
+       ${renderDomainInputBar(project, activeTab)}
+     </section>
+diff --git a/ui/src/views/project.js b/ui/src/views/project.js
+index 63aa075..cb48bd0 100644
+--- a/ui/src/views/project.js
++++ b/ui/src/views/project.js
+@@ -307,12 +307,7 @@ export function renderProjectView() {
+         </div>
+       </header>
+ 
+-      <nav class="proj-subtabs" role="tablist">
+-        <button type="button" class="proj-subtab ${activeSubTab === 'overview' ? 'is-active' : ''}" data-action="set-project-subtab" data-id="${esc(project.id)}" data-subtab="overview">总览与对话</button>
+-        <button type="button" class="proj-subtab ${activeSubTab === 'trips' ? 'is-active' : ''}" data-action="set-project-subtab" data-id="${esc(project.id)}" data-subtab="trips">行程与接送${lgCounts && lgCounts.missing_trip > 0 ? `<span class="subtab-cnt tabular">${lgCounts.missing_trip}</span>` : ''}</button>
+-        <button type="button" class="proj-subtab ${activeSubTab === 'rooms' ? 'is-active' : ''}" data-action="set-project-subtab" data-id="${esc(project.id)}" data-subtab="rooms">住宿分房${lgCounts && lgCounts.unassigned_room > 0 ? `<span class="subtab-cnt tabular">${lgCounts.unassigned_room}</span>` : ''}</button>
+-        <button type="button" class="proj-subtab ${activeSubTab === 'meals' ? 'is-active' : ''}" data-action="set-project-subtab" data-id="${esc(project.id)}" data-subtab="meals">用餐排桌</button>
+-      </nav>
++
+ 
+       ${activeSubTab !== 'overview' ? renderLogisticsSubView(project, activeSubTab) : `
+       <!-- L2: Master Assets Bar + Hero Delivery Showcase -->
+diff --git a/ui/src/views/sidebar.js b/ui/src/views/sidebar.js
+index ff9c8b5..e734ea8 100644
+--- a/ui/src/views/sidebar.js
++++ b/ui/src/views/sidebar.js
+@@ -108,6 +108,18 @@ export function renderSidebar() {
+             ${icon('archive')}
+           </button>
+         </div>
++        ${isActive && !collapsed ? (() => {
++          const curSub = state.projectSubTab?.[p.id] || 'overview';
++          const lgc = state.logisticsBoards?.[p.id]?.counts;
++          return `
++            <div class="sb-proj-subnav">
++              <button type="button" class="sb-proj-subitem ${curSub === 'overview' ? 'is-active' : ''}" data-action="set-project-subtab" data-id="${esc(p.id)}" data-subtab="overview"><span>总览与对话</span></button>
++              <button type="button" class="sb-proj-subitem ${curSub === 'trips' ? 'is-active' : ''}" data-action="set-project-subtab" data-id="${esc(p.id)}" data-subtab="trips"><span>行程与接送</span>${lgc && lgc.missing_trip > 0 ? `<span class="sb-sub-badge tabular">缺 ${lgc.missing_trip}</span>` : ''}</button>
++              <button type="button" class="sb-proj-subitem ${curSub === 'rooms' ? 'is-active' : ''}" data-action="set-project-subtab" data-id="${esc(p.id)}" data-subtab="rooms"><span>住宿分房</span>${lgc && lgc.unassigned_room > 0 ? `<span class="sb-sub-badge tabular">待分 ${lgc.unassigned_room}</span>` : ''}</button>
++              <button type="button" class="sb-proj-subitem ${curSub === 'meals' ? 'is-active' : ''}" data-action="set-project-subtab" data-id="${esc(p.id)}" data-subtab="meals"><span>用餐排桌</span></button>
++            </div>
++          `;
++        })() : ''}
+       `;
+     })
+     .join('');

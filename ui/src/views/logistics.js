@@ -672,41 +672,43 @@ function renderRoomsV2(project, board, guestMap) {
                   const isCheckedIn = Boolean(rm.checked_in);
                   const isLocked = Boolean(rm.locked);
                   return `
-                    <div
-                      class="rm2-card state-${vState} ${isSel ? 'is-selected' : ''} ${isCheckedIn ? 'is-checked-in' : ''}"
-                      data-rm2-room-card="${esc(rm.room_id)}"
-                      data-task-id="${esc(project.id)}"
-                    >
-                      <div class="rm2-card-head">
-                        <input type="text" class="rm2-no-input tabular" data-rm2-room-no="${esc(rm.room_id)}" data-task-id="${esc(project.id)}" value="${esc(rm.room_no || rm.room_id)}" />
+                    <div class="rm2-cell ${isSel ? 'is-selected' : ''} ${isLocked ? 'is-locked' : ''} ${isCheckedIn ? 'is-checked-in' : ''}">
+                      <div class="rm2-cell-top">
+                        <input type="text" class="rm2-no-input tabular" data-rm2-room-no="${esc(rm.room_id)}" data-task-id="${esc(project.id)}" value="${esc(rm.room_no || rm.room_id)}" title="点击修改房号" />
                         <div class="rm2-head-btns">
                           <button type="button" class="rm2-ico-btn ${isCheckedIn ? 'is-checkin' : ''}" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="toggle_checkin" data-rid="${esc(rm.room_id)}" data-tip="${isCheckedIn ? '已确认入住（点击取消）' : '确认实际入住'}">${ICON_CHECK_SM}</button>
                           <button type="button" class="rm2-ico-btn ${isLocked ? 'is-locked' : ''}" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="toggle_lock" data-rid="${esc(rm.room_id)}" data-tip="${isLocked ? '已锁定（粗排跳过）' : '锁定房间'}">${isLocked ? ICON_LOCK_CLOSED : ICON_LOCK_OPEN}</button>
                           <button type="button" class="rm2-ico-btn" data-action="rm2-open-picker" data-id="${esc(project.id)}" data-rid="${esc(rm.room_id)}" data-tip="全局搜人调入本房">${ICON_PLUS_SM}</button>
                         </div>
                       </div>
-                      <div class="rm2-slots ${isDense ? 'is-dense' : ''}">
-                        ${slots.map((sl, idx) => {
-                          if (sl.type === 'placeholder') {
+                      <div
+                        class="rm2-card state-${vState} ${isSel ? 'is-selected' : ''} ${isCheckedIn ? 'is-checked-in' : ''}"
+                        data-rm2-room-card="${esc(rm.room_id)}"
+                        data-task-id="${esc(project.id)}"
+                      >
+                        <div class="rm2-slots ${isDense ? 'is-dense' : ''}">
+                          ${slots.map((sl, idx) => {
+                            if (sl.type === 'placeholder') {
+                              return `
+                                <div class="rm2-slot-ph">
+                                  <span class="rm2-slot-txt">${esc(sl.label || '单住占位')}</span>
+                                  <button type="button" class="rm2-slot-x" data-action="rm2-rm-slot" data-id="${esc(project.id)}" data-rid="${esc(rm.room_id)}" data-idx="${idx}" title="移除占位">×</button>
+                                </div>
+                              `;
+                            }
+                            const g = guestMap[sl.guest_id] || { name: sl.guest_id, gender: '' };
+                            const sexCls = g.gender === '男' ? 'sex-male' : 'sex-female';
+                            const dotCls = g.gender === '男' ? 'male' : 'female';
+                            const disp = formatGuestDisplay(g, dupSet);
                             return `
-                              <div class="rm2-slot-ph">
-                                <span class="rm2-slot-txt">${esc(sl.label || '单住占位')}</span>
-                                <button type="button" class="rm2-slot-x" data-action="rm2-rm-slot" data-id="${esc(project.id)}" data-rid="${esc(rm.room_id)}" data-idx="${idx}">×</button>
+                              <div class="rm2-slot-guest ${sexCls}" draggable="true" data-rm2-drag-guest="${esc(sl.guest_id)}" data-rm2-drop-guest="${esc(sl.guest_id)}" data-rm2-drop-room="${esc(rm.room_id)}" data-task-id="${esc(project.id)}">
+                                <span class="rm2-slot-txt"><i class="rm2-sex-dot ${dotCls}"></i>${renderRoleBadge(g)}<span class="tabular">${esc(disp)}</span></span>
+                                <button type="button" class="rm2-slot-x" data-action="rm2-rm-slot" data-id="${esc(project.id)}" data-rid="${esc(rm.room_id)}" data-idx="${idx}" title="移出房间">×</button>
                               </div>
                             `;
-                          }
-                          const g = guestMap[sl.guest_id] || { name: sl.guest_id, gender: '' };
-                          const sexCls = g.gender === '男' ? 'sex-male' : 'sex-female';
-                          const dotCls = g.gender === '男' ? 'male' : 'female';
-                          const disp = formatGuestDisplay(g, dupSet);
-                          return `
-                            <div class="rm2-slot-guest ${sexCls}" draggable="true" data-rm2-drag-guest="${esc(sl.guest_id)}" data-rm2-drop-guest="${esc(sl.guest_id)}" data-rm2-drop-room="${esc(rm.room_id)}" data-task-id="${esc(project.id)}">
-                              <span class="rm2-slot-txt"><i class="rm2-sex-dot ${dotCls}"></i>${renderRoleBadge(g)}<span class="tabular">${esc(disp)}</span></span>
-                              <button type="button" class="rm2-slot-x" data-action="rm2-rm-slot" data-id="${esc(project.id)}" data-rid="${esc(rm.room_id)}" data-idx="${idx}">×</button>
-                            </div>
-                          `;
-                        }).join('')}
-                        ${Array.from({ length: emptySlots }).map(() => `<div class="rm2-slot-empty">空床</div>`).join('')}
+                          }).join('')}
+                          ${Array.from({ length: emptySlots }).map(() => `<div class="rm2-slot-empty" data-rm2-empty-slot="${esc(rm.room_id)}" data-task-id="${esc(project.id)}">空床</div>`).join('')}
+                        </div>
                       </div>
                     </div>
                   `;

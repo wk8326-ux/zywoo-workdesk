@@ -1,0 +1,6 @@
+{
+  "tag": "v1.1.3",
+  "title": "v1.1.3 行程列映射预清洗、跨表参会联动与住宿分房 v2（含入住核验与房费核算）",
+  "commit_message": "feat: sidebar logistics subnav, master trip pre-clean & templates, cross-table attendance linkage, rooms v2 with check-in & fee calculator, single-tab export, and revert auto-MD-table prompt (v1.1.3)",
+  "notes": "- 左侧导航重构：将总览与对话、行程与接送、住宿分房、用餐排桌移入左侧长期项目下方\n- 行程与接送升级：移除缺去程红冲突误报，各板块计数隔离，新增原表列映射（只读原表）+ Python 规则预清洗 + 同天同航班一键补齐 + 残余未识别项定向交 AGY 清洗\n- 全表参会状态联动：支持正常 / 晚到改签 / 未成行三态；未成行行程留痕不硬删，若仍占接机或床位顶部提示一键移出并退房\n- 住宿分房 v2 正式落地：修复缩放溢出（142px 最小列宽 + 92px 统一等高）、规范按钮文案、四态哑光配色、顶栏选中操作条、全局 + 搜人调房、锁控与男女同部门粗排、待分房完全收起、重名身份证尾号区分、酒店增删改、确认入住核验及房费核算器\n- 导出改为按当前板块单表导出（附下拉可选导出全套），并回退自动输出 Markdown 表格约束（仅明确要求或 @表格 时输出）"
+}
