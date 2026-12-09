@@ -1863,10 +1863,17 @@ document.addEventListener('click', async (ev) => {
     case 'rm2-select-hotel': {
       const tid = target.getAttribute('data-id');
       const hid = target.getAttribute('data-hid');
-      if (!tid || !hid) return;
+      if (!tid || !hid || state.roomActiveHotelByTask[tid] === hid) return;
       state.roomActiveHotelByTask[tid] = hid;
       state.roomSelectedByTask[tid] = '';
+      state.roomHotelSwitching = true;
       render();
+      clearTimeout(state._hotelSwitchTimer);
+      state._hotelSwitchTimer = setTimeout(() => {
+        state.roomHotelSwitching = false;
+        const el = document.querySelector('[data-rm2-canvas]');
+        if (el) el.classList.remove('is-hotel-switching');
+      }, 220);
       break;
     }
 
