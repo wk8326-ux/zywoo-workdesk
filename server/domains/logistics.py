@@ -14,6 +14,7 @@ from collections import Counter, defaultdict
 from contextlib import contextmanager
 from datetime import date, datetime
 import hashlib
+from itertools import product
 import json
 from pathlib import Path
 import re
@@ -211,6 +212,153 @@ def _normalize_trip_date(
             y = _resolve_year_for_md(mm, dd, start_at=start_at, due_at=due_at, default_year=default_year)
             return f"{y:04d}-{mm:02d}-{dd:02d}"
     return ""
+
+
+def _station_base_name(station: str) -> str:
+    s = str(station or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"\s+T\d+$", "", s, flags=re.IGNORECASE).strip()
+    s = re.sub(r"(?:国际)?机场$", "", s).strip()
+    return s
+
+
+def _hhmm_to_minutes(tm: str) -> int | None:
+    m = re.match(r"^(\d{1,2}):(\d{2})$", str(tm or "").strip())
+    if not m:
+        return None
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if 0 <= hh <= 23 and 0 <= mm <= 59:
+        return hh * 60 + mm
+    return None
+
+
+def _build_leg_candidates(info: dict[str, Any] | None) -> list[dict[str, Any] | None]:
+    """Return candidate segment options for a single flight/train entry.
+
+    For through-flights with >=2 segments (e.g. MU5613 PVG->HRB->HEK), returns the
+    full through-flight summary plus each individual leg so connecting trips can pick
+    the segment that matches the adjacent leg's airport and layover window.
+    """
+    if not info:
+        return [None]
+    dep_tm = str(info.get("dep_time") or "").strip()
+    arr_tm = str(info.get("arr_time") or "").strip()
+    dep_st = str(info.get("dep_station") or "").strip()
+    arr_st = str(info.get("arr_station") or "").strip()
+    trip_time = str(info.get("trip_time") or "").strip() or (f"{dep_tm}-{arr_tm}" if dep_tm and arr_tm else dep_tm)
+    route = str(info.get("route") or "").strip() or (f"{dep_st}-{arr_st}" if dep_st and arr_st else (dep_st or arr_st))
+
+    raw_segs = info.get("segments")
+    if not isinstance(raw_segs, list):
+        sj = str(info.get("segments_json") or "").strip()
+        if sj:
+            try:
+                parsed = json.loads(sj)
+                if isinstance(parsed, list):
+                    raw_segs = parsed
+            except Exception:
+                raw_segs = []
+    segs = [s for s in (raw_segs or []) if isinstance(s, dict)]
+
+    full_dep_iata = str(info.get("dep_iata") or (segs[0].get("dep_iata") if segs else "") or "").strip().upper()
+    full_arr_iata = str(info.get("arr_iata") or (segs[-1].get("arr_iata") if segs else "") or "").strip().upper()
+
+    cands: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str, str]] = set()
+
+    def _add(cand: dict[str, Any]) -> None:
+        key = (cand["dep_station"], cand["arr_station"], cand["dep_time"], cand["arr_time"])
+        if key not in seen:
+            seen.add(key)
+            cands.append(cand)
+
+    _add({
+        "dep_iata": full_dep_iata,
+        "arr_iata": full_arr_iata,
+        "dep_station": dep_st,
+        "arr_station": arr_st,
+        "dep_time": dep_tm,
+        "arr_time": arr_tm,
+        "trip_time": trip_time,
+        "route": route,
+        "is_full": True,
+    })
+
+    if len(segs) >= 2:
+        for s in segs:
+            s_dep_tm = str(s.get("dep_time") or "").strip()
+            s_arr_tm = str(s.get("arr_time") or "").strip()
+            s_dep_st = str(s.get("dep_station") or "").strip()
+            s_arr_st = str(s.get("arr_station") or "").strip()
+            s_dep_iata = str(s.get("dep_iata") or "").strip().upper()
+            s_arr_iata = str(s.get("arr_iata") or "").strip().upper()
+            s_time = f"{s_dep_tm}-{s_arr_tm}" if s_dep_tm and s_arr_tm else s_dep_tm
+            s_route = f"{s_dep_st}-{s_arr_st}" if s_dep_st and s_arr_st else (s_dep_st or s_arr_st)
+            if s_time or s_route:
+                _add({
+                    "dep_iata": s_dep_iata,
+                    "arr_iata": s_arr_iata,
+                    "dep_station": s_dep_st,
+                    "arr_station": s_arr_st,
+                    "dep_time": s_dep_tm,
+                    "arr_time": s_arr_tm,
+                    "trip_time": s_time,
+                    "route": s_route,
+                    "is_full": False,
+                })
+
+    return cands
+
+
+def _resolve_connecting_legs(legs_info: list[dict[str, Any] | None]) -> list[dict[str, Any] | None]:
+    """Select the highest-confidence segment chain for multi-leg connecting flights."""
+    if len(legs_info) <= 1:
+        return [_build_leg_candidates(legs_info[0])[0]] if legs_info else []
+
+    cand_lists = [_build_leg_candidates(info) for info in legs_info]
+    if all(len(cl) <= 1 for cl in cand_lists):
+        return [cl[0] for cl in cand_lists]
+
+    best_chain: tuple[dict[str, Any] | None, ...] | None = None
+    best_score = -10**9
+
+    for chain in product(*cand_lists):
+        score = 0
+        for idx in range(len(chain) - 1):
+            prev = chain[idx]
+            curr = chain[idx + 1]
+            if not prev or not curr:
+                continue
+            p_iata, c_iata = prev.get("arr_iata") or "", curr.get("dep_iata") or ""
+            p_st = _station_base_name(prev.get("arr_station") or "")
+            c_st = _station_base_name(curr.get("dep_station") or "")
+            if p_iata and c_iata and p_iata == c_iata:
+                score += 100
+            elif p_st and c_st and (p_st == c_st or p_st in c_st or c_st in p_st):
+                score += 90
+            elif (p_iata and c_iata and p_iata != c_iata) or (p_st and c_st):
+                score -= 40
+
+            arr_m = _hhmm_to_minutes(prev.get("arr_time") or "")
+            dep_m = _hhmm_to_minutes(curr.get("dep_time") or "")
+            if arr_m is not None and dep_m is not None:
+                gap = dep_m - arr_m
+                if 30 <= gap <= 600:
+                    score += 60
+                elif 0 <= gap < 30:
+                    score += 25
+                elif gap > 600:
+                    score += 10
+                else:
+                    score -= 60
+
+        score += sum(1 for c in chain if c and c.get("is_full"))
+        if score > best_score:
+            best_score = score
+            best_chain = chain
+
+    return list(best_chain) if best_chain is not None else [cl[0] for cl in cand_lists]
 
 
 def _hash_raw_trip(t_raw: str, n_raw: str, rk_raw: str) -> str:
@@ -676,11 +824,16 @@ class LogisticsStore:
                     trip_time TEXT NOT NULL DEFAULT '',
                     is_estimated INTEGER NOT NULL DEFAULT 0,
                     source TEXT NOT NULL DEFAULT '',
+                    segments_json TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (trip_date, transport_no)
                 );
                 """
             )
+            try:
+                conn.execute("ALTER TABLE transport_schedule_cache ADD COLUMN segments_json TEXT NOT NULL DEFAULT ''")
+            except sqlite3.OperationalError:
+                pass
             yield conn
             conn.commit()
         except Exception:
@@ -783,13 +936,17 @@ class LogisticsStore:
                 route = str(e.get("route") or "").strip() or (f"{dep_st}-{arr_st}" if dep_st and arr_st else (dep_st or arr_st))
                 if not trip_time and not route:
                     continue
+                segs_val = e.get("segments_json")
+                if segs_val is None and isinstance(e.get("segments"), list):
+                    segs_val = json.dumps(e.get("segments") or [], ensure_ascii=False)
+                segs_json = str(segs_val or "").strip()
                 conn.execute(
                     """
                     INSERT INTO transport_schedule_cache(
                         trip_date, transport_no, transport_type, airline,
                         dep_time, arr_time, dep_station, arr_station,
-                        route, trip_time, is_estimated, source, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        route, trip_time, is_estimated, source, segments_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(trip_date, transport_no) DO UPDATE SET
                         transport_type = excluded.transport_type,
                         airline = CASE WHEN excluded.airline != '' THEN excluded.airline ELSE transport_schedule_cache.airline END,
@@ -801,6 +958,7 @@ class LogisticsStore:
                         trip_time = CASE WHEN excluded.trip_time != '' THEN excluded.trip_time ELSE transport_schedule_cache.trip_time END,
                         is_estimated = excluded.is_estimated,
                         source = excluded.source,
+                        segments_json = CASE WHEN excluded.segments_json != '' THEN excluded.segments_json ELSE transport_schedule_cache.segments_json END,
                         updated_at = excluded.updated_at
                     """,
                     (
@@ -816,6 +974,7 @@ class LogisticsStore:
                         trip_time,
                         1 if e.get("is_estimated") else 0,
                         str(e.get("source") or ""),
+                        segs_json,
                         now,
                     ),
                 )
@@ -1917,6 +2076,7 @@ class LogisticsStore:
         # Stage 1: Collect ALL non-human_edited rows with (trip_date, transport_no) for authoritative standardization
         target_rows: list[tuple[dict[str, Any], str, list[tuple[str, str]]]] = []
         needed_keys: set[tuple[str, str]] = set()
+        multi_leg_keys: set[tuple[str, str]] = set()
         key_kind: dict[tuple[str, str], str] = {}
         for tr in trips:
             if tr.get("review_state") == "human_edited":
@@ -1932,6 +2092,8 @@ class LogisticsStore:
             for knd, cd in legs:
                 needed_keys.add((dt, cd))
                 key_kind[(dt, cd)] = knd
+                if len(legs) > 1 and knd == "flight":
+                    multi_leg_keys.add((dt, cd))
 
         # Only treat worker / 12306 / manual / agent entries as authoritative (never let messy table_template block Worker!)
         raw_cache_map: dict[tuple[str, str], dict[str, Any]] = {} if nocache else self._get_schedule_cache_map(needed_keys)
@@ -1941,8 +2103,12 @@ class LogisticsStore:
         }
         cache_hits = len(auth_cache_map)
 
-        # Remote lookup for all keys lacking an authoritative schedule
-        missing_keys = [k for k in sorted(needed_keys) if k not in auth_cache_map]
+        # Remote lookup for missing keys OR legacy multi-leg cache rows lacking segments_json
+        missing_keys = [
+            k for k in sorted(needed_keys)
+            if k not in auth_cache_map
+            or (k in multi_leg_keys and not str(auth_cache_map[k].get("segments_json") or "").strip())
+        ]
         if fetch_remote and missing_keys:
             flight_items = [{"date": dt, "code": cd} for (dt, cd) in missing_keys if key_kind.get((dt, cd)) == "flight"]
             train_items = [(dt, cd) for (dt, cd) in missing_keys if key_kind.get((dt, cd)) == "train"]
@@ -1979,6 +2145,8 @@ class LogisticsStore:
                                 "route": f"{dep_st}-{arr_st}" if dep_st and arr_st else (dep_st or arr_st),
                                 "is_estimated": 1 if r.get("is_estimated") else 0,
                                 "source": f"worker:{r.get('source') or 'flightstats'}",
+                                "segments": r.get("segments") if isinstance(r.get("segments"), list) else [],
+                                "segments_json": json.dumps(r.get("segments") if isinstance(r.get("segments"), list) else [], ensure_ascii=False),
                             }
                             fetched_entries.append(entry)
                             auth_cache_map[(dt_r, cd_r)] = entry
@@ -2029,15 +2197,16 @@ class LogisticsStore:
                     any_hit = False
                     any_est = False
                     is_multi = len(legs) > 1
-                    for _, cd in legs:
-                        info = auth_cache_map.get((dt, cd))
-                        if info:
+                    raw_infos = [auth_cache_map.get((dt, cd)) for _, cd in legs]
+                    resolved_legs = _resolve_connecting_legs(raw_infos)
+                    for raw_info, picked in zip(raw_infos, resolved_legs):
+                        if raw_info and picked:
                             any_hit = True
-                            t_val = str(info.get("trip_time") or "").strip()
-                            r_val = str(info.get("route") or "").strip()
+                            t_val = str(picked.get("trip_time") or "").strip()
+                            r_val = str(picked.get("route") or "").strip()
                             leg_times.append(t_val or ("待查" if is_multi else ""))
                             leg_routes.append(r_val or ("待查" if is_multi else ""))
-                            if info.get("is_estimated"):
+                            if raw_info.get("is_estimated"):
                                 any_est = True
                         else:
                             all_hit = False

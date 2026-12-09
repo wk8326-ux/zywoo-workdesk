@@ -788,5 +788,69 @@ class LogisticsEngineTests(unittest.TestCase):
         self.assertEqual(by_name["何军琴"]["is_staff"], 0)
         self.assertEqual(by_name["吴侠"]["is_staff"], 0)
 
+
+    def test_v1114_connecting_through_flight_picks_matching_segment(self) -> None:
+        from unittest.mock import patch
+        from domains import logistics as lg_mod
+
+        store = self.storage.logistics
+        tid = "task_v1114"
+        store.upsert_items(
+            tid,
+            "guests",
+            [
+                {"guest_id": "g1", "name": "李亚苹", "dept": "一部", "gender": "女"},
+                {"guest_id": "g2", "name": "上海直飞客", "dept": "一部", "gender": "男"},
+            ],
+            actor="human",
+        )
+        store.upsert_items(
+            tid,
+            "trips",
+            [
+                {"trip_id": "t_conn", "guest_id": "g1", "direction": "arrival", "trip_date": "2026-12-24", "transport_no": "CA1643 / MU5613", "trip_time": "", "route": ""},
+                {"trip_id": "t_direct", "guest_id": "g2", "direction": "arrival", "trip_date": "2026-12-24", "transport_no": "MU5613", "trip_time": "", "route": ""},
+            ],
+            actor="agent",
+        )
+        store.save_worker_config("https://demo.workers.dev", "tok", "", False)
+
+        def _fake_batch(url, token, items, proxy_url="", nocache=False, insecure_ssl=True):
+            out = []
+            for it in items:
+                if it["code"] == "CA1643":
+                    out.append({
+                        "ok": True, "code": "CA1643", "date": "2026-12-24",
+                        "airline": "中国国航", "dep_time": "08:10", "arr_time": "10:15",
+                        "dep_station": "北京首都 T3", "arr_station": "哈尔滨太平 T2",
+                        "dep_iata": "PEK", "arr_iata": "HRB",
+                        "segments": [{"dep_iata": "PEK", "arr_iata": "HRB", "dep_station": "北京首都 T3", "arr_station": "哈尔滨太平 T2", "dep_time": "08:10", "arr_time": "10:15"}],
+                        "is_estimated": False, "source": "flightstats",
+                    })
+                elif it["code"] == "MU5613":
+                    out.append({
+                        "ok": True, "code": "MU5613", "date": "2026-12-24",
+                        "airline": "东方航空", "dep_time": "08:20", "arr_time": "13:50",
+                        "dep_station": "上海浦东 T1", "arr_station": "黑河瑷珲",
+                        "dep_iata": "PVG", "arr_iata": "HEK",
+                        "segments": [
+                            {"dep_iata": "PVG", "arr_iata": "HRB", "dep_station": "上海浦东 T1", "arr_station": "哈尔滨太平 T2", "dep_time": "08:20", "arr_time": "11:20"},
+                            {"dep_iata": "HRB", "arr_iata": "HEK", "dep_station": "哈尔滨太平 T2", "arr_station": "黑河瑷珲", "dep_time": "12:20", "arr_time": "13:50"},
+                        ],
+                        "is_estimated": False, "source": "flightstats",
+                    })
+            return out
+
+        with patch.object(lg_mod, "_call_flight_worker_batch", side_effect=_fake_batch):
+            store.apply_flight_templates(tid, fetch_remote=True)
+
+        tmap = {t["trip_id"]: t for t in store.get_board(tid)["trips"]}
+        # Connecting passenger gets HRB->HEK (12:20-13:50) matching CA1643's HRB 10:15 arrival!
+        self.assertEqual(tmap["t_conn"]["trip_time"], "08:10-10:15 / 12:20-13:50")
+        self.assertEqual(tmap["t_conn"]["route"], "北京首都 T3-哈尔滨太平 T2 / 哈尔滨太平 T2-黑河瑷珲")
+        # Direct MU5613 passenger keeps full through-flight PVG->HEK (08:20-13:50)!
+        self.assertEqual(tmap["t_direct"]["trip_time"], "08:20-13:50")
+        self.assertEqual(tmap["t_direct"]["route"], "上海浦东 T1-黑河瑷珲")
+
 if __name__ == "__main__":
     unittest.main()
