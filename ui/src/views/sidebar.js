@@ -73,7 +73,6 @@ export function renderSidebar() {
   const projectRows = projects
     .map((p) => {
       const isActive = state.activeView === 'project' && state.activeProjectId === p.id;
-      const pendingNodes = (p.timeline || []).filter((n) => !n.merged).length;
       const isRunning = p.status === 'running';
       const hasConflicts = (p.conflicts || []).length > 0;
       const prog = calcCycleProgress(p.start_at, p.due_at);
@@ -99,11 +98,6 @@ export function renderSidebar() {
           >
             <span class="nav-ico">${renderCycleRingSvg(prog, { isRunning, hasConflicts: hasConflicts || (p.timeline || []).some((n) => n.needs_dept) })}</span>
             <span class="nav-label">${esc(p.title)}</span>
-            <span class="nav-trail">
-              ${pendingNodes > 0
-                ? `<span class="nav-count-quiet ${hasConflicts ? 'is-alert' : ''} tabular">${pendingNodes}</span>`
-                : (hasConflicts ? `<span class="nav-dot-tiny is-alert"></span>` : '')}
-            </span>
           </button>
           <button
             type="button"
