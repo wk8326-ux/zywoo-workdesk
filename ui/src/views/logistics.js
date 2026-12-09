@@ -450,7 +450,7 @@ function renderRoomsV2(project, board, guestMap) {
       <div class="lg-toolbar-actions rm2-room-tools">
         ${activeHotel ? `
           <button type="button" class="lg-ico-step" ${undoDepth === 0 ? 'disabled' : ''} data-action="rm2-undo" data-id="${esc(project.id)}" data-tip="${undoDepth > 0 ? `撤销上一步排房操作（可撤 ${undoDepth} 步 · Ctrl+Z）` : '暂无可撤销的排房操作'}">${ICON_UNDO}</button>
-          <button type="button" class="lg-ico-step" data-action="rm2-clear-unlocked" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-tip="清空当前酒店未锁定房间">${ICON_CLEAR}</button>
+          <button type="button" class="lg-ico-step" ${isSelectedDayClosed ? 'disabled' : ''} data-action="rm2-clear-unlocked" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-day="${esc(selectedDay)}" data-tip="${isSelectedDayClosed ? `${formatShortYmd(selectedDay)} 已封账，不可清空` : `清空「${esc(activeHotel.name)}」${formatShortYmd(selectedDay)} 当日未锁定房间`}">${ICON_CLEAR}</button>
           <button type="button" class="btn-primary btn-xs" data-action="rm2-rough-assign" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-tip="${hasPoolFilter ? `仅将左侧已筛选的 ${unassignedFiltered.length} 人粗排进「${esc(activeHotel.name)}」` : `按男女→部门→客户/工作人员优先将待分房人员粗排进「${esc(activeHotel.name)}」`}">${hasPoolFilter ? `粗排筛选 (${unassignedFiltered.length}人)` : '自动粗排'}</button>
         ` : ''}
         <div class="lg-export-wrap">
@@ -468,21 +468,27 @@ function renderRoomsV2(project, board, guestMap) {
   `;
 
   // Lightweight precision Calendar Timeline Strip + View Switcher + Day Close
-  const maxDayCount = Math.max(1, ...timelineDays.map((d) => stays.filter((st) => st.check_in <= d && d < st.check_out).length));
   const calendarRailHtml = activeHotel ? `
     <div class="rm2-cal-rail">
       <div class="rm2-cal-days">
         ${timelineDays.map((d) => {
           const isClosed = closedSet.has(d);
           const isActive = d === selectedDay;
-          const cnt = stays.filter((st) => st.check_in <= d && d < st.check_out).length;
-          const pct = Math.min(100, Math.round((cnt / maxDayCount) * 100));
+          const expectedOnDay = activeGuests.filter((g) => {
+            const w = tripWindows[g.guest_id];
+            return !w || (w.check_in <= d && d < w.check_out);
+          }).length;
+          const assignedSet = new Set(stays.filter((st) => st.check_in <= d && d < st.check_out).map((st) => st.guest_id));
+          const assignedOnDay = assignedSet.size;
+          const pct = expectedOnDay > 0 ? Math.min(100, Math.round((assignedOnDay / expectedOnDay) * 100)) : 0;
+          const isDoneDay = expectedOnDay > 0 && assignedOnDay >= expectedOnDay;
+          const hasUnassigned = expectedOnDay > 0 && assignedOnDay < expectedOnDay;
           const hasC = stayConflicts.some((c) => c.day === d);
           return `
-            <button type="button" class="rm2-cal-day ${isActive ? 'is-active' : ''} ${isClosed ? 'is-closed' : ''} ${hasC ? 'has-conflict' : ''}" data-action="rm2-select-day" data-id="${esc(project.id)}" data-day="${esc(d)}" title="${esc(d)}（周${getWeekdayCn(d)}）· 入住 ${cnt} 人${isClosed ? ' · 已封账锁定' : ''}${hasC ? ' · 有撞床/混住冲突' : ''}">
+            <button type="button" class="rm2-cal-day ${isActive ? 'is-active' : ''} ${isClosed ? 'is-closed' : ''} ${isDoneDay ? 'is-done' : ''} ${hasUnassigned ? 'has-pending' : ''} ${hasC ? 'has-conflict' : ''}" data-action="rm2-select-day" data-id="${esc(project.id)}" data-day="${esc(d)}" title="${esc(d)}（周${getWeekdayCn(d)}）· 已分房 ${assignedOnDay} / 应住 ${expectedOnDay} 人${isClosed ? ' · 已封账锁定' : ''}${hasC ? ' · 有撞床/混住冲突' : ''}">
               ${hasC ? '<span class="rm2-cal-cf-dot"></span>' : ''}
               <span class="rm2-cal-md tabular">${formatShortYmd(d)}<small>周${getWeekdayCn(d)}</small></span>
-              <span class="rm2-cal-sub tabular">${isClosed ? `${ICON_LOCK_CLOSED} 已封` : `${cnt}人`}</span>
+              <span class="rm2-cal-sub tabular">${isClosed ? `${ICON_LOCK_CLOSED} ` : ''}${assignedOnDay}/${expectedOnDay}</span>
               <span class="rm2-cal-bar"><i style="width:${pct}%"></i></span>
             </button>
           `;

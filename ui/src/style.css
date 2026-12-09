@@ -8011,3 +8011,30 @@ html.theme-animating * {
 }
 .rm2-audit-info { display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
 .rm2-audit-opts { display: inline-flex; gap: 4px; flex-shrink: 0; }
+
+/* === v1.1.22 Calendar Day Active Card Tinting & Assigned/Expected Ratio === */
+.rm2-cal-day {
+  border: 1px solid transparent;
+  min-width: 60px;
+}
+.rm2-cal-day.is-active {
+  background: rgba(94, 106, 210, 0.16);
+  border-color: rgba(94, 106, 210, 0.52);
+  color: var(--text-1);
+}
+.rm2-cal-day.is-active::after {
+  display: none;
+}
+.rm2-cal-day.is-done .rm2-cal-sub {
+  color: #34d399;
+}
+.rm2-cal-day.is-done .rm2-cal-bar i {
+  background: #10b981;
+}
+.rm2-cal-day.has-pending .rm2-cal-sub {
+  color: #fbbf24;
+}
+.rm2-cal-day.is-closed.is-active {
+  background: rgba(16, 185, 129, 0.12);
+  border-color: rgba(16, 185, 129, 0.42);
+}

@@ -2408,16 +2408,19 @@ document.addEventListener('click', async (ev) => {
     case 'rm2-clear-unlocked': {
       const tid = target.getAttribute('data-id');
       const hid = target.getAttribute('data-hid') || '';
+      const day = target.getAttribute('data-day') || state.roomSelectedDayByTask?.[tid] || '';
       if (!tid) return;
       try {
         const res = await callAppTool('app_logistics_room_action', {
           task_id: tid,
           action: 'clear_unlocked',
-          payload: { hotel_id: hid },
+          payload: { hotel_id: hid, day },
         });
         const sc = res?.structuredContent;
         if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
-        showToast(`已清空 ${sc?.action_result?.cleared || 0} 间未锁房间（锁定房未受影响）`, 'check');
+        const cnt = sc?.action_result?.cleared || 0;
+        const dayLbl = day ? `${day.slice(5)} 当日` : '';
+        showToast(`已清空${dayLbl} ${cnt} 间未锁房间（其他日期与锁定房未受影响）`, 'check');
         render();
       } catch (err) {
         showToast(err?.message || '清空失败', 'alert');

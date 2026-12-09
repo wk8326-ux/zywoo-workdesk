@@ -1046,5 +1046,62 @@ class LogisticsEngineTests(unittest.TestCase):
         self.assertNotIn("2026-12-06", b6["closed_days"])
 
 
+
+    def test_v1122_clear_unlocked_by_day_and_preserve_other_days(self) -> None:
+        tid = "t_v1122_clear_day"
+        store = self.storage.logistics
+        store.upsert_items(
+            tid,
+            "guests",
+            [
+                {"guest_id": "g1", "name": "张三", "dept": "一部", "gender": "男", "is_staff": 0},
+                {"guest_id": "g2", "name": "李四", "dept": "一部", "gender": "男", "is_staff": 0},
+            ],
+        )
+        store.upsert_items(
+            tid,
+            "trips",
+            [
+                {"trip_id": "t1a", "guest_id": "g1", "direction": "arrival", "trip_date": "2026-12-08"},
+                {"trip_id": "t1d", "guest_id": "g1", "direction": "departure", "trip_date": "2026-12-11"},
+                {"trip_id": "t2a", "guest_id": "g2", "direction": "arrival", "trip_date": "2026-12-08"},
+                {"trip_id": "t2d", "guest_id": "g2", "direction": "departure", "trip_date": "2026-12-11"},
+            ],
+        )
+        store.save_hotels_config(
+            tid,
+            [
+                {
+                    "id": "h1",
+                    "name": "主酒店",
+                    "nights": 3,
+                    "roomTypes": [{"id": "rt1", "name": "标间", "cap": 2, "count": 2, "unit_price": 500, "order": 1}],
+                }
+            ],
+            sync_rooms=True,
+        )
+        rms = store.get_board(tid)["rooms"]
+        r1, r2 = rms[0]["room_id"], rms[1]["room_id"]
+        store.room_action(tid, "place_guest_stay", {"guest_id": "g1", "room_id": r1})
+        store.room_action(tid, "place_guest_stay", {"guest_id": "g2", "room_id": r2})
+        # Lock r2
+        store.room_action(tid, "toggle_lock", {"room_id": r2})
+
+        # Clear ONLY 2026-12-09 on h1 -> splits g1 into [12/08, 12/09) and [12/10, 12/11), leaves locked r2 untouched
+        res = store.room_action(tid, "clear_unlocked", {"hotel_id": "h1", "day": "2026-12-09"})
+        self.assertEqual(res["cleared"], 1)
+        b = store.get_board(tid)
+        g1_stays = sorted([s for s in b["room_stays"] if s["guest_id"] == "g1"], key=lambda x: x["check_in"])
+        self.assertEqual([(s["check_in"], s["check_out"]) for s in g1_stays], [("2026-12-08", "2026-12-09"), ("2026-12-10", "2026-12-11")])
+        g2_stays = [s for s in b["room_stays"] if s["guest_id"] == "g2"]
+        self.assertEqual(len(g2_stays), 1)
+        self.assertEqual((g2_stays[0]["check_in"], g2_stays[0]["check_out"]), ("2026-12-08", "2026-12-11"))
+
+        # Seal 2026-12-08 and verify clear_unlocked on sealed day is blocked
+        store.room_action(tid, "close_day", {"day": "2026-12-08", "force": True})
+        with self.assertRaises(ValueError):
+            store.room_action(tid, "clear_unlocked", {"hotel_id": "h1", "day": "2026-12-08"})
+
+
 if __name__ == "__main__":
     unittest.main()

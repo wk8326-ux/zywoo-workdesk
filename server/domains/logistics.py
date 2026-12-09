@@ -3288,6 +3288,19 @@ class LogisticsStore:
 
             if act == "remove_guest_from_all":
                 gid = str(data.get("guest_id") or "").strip()
+                closed_set = {str(r["close_date"]) for r in conn.execute("SELECT close_date FROM room_day_closes").fetchall()}
+                touched_rids: set[str] = set()
+                for st in conn.execute("SELECT * FROM room_stays WHERE guest_id = ?", (gid,)).fetchall():
+                    touched_rids.add(st["room_id"])
+                    days_list = _iter_iso_dates(st["check_in"], st["check_out"])
+                    kept_closed = [d for d in days_list if d in closed_set]
+                    if not kept_closed:
+                        conn.execute("DELETE FROM room_stays WHERE stay_id = ?", (st["stay_id"],))
+                    else:
+                        conn.execute(
+                            "UPDATE room_stays SET check_in = ?, check_out = ?, updated_at = ? WHERE stay_id = ?",
+                            (kept_closed[0], _add_days_iso(kept_closed[-1], 1), now, st["stay_id"]),
+                        )
                 for other in conn.execute("SELECT room_id, slots_json FROM rooms").fetchall():
                     oslots = _normalize_slots(other["slots_json"])
                     filtered = [sl for sl in oslots if not (sl["type"] == "guest" and sl["guest_id"] == gid)]
@@ -3296,6 +3309,8 @@ class LogisticsStore:
                             "UPDATE rooms SET slots_json = ?, updated_at = ? WHERE room_id = ?",
                             (json.dumps(filtered, ensure_ascii=False), now, other["room_id"]),
                         )
+                for rid in touched_rids:
+                    self._sync_room_slots_from_stays(conn, rid, now)
                 return {"status": "returned_to_pool"}
 
             if act == "batch_set_lock":
@@ -3422,16 +3437,96 @@ class LogisticsStore:
 
             if act == "clear_unlocked":
                 hid = str(data.get("hotel_id") or "").strip()
+                day = str(data.get("day") or "").strip()
+                closed_set = {str(r["close_date"]) for r in conn.execute("SELECT close_date FROM room_day_closes").fetchall()}
+                if day and day in closed_set:
+                    raise ValueError(f"{day} 已封账锁定，不可清空；请先解锁重审")
+                guests_all = [dict(r) for r in conn.execute("SELECT * FROM guests WHERE status = 'active'").fetchall()]
+                trips_all = [dict(r) for r in conn.execute("SELECT * FROM trips").fetchall()]
+                rooms_all = [dict(r) for r in conn.execute("SELECT * FROM rooms").fetchall()]
+                self._ensure_stays_hydrated(conn, guests_all, trips_all, rooms_all, now)
                 if hid:
                     rows_rm = conn.execute("SELECT room_id, slots_json FROM rooms WHERE hotel_id = ? AND COALESCE(locked, 0) = 0", (hid,)).fetchall()
                 else:
                     rows_rm = conn.execute("SELECT room_id, slots_json FROM rooms WHERE COALESCE(locked, 0) = 0").fetchall()
                 cleared = 0
                 for r in rows_rm:
-                    if _normalize_slots(r["slots_json"]):
-                        conn.execute("UPDATE rooms SET slots_json = '[]', checked_in = 0, updated_at = ? WHERE room_id = ?", (now, r["room_id"]))
-                        cleared += 1
-                return {"status": "ok", "cleared": cleared}
+                    rid = r["room_id"]
+                    room_changed = False
+                    if day and _parse_iso_ymd(day):
+                        next_d = _add_days_iso(day, 1)
+                        day_stays = conn.execute(
+                            "SELECT * FROM room_stays WHERE room_id = ? AND check_in <= ? AND check_out > ?",
+                            (rid, day, day),
+                        ).fetchall()
+                        for st in day_stays:
+                            room_changed = True
+                            ci, co = st["check_in"], st["check_out"]
+                            try:
+                                ci_days = [d for d in (json.loads(st["checked_in_days_json"] or "[]") or []) if d != day]
+                            except Exception:
+                                ci_days = []
+                            if ci == day and co == next_d:
+                                conn.execute("DELETE FROM room_stays WHERE stay_id = ?", (st["stay_id"],))
+                            elif ci == day:
+                                conn.execute(
+                                    "UPDATE room_stays SET check_in = ?, checked_in_days_json = ?, updated_at = ? WHERE stay_id = ?",
+                                    (next_d, json.dumps([d for d in ci_days if d >= next_d], ensure_ascii=False), now, st["stay_id"]),
+                                )
+                            elif co == next_d:
+                                conn.execute(
+                                    "UPDATE room_stays SET check_out = ?, checked_in_days_json = ?, updated_at = ? WHERE stay_id = ?",
+                                    (day, json.dumps([d for d in ci_days if d < day], ensure_ascii=False), now, st["stay_id"]),
+                                )
+                            else:
+                                # Split middle day out: keep [ci, day) and [next_d, co)
+                                conn.execute(
+                                    "UPDATE room_stays SET check_out = ?, checked_in_days_json = ?, updated_at = ? WHERE stay_id = ?",
+                                    (day, json.dumps([d for d in ci_days if d < day], ensure_ascii=False), now, st["stay_id"]),
+                                )
+                                new_sid = f"stay_{rid}_{st['guest_id']}_{uuid.uuid4().hex[:6]}"
+                                conn.execute(
+                                    """
+                                    INSERT INTO room_stays(
+                                        stay_id, guest_id, room_id, check_in, check_out,
+                                        checked_in_days_json, status, switched_from, switched_to, note, updated_at
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    """,
+                                    (
+                                        new_sid, st["guest_id"], rid, next_d, co,
+                                        json.dumps([d for d in ci_days if d >= next_d], ensure_ascii=False),
+                                        st["status"] or "planned",
+                                        st["switched_from"] or "", st["switched_to"] or "", st["note"] or "", now,
+                                    ),
+                                )
+                        old_slots = _normalize_slots(r["slots_json"])
+                        if any(sl["type"] == "placeholder" for sl in old_slots):
+                            room_changed = True
+                            conn.execute("UPDATE rooms SET slots_json = '[]', updated_at = ? WHERE room_id = ?", (now, rid))
+                        if room_changed:
+                            self._sync_room_slots_from_stays(conn, rid, now)
+                            cleared += 1
+                    else:
+                        rm_stays = conn.execute("SELECT * FROM room_stays WHERE room_id = ?", (rid,)).fetchall()
+                        for st in rm_stays:
+                            days_list = _iter_iso_dates(st["check_in"], st["check_out"])
+                            kept_closed = [d for d in days_list if d in closed_set]
+                            if len(kept_closed) < len(days_list):
+                                room_changed = True
+                                if not kept_closed:
+                                    conn.execute("DELETE FROM room_stays WHERE stay_id = ?", (st["stay_id"],))
+                                else:
+                                    conn.execute(
+                                        "UPDATE room_stays SET check_in = ?, check_out = ?, updated_at = ? WHERE stay_id = ?",
+                                        (kept_closed[0], _add_days_iso(kept_closed[-1], 1), now, st["stay_id"]),
+                                    )
+                        if _normalize_slots(r["slots_json"]):
+                            room_changed = True
+                            conn.execute("UPDATE rooms SET slots_json = '[]', checked_in = 0, updated_at = ? WHERE room_id = ?", (now, rid))
+                        if room_changed:
+                            self._sync_room_slots_from_stays(conn, rid, now)
+                            cleared += 1
+                return {"status": "ok", "cleared": cleared, "day": day}
 
             if act == "rough_assign":
                 hid = str(data.get("hotel_id") or "").strip()
