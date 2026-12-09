@@ -10,9 +10,9 @@ Three-layer collaboration model:
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime
 import hashlib
 import json
 from pathlib import Path
@@ -94,13 +94,143 @@ def _col_letter_to_idx(letter: str) -> int | None:
     return idx - 1
 
 
+_YEAR_20XX_RE = re.compile(r"(?<!\d)(20[2-3]\d)(?!\d)")
+
+
+def _parse_iso_ymd(raw: str) -> date | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    m = _DATE_YMD_RE.search(s)
+    if not m:
+        return None
+    try:
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+
+
+def _infer_project_year(
+    *,
+    start_at: str = "",
+    due_at: str = "",
+    extra_texts: list[str] | tuple[str, ...] = (),
+    task_title: str = "",
+) -> int:
+    """Infer dominant 4-digit year from project schedule, sheet/trip dates, or title."""
+    due_dt = _parse_iso_ymd(due_at)
+    if due_dt:
+        return due_dt.year
+    year_counts: Counter[int] = Counter()
+    for txt in extra_texts:
+        s = str(txt or "").strip()
+        if not s:
+            continue
+        m = _DATE_YMD_RE.search(s)
+        if m:
+            y = int(m.group(1))
+            if 2020 <= y <= 2035:
+                year_counts[y] += 1
+    if year_counts:
+        return year_counts.most_common(1)[0][0]
+    start_dt = _parse_iso_ymd(start_at)
+    if start_dt:
+        return start_dt.year
+    m_title = _YEAR_20XX_RE.search(str(task_title or ""))
+    if m_title:
+        return int(m_title.group(1))
+    return datetime.now().year
+
+
+def _resolve_year_for_md(
+    mm: int,
+    dd: int,
+    *,
+    start_at: str = "",
+    due_at: str = "",
+    default_year: int = 0,
+) -> int:
+    """Resolve 4-digit year for a month/day pair, anchored to project [start_at, due_at] window."""
+    s_dt = _parse_iso_ymd(start_at)
+    e_dt = _parse_iso_ymd(due_at)
+    if s_dt and e_dt and s_dt <= e_dt and (e_dt - s_dt).days <= 180:
+        best_y = e_dt.year
+        best_dist = 10**9
+        for cand_y in sorted({s_dt.year - 1, s_dt.year, e_dt.year, e_dt.year + 1}):
+            try:
+                cand_d = date(cand_y, mm, dd)
+            except ValueError:
+                continue
+            if s_dt <= cand_d <= e_dt:
+                dist = 0
+            else:
+                dist = min(abs((cand_d - s_dt).days), abs((cand_d - e_dt).days))
+            if dist < best_dist or (dist == best_dist and cand_y == e_dt.year):
+                best_dist = dist
+                best_y = cand_y
+        return best_y
+    if default_year and 2000 <= default_year <= 2099:
+        return default_year
+    anchor = e_dt or s_dt
+    if anchor:
+        best_y = anchor.year
+        best_dist = 10**9
+        for cand_y in (anchor.year - 1, anchor.year, anchor.year + 1):
+            try:
+                cand_d = date(cand_y, mm, dd)
+            except ValueError:
+                continue
+            dist = abs((cand_d - anchor).days)
+            if dist < best_dist:
+                best_dist = dist
+                best_y = cand_y
+        return best_y
+    return datetime.now().year
+
+
+def _normalize_trip_date(
+    raw_date: str,
+    *,
+    start_at: str = "",
+    due_at: str = "",
+    default_year: int = 0,
+) -> str:
+    """Normalize any YYYY-MM-DD / YYYY/M/D / MM-DD / M月D日 date string into strict YYYY-MM-DD."""
+    s = str(raw_date or "").strip()
+    if not s:
+        return ""
+    m_ymd = _DATE_YMD_RE.search(s)
+    if m_ymd:
+        y, mm, dd = int(m_ymd.group(1)), int(m_ymd.group(2)), int(m_ymd.group(3))
+        if 2000 <= y <= 2099 and 1 <= mm <= 12 and 1 <= dd <= 31:
+            return f"{y:04d}-{mm:02d}-{dd:02d}"
+    m_md = _DATE_MD_RE.search(s)
+    if m_md:
+        mm, dd = int(m_md.group(1)), int(m_md.group(2))
+        if 1 <= mm <= 12 and 1 <= dd <= 31:
+            y = _resolve_year_for_md(mm, dd, start_at=start_at, due_at=due_at, default_year=default_year)
+            return f"{y:04d}-{mm:02d}-{dd:02d}"
+    return ""
+
+
 def _hash_raw_trip(t_raw: str, n_raw: str, rk_raw: str) -> str:
-    payload = f"v2||{str(t_raw or '').strip()}||{str(n_raw or '').strip()}||{str(rk_raw or '').strip()}"
+    payload = f"v3||{str(t_raw or '').strip()}||{str(n_raw or '').strip()}||{str(rk_raw or '').strip()}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
-def _parse_raw_trip_cell(time_raw: str, no_raw: str, remark_raw: str = "") -> dict[str, str]:
+def _parse_raw_trip_cell(
+    time_raw: str,
+    no_raw: str,
+    remark_raw: str = "",
+    *,
+    start_at: str = "",
+    due_at: str = "",
+    default_year: int = 0,
+) -> dict[str, str]:
     """Deterministic Python regex pre-cleaner for messy Excel flight/train cells.
+
+    Extracts ONLY standardized YYYY-MM-DD date + flight/train code(s) (never scrapes messy
+    partial times or inconsistent Chinese airport names — those are uniformly filled by Worker/12306).
 
     Returns parse_status in:
       - 'empty': no input
@@ -124,24 +254,16 @@ def _parse_raw_trip_cell(time_raw: str, no_raw: str, remark_raw: str = "") -> di
                 found_nos.append(code)
     transport_no = " / ".join(found_nos)
 
-    trip_date = ""
-    m_ymd = _DATE_YMD_RE.search(combined)
-    if m_ymd:
-        trip_date = f"{int(m_ymd.group(1)):04d}-{int(m_ymd.group(2)):02d}-{int(m_ymd.group(3)):02d}"
-    else:
-        m_md = _DATE_MD_RE.search(combined)
-        if m_md:
-            mm, dd = int(m_md.group(1)), int(m_md.group(2))
-            if 1 <= mm <= 12 and 1 <= dd <= 31:
-                trip_date = f"{mm:02d}-{dd:02d}"
+    trip_date = _normalize_trip_date(
+        combined,
+        start_at=start_at,
+        due_at=due_at,
+        default_year=default_year,
+    )
 
-    times = [f"{int(m.group(1)):02d}:{int(m.group(2)):02d}" for m in _TIME_HM_RE.finditer(combined)]
-    trip_time = times[0] if times else ""
-
+    # Strictly leave trip_time & route empty so Worker / 12306 populates uniform authoritative values
+    trip_time = ""
     route = ""
-    m_rt = _ROUTE_RE.search(combined)
-    if m_rt:
-        route = f"{m_rt.group(1)}-{m_rt.group(2)}"
 
     if transport_no:
         parse_status = "clean"
@@ -1513,6 +1635,10 @@ class LogisticsStore:
         task_id: str,
         master_path: str | Path,
         column_map: dict[str, str] | None = None,
+        *,
+        start_at: str = "",
+        due_at: str = "",
+        task_title: str = "",
     ) -> dict[str, Any]:
         """Read-only extraction of raw flight columns from master Excel + Python regex pre-clean."""
         headers, rows = read_sheet_table(master_path)
@@ -1569,6 +1695,20 @@ class LogisticsStore:
             "remark_col": remark_lt,
         }
 
+        sheet_date_samples: list[str] = []
+        for r in rows:
+            for h in (arr_time_h, arr_no_h, dep_time_h, dep_no_h):
+                if h:
+                    v = str(r.get(h, "")).strip()
+                    if v:
+                        sheet_date_samples.append(v)
+        default_year = _infer_project_year(
+            start_at=start_at,
+            due_at=due_at,
+            extra_texts=sheet_date_samples,
+            task_title=task_title,
+        )
+
         now = _now_iso()
         cleaned = 0
         pending_ticket = 0
@@ -1616,7 +1756,7 @@ class LogisticsStore:
                     if cur and cur["review_state"] == "human_edited":
                         skipped_locked += 1
                         continue
-                    parsed = _parse_raw_trip_cell(t_raw, n_raw, rk_raw)
+                    parsed = _parse_raw_trip_cell(t_raw, n_raw, rk_raw, start_at=start_at, due_at=due_at, default_year=default_year)
                     if parsed["parse_status"] == "empty":
                         continue
                     eta = f"{parsed['trip_date']} {parsed['trip_time']}".strip()
@@ -1668,6 +1808,9 @@ class LogisticsStore:
         *,
         fetch_remote: bool = True,
         nocache: bool = False,
+        start_at: str = "",
+        due_at: str = "",
+        task_title: str = "",
     ) -> dict[str, Any]:
         """Authoritative standardization pipeline:
         (0) Self-heal legacy dirty rows via regex extraction (date + flight/train code -> clean)
@@ -1691,36 +1834,76 @@ class LogisticsStore:
         enable_12306 = bool(worker_cfg.get("enable_12306", True))
         insecure_ssl = bool(worker_cfg.get("insecure_ssl", True))
 
-        # Stage 0: Self-heal legacy dirty rows & normalize parse_status whenever transport_no is present
+        # Stage 0: Normalize ALL short dates (MM-DD -> YYYY-MM-DD) & self-heal legacy dirty rows
+        normalized_dates = 0
         with self._connect(task_id) as conn:
             trips = [dict(r) for r in conn.execute("SELECT * FROM trips").fetchall()]
+            default_year = _infer_project_year(
+                start_at=start_at,
+                due_at=due_at,
+                extra_texts=[str(tr.get("trip_date") or "") for tr in trips]
+                + [str(tr.get("raw_text") or "") for tr in trips],
+                task_title=task_title,
+            )
             for tr in trips:
                 if tr.get("review_state") == "human_edited":
                     continue
                 cur_no = str(tr.get("transport_no") or "").strip()
                 cur_dt = str(tr.get("trip_date") or "").strip()
+                cur_tm = str(tr.get("trip_time") or "").strip()
                 cur_ps = str(tr.get("parse_status") or "").strip()
                 raw_src = str(tr.get("raw_text") or tr.get("remark") or "").strip()
+
+                norm_dt = _normalize_trip_date(
+                    cur_dt,
+                    start_at=start_at,
+                    due_at=due_at,
+                    default_year=default_year,
+                ) or cur_dt
+
                 if not cur_no and raw_src:
-                    parsed = _parse_raw_trip_cell(cur_dt, raw_src, str(tr.get("remark") or ""))
+                    parsed = _parse_raw_trip_cell(
+                        norm_dt,
+                        raw_src,
+                        str(tr.get("remark") or ""),
+                        start_at=start_at,
+                        due_at=due_at,
+                        default_year=default_year,
+                    )
                     if parsed["transport_no"]:
-                        new_dt = cur_dt or parsed["trip_date"]
+                        new_dt = norm_dt or parsed["trip_date"]
                         new_no = parsed["transport_no"]
+                        new_eta = new_dt
                         conn.execute(
-                            "UPDATE trips SET trip_date = ?, transport_no = ?, parse_status = 'clean', updated_at = ? WHERE trip_id = ?",
-                            (new_dt, new_no, now, tr["trip_id"]),
+                            "UPDATE trips SET trip_date = ?, transport_no = ?, trip_time = '', route = '', terminal = '', eta = ?, parse_status = 'clean', updated_at = ? WHERE trip_id = ?",
+                            (new_dt, new_no, new_eta, now, tr["trip_id"]),
                         )
                         tr["trip_date"] = new_dt
                         tr["transport_no"] = new_no
+                        tr["trip_time"] = ""
+                        tr["route"] = ""
+                        tr["terminal"] = ""
                         tr["parse_status"] = "clean"
                         healed_dirty += 1
-                elif cur_no and cur_ps == "dirty":
+                        if new_dt != cur_dt:
+                            normalized_dates += 1
+                        continue
+
+                dt_changed = bool(norm_dt and norm_dt != cur_dt)
+                ps_changed = bool(cur_no and cur_ps == "dirty")
+                if dt_changed or ps_changed:
+                    new_ps = "clean" if cur_no else cur_ps
+                    new_eta = f"{norm_dt} {cur_tm}".strip()
                     conn.execute(
-                        "UPDATE trips SET parse_status = 'clean', updated_at = ? WHERE trip_id = ?",
-                        (now, tr["trip_id"]),
+                        "UPDATE trips SET trip_date = ?, eta = ?, parse_status = ?, updated_at = ? WHERE trip_id = ?",
+                        (norm_dt, new_eta, new_ps, now, tr["trip_id"]),
                     )
-                    tr["parse_status"] = "clean"
-                    healed_dirty += 1
+                    tr["trip_date"] = norm_dt
+                    tr["parse_status"] = new_ps
+                    if dt_changed:
+                        normalized_dates += 1
+                    if ps_changed:
+                        healed_dirty += 1
 
         # Stage 1: Collect ALL non-human_edited rows with (trip_date, transport_no) for authoritative standardization
         target_rows: list[tuple[dict[str, Any], str, list[tuple[str, str]]]] = []
@@ -1836,27 +2019,31 @@ class LogisticsStore:
                     all_hit = True
                     any_hit = False
                     any_est = False
+                    is_multi = len(legs) > 1
                     for _, cd in legs:
                         info = auth_cache_map.get((dt, cd))
                         if info:
                             any_hit = True
-                            if info.get("trip_time"):
-                                leg_times.append(str(info["trip_time"]))
-                            if info.get("route"):
-                                leg_routes.append(str(info["route"]))
+                            t_val = str(info.get("trip_time") or "").strip()
+                            r_val = str(info.get("route") or "").strip()
+                            leg_times.append(t_val or ("待查" if is_multi else ""))
+                            leg_routes.append(r_val or ("待查" if is_multi else ""))
                             if info.get("is_estimated"):
                                 any_est = True
                         else:
                             all_hit = False
+                            if is_multi:
+                                leg_times.append("待查")
+                                leg_routes.append("待查")
                     if not any_hit:
                         continue
                     cur_t = str(tr.get("trip_time") or "").strip()
                     cur_r = str(tr.get("route") or tr.get("terminal") or "").strip()
-                    std_time = " / ".join(leg_times)
-                    std_route = " / ".join(leg_routes)
-                    # Authoritative overwrite when all legs matched; otherwise fill missing
-                    new_time = (std_time or cur_t) if all_hit else (cur_t or std_time)
-                    new_route = (std_route or cur_r) if all_hit else (cur_r or std_route)
+                    std_time = " / ".join(x for x in leg_times if x)
+                    std_route = " / ".join(x for x in leg_routes if x)
+                    # Authoritative overwrite: single-leg or multi-leg always preserves complete per-leg times & routes
+                    new_time = std_time or cur_t
+                    new_route = std_route or cur_r
                     cur_rk = str(tr.get("remark") or "").strip()
                     new_rk = cur_rk
                     if any_est and "参考时刻" not in cur_rk:
@@ -1916,6 +2103,7 @@ class LogisticsStore:
         return {
             "templates_found": len(valid_templates),
             "healed_dirty": healed_dirty,
+            "normalized_dates": normalized_dates,
             "table_updated": table_updated,
             "cache_hits": cache_hits,
             "worker_fetched": worker_fetched,

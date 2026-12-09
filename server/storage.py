@@ -2746,7 +2746,14 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
             master_path = self._resolve_master_path(task)
         if not master_path or not Path(master_path).exists():
             raise FileNotFoundError("未找到可用的主汇总表，请先绑定主表路径。")
-        return self.logistics.sync_trips_from_master(task_id, master_path, column_map=column_map)
+        return self.logistics.sync_trips_from_master(
+            task_id,
+            master_path,
+            column_map=column_map,
+            start_at=str(task.get("start_at") or ""),
+            due_at=str(task.get("due_at") or ""),
+            task_title=str(task.get("title") or ""),
+        )
 
     def apply_logistics_flight_templates(
         self,
@@ -2756,12 +2763,19 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
         nocache: bool = False,
     ) -> dict[str, Any]:
         with self._tasks_lock():
-            if self.get_task(task_id) is None:
+            task = self.get_task(task_id)
+            if task is None:
                 raise KeyError(f"Task not found: {task_id}")
+            start_at = str(task.get("start_at") or "")
+            due_at = str(task.get("due_at") or "")
+            task_title = str(task.get("title") or "")
         return self.logistics.apply_flight_templates(
             task_id,
             fetch_remote=fetch_remote,
             nocache=nocache,
+            start_at=start_at,
+            due_at=due_at,
+            task_title=task_title,
         )
 
     def get_logistics_worker_config(self) -> dict[str, Any]:

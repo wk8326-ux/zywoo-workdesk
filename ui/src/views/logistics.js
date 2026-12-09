@@ -796,11 +796,10 @@ export function renderLogisticsSubView(project, activeTab) {
     const filterKey = state.logisticsFilter?.[project.id] || 'all';
     const deptFilter = state.logisticsDeptFilter?.[project.id] || '';
     const dateFilter = state.logisticsDateFilter?.[project.id] || '';
-    const attFilter = state.logisticsAttFilter?.[project.id] || '';
     const flightFilter = state.logisticsFlightFilter?.[project.id] || '';
     const tfFilter = state.logisticsTransferFilter?.[project.id] || '';
     const searchQ = (state.logisticsSearch?.[project.id] || '').trim().toLowerCase();
-    const hasColFilter = Boolean(deptFilter || dateFilter || attFilter || flightFilter || tfFilter);
+    const hasColFilter = Boolean(deptFilter || dateFilter || flightFilter || tfFilter);
     const pageSize = Number(state.logisticsPageSize?.[project.id] ?? 50);
     const curPage = Math.max(1, Number(state.logisticsPage?.[project.id] || 1));
 
@@ -832,7 +831,6 @@ export function renderLogisticsSubView(project, activeTab) {
     const filtered = rows.filter((r) => {
       if (deptFilter && (r.g.dept || '') !== deptFilter) return false;
       if (dateFilter && (r.tr?.trip_date || '') !== dateFilter) return false;
-      if (attFilter && r.att !== attFilter) return false;
       if (flightFilter === 'clean' && !r.tr?.transport_no) return false;
       if (flightFilter === 'pending_ticket' && !r.isPendingTicket) return false;
       if (flightFilter === 'dirty' && !r.isDirty) return false;
@@ -993,14 +991,6 @@ export function renderLogisticsSubView(project, activeTab) {
         <table class="md-table lg-table is-sticky">
           <thead>
             <tr>
-              <th>
-                <select class="lg-th-select ${attFilter ? 'is-filtered' : ''}" data-lg-att-id="${esc(project.id)}" title="按参会状态筛选">
-                  <option value="">参会状态 ▾</option>
-                  <option value="confirmed" ${attFilter === 'confirmed' ? 'selected' : ''}>正常</option>
-                  <option value="delayed" ${attFilter === 'delayed' ? 'selected' : ''}>晚到/改签</option>
-                  <option value="cancelled" ${attFilter === 'cancelled' ? 'selected' : ''}>未成行</option>
-                </select>
-              </th>
               <th>姓名</th>
               <th>
                 <select class="lg-th-select ${deptFilter ? 'is-filtered' : ''}" data-lg-dept-id="${esc(project.id)}" title="按部门筛选">
@@ -1032,34 +1022,35 @@ export function renderLogisticsSubView(project, activeTab) {
                   <option value="unassigned" ${tfFilter === 'unassigned' ? 'selected' : ''}>未派车</option>
                 </select>
               </th>
-              <th>备注 / 原文</th>
+              <th class="lg-th-center">备注</th>
             </tr>
           </thead>
           <tbody>
-            ${pagedRows.length ? pagedRows.map((r) => `
+            ${pagedRows.length ? pagedRows.map((r) => {
+              const rk = (r.tr?.remark || '').trim();
+              const rw = (r.tr?.raw_text || '').trim();
+              const noteTip = rk && rw && rk !== rw ? `备注：${rk} ｜ 原文：${rw}` : (rk || rw);
+              const routeVal = (r.tr?.route || r.tr?.terminal || '').trim();
+              return `
               <tr class="${r.att === 'cancelled' ? 'is-cancelled-row' : ''} ${r.hasConflict ? 'is-conflict-row' : ''}">
-                <td>
-                  <select class="lg-att-select is-${r.att}" data-att-guest="${esc(r.g.guest_id)}" data-id="${esc(project.id)}" title="${esc(r.cfTip || '切换参会状态（未成行将留痕并提示释放接机与床位）')}">
-                    <option value="confirmed" ${r.att === 'confirmed' ? 'selected' : ''}>正常</option>
-                    <option value="delayed" ${r.att === 'delayed' ? 'selected' : ''}>晚到/改签</option>
-                    <option value="cancelled" ${r.att === 'cancelled' ? 'selected' : ''}>未成行</option>
-                  </select>
-                </td>
-                <td>
+                <td class="lg-nowrap">
                   ${r.hasConflict ? `<span class="lg-dot" style="background:${colors.conflict};margin-right:4px;" data-tip="${esc(r.cfTip)}"></span>` : ''}
                   <strong>${esc(r.g.name)}</strong>
                 </td>
-                <td>${esc(r.g.dept || '—')}</td>
-                <td class="tabular">${esc(r.tr?.trip_date || '—')}</td>
+                <td class="lg-nowrap">${esc(r.g.dept || '—')}</td>
+                <td class="tabular lg-nowrap">${esc(r.tr?.trip_date || '—')}</td>
                 <td class="tabular lg-nowrap">
                   ${r.tr?.transport_no ? esc(r.tr.transport_no) : (r.isDirty ? '<span class="lg-dirty-tag">待清洗</span>' : (r.isPendingTicket ? '<span class="lg-pending-tag">待出票</span>' : '<span class="meta-caption">未填</span>'))}
                 </td>
                 <td class="tabular lg-nowrap">${esc(r.tr?.trip_time || '—')}</td>
-                <td class="lg-route-cell">${esc(r.tr?.route || r.tr?.terminal || '—')}</td>
+                <td class="lg-route-cell" ${routeVal ? `data-tip="${esc(routeVal)}"` : ''}>${esc(routeVal || '—')}</td>
                 <td class="lg-nowrap">${r.tf ? esc(r.tf.label || r.tf.transfer_id) : '<span class="meta-caption">未派车</span>'}</td>
-                <td class="lg-remark-cell" title="${esc(r.tr?.remark || r.tr?.raw_text || '')}">${esc(r.tr?.remark || r.tr?.raw_text || '—')}</td>
+                <td class="lg-remark-ico-cell">
+                  ${noteTip ? `<span class="lg-remark-ico" data-tip="${esc(noteTip)}">${icon('file')}</span>` : '<span class="meta-caption">—</span>'}
+                </td>
               </tr>
-            `).join('') : `<tr><td colspan="9" class="meta-caption" style="text-align:center;padding:16px;">当前筛选条件下暂无人员</td></tr>`}
+              `;
+            }).join('') : `<tr><td colspan="8" class="meta-caption" style="text-align:center;padding:16px;">当前筛选条件下暂无人员</td></tr>`}
           </tbody>
         </table>
       </div>

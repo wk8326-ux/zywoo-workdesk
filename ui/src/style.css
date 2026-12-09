@@ -6512,8 +6512,34 @@ html.theme-animating * {
   padding: 7px 10px;
 }
 .lg-nowrap { white-space: nowrap; }
-.lg-route-cell { max-width: 180px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lg-route-cell { max-width: 340px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .lg-remark-cell { max-width: 240px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-2); }
+.lg-th-center,
+.lg-remark-ico-cell {
+  text-align: center !important;
+  width: 44px;
+  padding-left: 4px !important;
+  padding-right: 4px !important;
+}
+.lg-remark-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  color: var(--text-2);
+  cursor: default;
+  transition: color 0.15s, background 0.15s;
+}
+.lg-remark-ico:hover {
+  color: var(--text-1);
+  background: var(--bg-hover);
+}
+.lg-remark-ico svg {
+  width: 14px;
+  height: 14px;
+}
 .lg-pending-tag {
   font-size: 10.5px;
   padding: 1px 5px;

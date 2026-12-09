@@ -235,12 +235,12 @@ class LogisticsEngineTests(unittest.TestCase):
         self.assertEqual(board0["counts"]["trips_conflicts"], 0)
         self.assertEqual(board0["dirty_trips_count"], 1)
 
-        # Same-day same-flight template propagation (2026-12-15 / 12-15 align via normalized date)
-        # Set 2nd 陈波 to exact date 2026-12-15 to test template propagation
+        # Same-day same-flight template propagation (12月15日 auto-normalizes to 2026-12-15!)
+        # Populate 1st passenger's schedule (simulating Worker/manual fill) and verify propagation to 陈波
         self.storage.upsert_logistics_items(
             tid2,
             "trips",
-            [{"trip_id": "trp_arr_二部::陈波", "guest_id": "二部::陈波", "direction": "arrival", "trip_date": "2026-12-15", "transport_no": "CA1635"}],
+            [{"trip_id": "trp_arr_一部::陈波", "guest_id": "一部::陈波", "direction": "arrival", "trip_date": "2026-12-15", "transport_no": "CA1635", "trip_time": "08:30-11:20", "route": "北京首都-黑河瑷珲"}],
             actor="rule",
         )
         tpl_res = self.storage.apply_logistics_flight_templates(tid2)
@@ -333,7 +333,8 @@ class LogisticsEngineTests(unittest.TestCase):
 
         tr_map = {t["guest_id"]: t for t in b1["trips"] if t["direction"] == "arrival"}
         self.assertEqual(tr_map["公益一部三局::富大鹏"]["transport_no"], "CZ8949")
-        self.assertEqual(tr_map["公益一部三局::富大鹏"]["trip_time"], "17:35")
+        self.assertEqual(tr_map["公益一部三局::富大鹏"]["trip_time"], "")
+        self.assertEqual(tr_map["公益一部三局::富大鹏"]["route"], "")
         self.assertEqual(tr_map["公益一部二局::周铭"]["transport_no"], "CA1643 / MU5613")
         self.assertEqual(tr_map["公益二部一局::张涛静"]["transport_no"], "G213 / V5156")
         self.assertEqual(tr_map["公益一部三局::周琦"]["parse_status"], "pending_ticket")
@@ -681,6 +682,83 @@ class LogisticsEngineTests(unittest.TestCase):
             self.assertEqual(tr["route"], "北京大兴-黑河瑷珲")
             self.assertEqual(tr["parse_status"], "clean")
 
+
+
+    def test_v1111_date_year_normalization_and_clean_extraction(self) -> None:
+        from unittest.mock import patch
+        from domains import logistics as lg_mod
+
+        # 1. Cross-year event window [2026-12-28, 2027-01-03]: Dec -> 2026, Jan -> 2027
+        self.assertEqual(
+            lg_mod._normalize_trip_date("12月29日", start_at="2026-12-28", due_at="2027-01-03"),
+            "2026-12-29",
+        )
+        self.assertEqual(
+            lg_mod._normalize_trip_date("01-02", start_at="2026-12-28", due_at="2027-01-03"),
+            "2027-01-02",
+        )
+
+        # 2. _parse_raw_trip_cell extracts ONLY YYYY-MM-DD + transport_no (no messy time/route)
+        p1 = lg_mod._parse_raw_trip_cell("12月25日 07:00 大兴-黑河", "CZ6657", default_year=2026)
+        self.assertEqual(p1["trip_date"], "2026-12-25")
+        self.assertEqual(p1["transport_no"], "CZ6657")
+        self.assertEqual(p1["trip_time"], "")
+        self.assertEqual(p1["route"], "")
+        self.assertEqual(p1["parse_status"], "clean")
+
+        # 3. apply_flight_templates Stage 0 heals short dates (12-25 -> 2026-12-25) & aligns connecting flights
+        store = self.storage.logistics
+        tid = "task_v1111"
+        store.upsert_items(
+            tid,
+            "guests",
+            [
+                {"guest_id": "g1", "name": "甲", "dept": "一部", "gender": "男"},
+                {"guest_id": "g2", "name": "乙", "dept": "一部", "gender": "女"},
+                {"guest_id": "g3", "name": "丙", "dept": "二部", "gender": "男"},
+            ],
+            actor="human",
+        )
+        store.upsert_items(
+            tid,
+            "trips",
+            [
+                # Short date 12-25 + connecting flight
+                {"trip_id": "t1", "guest_id": "g1", "direction": "arrival", "trip_date": "12-25", "transport_no": "CA1643 / MU5613", "trip_time": "", "route": ""},
+                # Full date 2026-12-25 + same connecting flight with old inconsistent route
+                {"trip_id": "t2", "guest_id": "g2", "direction": "arrival", "trip_date": "2026-12-25", "transport_no": "CA1643 / MU5613", "trip_time": "08:20-13:50", "route": "上海浦东-黑河瑷珲"},
+                # Partial connecting flight (leg 1 missing on Worker, leg 2 hits)
+                {"trip_id": "t3", "guest_id": "g3", "direction": "arrival", "trip_date": "12-25", "transport_no": "CA1643 / EU2795", "trip_time": "08:15", "route": "哈尔滨太平-黑河瑷珲"},
+            ],
+            actor="agent",
+        )
+        store.save_worker_config("https://demo.workers.dev", "tok", "", False)
+
+        def _fake_batch(url, token, items, proxy_url="", nocache=False, insecure_ssl=True):
+            out = []
+            for it in items:
+                self.assertEqual(it["date"], "2026-12-25")  # All short dates normalized before querying!
+                if it["code"] == "CA1643":
+                    out.append({"ok": True, "code": "CA1643", "date": "2026-12-25", "airline": "中国国航", "dep_time": "08:20", "arr_time": "10:30", "dep_station": "上海浦东", "arr_station": "哈尔滨太平", "is_estimated": False, "source": "flightstats"})
+                elif it["code"] == "MU5613":
+                    out.append({"ok": True, "code": "MU5613", "date": "2026-12-25", "airline": "东方航空", "dep_time": "12:10", "arr_time": "13:50", "dep_station": "哈尔滨太平", "arr_station": "黑河瑷珲", "is_estimated": False, "source": "flightstats"})
+                # EU2795 intentionally omitted to test partial connecting leg display
+            return out
+
+        with patch.object(lg_mod, "_call_flight_worker_batch", side_effect=_fake_batch):
+            res = store.apply_flight_templates(tid, fetch_remote=True, start_at="2026-12-24", due_at="2026-12-27")
+
+        self.assertEqual(res["normalized_dates"], 2)
+        tmap = {t["trip_id"]: t for t in store.get_board(tid)["trips"]}
+        # Both t1 (was 12-25) and t2 (was 2026-12-25) have identical normalized date & full two-leg schedule
+        for k in ("t1", "t2"):
+            self.assertEqual(tmap[k]["trip_date"], "2026-12-25")
+            self.assertEqual(tmap[k]["trip_time"], "08:20-10:30 / 12:10-13:50")
+            self.assertEqual(tmap[k]["route"], "上海浦东-哈尔滨太平 / 哈尔滨太平-黑河瑷珲")
+        # t3 shows leg 1 matched + leg 2 待查 in two-leg structure
+        self.assertEqual(tmap["t3"]["trip_date"], "2026-12-25")
+        self.assertEqual(tmap["t3"]["trip_time"], "08:20-10:30 / 待查")
+        self.assertEqual(tmap["t3"]["route"], "上海浦东-哈尔滨太平 / 待查")
 
 if __name__ == "__main__":
     unittest.main()
