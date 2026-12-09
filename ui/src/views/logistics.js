@@ -196,10 +196,8 @@ function renderDomainInputBar(project, activeTab) {
 }
 
 function renderRoleBadge(g) {
-  if (!g) return '';
-  return Number(g.is_staff || 0) === 1
-    ? '<span class="rm2-role-tag is-staff" title="工作人员">工</span>'
-    : '<span class="rm2-role-tag is-client" title="客户">客</span>';
+  if (!g || Number(g.is_staff || 0) !== 1) return '';
+  return '<span class="rm2-staff-ico" title="工作人员"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg></span>';
 }
 
 export function getEffectiveHotels(board) {
@@ -874,8 +872,10 @@ export function renderLogisticsSubView(project, activeTab) {
       enable_12306: workerCfg.enable_12306 !== false,
       insecure_ssl: workerCfg.insecure_ssl !== false,
     };
+    const dataMenuOpen = Boolean(state.logisticsDataMenuOpen);
+    const workerTab = state.logisticsWorkerTab || (cachedFlights.length > 0 ? 'review' : 'settings');
     const tripsToolbarHtml = `
-      <div class="lg-toolbar">
+      <div class="lg-toolbar lg-toolbar-v2">
         <div class="lg-toolbar-left">
           <div class="lg-dir-switch">
             <button type="button" class="lg-dir-btn ${dir === 'arrival' ? 'is-active' : ''}" data-action="set-logistics-dir" data-id="${esc(project.id)}" data-dir="arrival">去程</button>
@@ -883,11 +883,134 @@ export function renderLogisticsSubView(project, activeTab) {
           </div>
           <span class="meta-caption tabular">共 ${guests.length} 人 · 缺${dirLabel} ${rows.filter((x) => x.missingTrip).length}${counts.trips_conflicts > 0 ? ` · 异常 ${counts.trips_conflicts}` : ''}</span>
         </div>
-        <div class="lg-toolbar-actions lg-flow-bar">
-          <button type="button" class="lg-ico-step" data-action="sync-logistics-guests" data-id="${esc(project.id)}" data-tip="① 同步名单：从主表读取最新人员（以身份证号为主关联键）">${icon('refresh')}</button>
-          <span class="lg-flow-sep">›</span>
+        <div class="lg-toolbar-actions lg-actions-v2">
+          <div class="lg-worker-wrap">
+            <button type="button" class="lg-act-btn ${multiPending > 0 ? 'is-warn-soft' : 'is-ghost'} ${state.logisticsWorkerConfigOpen ? 'is-active' : ''}" data-action="toggle-worker-config" data-id="${esc(project.id)}" data-tip="${workerCfg.configured ? `航班 Worker 已配置 · 本地库已缓存 ${workerCfg.cache_count || 0} 条${multiPending > 0 ? ` · ${multiPending} 个多航段待核对` : ''}` : `配置 Cloudflare 航班 Worker（本地库已缓存 ${workerCfg.cache_count || 0} 条）`}">
+              ${ICON_CLOUD}
+              <span>${multiPending > 0 ? `航班库 · ${multiPending} 待核对` : (workerCfg.configured ? '航班库' : '配置航班库')}</span>
+            </button>
+            ${state.logisticsWorkerConfigOpen ? `
+              <div class="lg-colmap-popover lg-worker-popover" data-stop-prop="1">
+                <div class="lg-wp-head">
+                  <span class="lg-colmap-title" style="margin:0;">航班 Worker 与多航段核对</span>
+                  <span class="meta-caption tabular">已缓存 ${workerCfg.cache_count || 0} 条</span>
+                </div>
+                ${cachedFlights.length > 0 ? `
+                  <div class="lg-wp-tabs">
+                    <button type="button" class="lg-wp-tab ${workerTab === 'review' ? 'is-active' : ''}" data-action="set-worker-popover-tab" data-tab="review">多航段核对${multiPending > 0 ? ` (${multiPending})` : ''}</button>
+                    <button type="button" class="lg-wp-tab ${workerTab === 'settings' ? 'is-active' : ''}" data-action="set-worker-popover-tab" data-tab="settings">Worker 设置</button>
+                  </div>
+                ` : ''}
+                ${(cachedFlights.length > 0 && workerTab === 'review') ? `
+                  <div class="lg-cache-list">
+                    ${cachedFlights.map((cf) => {
+                      const cands = Array.isArray(cf.candidates) ? cf.candidates : [];
+                      const isRef = state.logisticsRefreshingFlight === cf.transport_no;
+                      return `
+                        <div class="lg-cache-item ${cf.needs_review ? 'is-review' : ''}">
+                          <div class="lg-cache-head">
+                            <div class="lg-cache-id">
+                              <span class="lg-cache-code tabular">${esc(cf.transport_no)}</span>
+                              ${cf.airline ? `<span class="lg-cache-airline">${esc(cf.airline)}</span>` : ''}
+                              ${cf.needs_review
+                                ? '<span class="lg-cache-pill is-warn">多航段待核对</span>'
+                                : (cf.is_multi && cf.confirmed ? '<span class="lg-cache-pill is-ok">已统一</span>' : '')}
+                            </div>
+                            <button type="button" class="lg-cache-ref-btn ${isRef ? 'is-spin' : ''}" ${isRef ? 'disabled' : ''} data-action="refresh-cached-flight" data-id="${esc(project.id)}" data-code="${esc(cf.transport_no)}" data-date="${esc(cf.trip_date || '')}" data-tip="强制重抓此航班（绕过缓存拉齐多航段）">${isRef ? icon('loader') : icon('refresh')}</button>
+                          </div>
+                          ${cands.length > 1 ? `
+                            <div class="lg-cache-cands">
+                              ${cands.map((c) => {
+                                const isSel = c.key === cf.active_key;
+                                return `
+                                  <button type="button" class="lg-cache-cand ${isSel ? 'is-selected' : ''}" data-action="select-flight-segment" data-id="${esc(project.id)}" data-code="${esc(cf.transport_no)}" data-dep-st="${esc(c.dep_station || '')}" data-arr-st="${esc(c.arr_station || '')}" data-dep-tm="${esc(c.dep_time || '')}" data-arr-tm="${esc(c.arr_time || '')}">
+                                    <i class="lg-cache-radio"></i>
+                                    <span class="lg-cache-tm tabular">${esc(c.trip_time || '—')}</span>
+                                    <span class="lg-cache-rt">${esc(c.route || '—')}</span>
+                                    ${c.is_full ? '<span class="lg-cache-tag">全程</span>' : ''}
+                                  </button>
+                                `;
+                              }).join('')}
+                            </div>
+                          ` : `
+                            <div class="lg-cache-single">
+                              <span class="lg-cache-tm tabular">${esc(cf.trip_time || '—')}</span>
+                              <span class="lg-cache-rt">${esc(cf.route || '—')}</span>
+                            </div>
+                          `}
+                        </div>
+                      `;
+                    }).join('')}
+                  </div>
+                ` : `
+                  <div class="lg-worker-fields">
+                    <label>
+                      <span>Worker 地址</span>
+                      <input type="text" class="rm2-input" data-worker-field="worker_url" value="${esc(workerDraft.worker_url || '')}" placeholder="https://flight-lookup.xxx.workers.dev" />
+                    </label>
+                    <label>
+                      <span>密钥（AUTH_TOKEN，仅存本机）</span>
+                      <input type="password" class="rm2-input" data-worker-field="worker_token" value="${esc(workerDraft.worker_token || '')}" placeholder="${workerCfg.has_token ? '已保存（留空保持不变）' : '填写你设置的 AUTH_TOKEN'}" />
+                    </label>
+                    <label>
+                      <span>本地代理（留空则直连）</span>
+                      <input type="text" class="rm2-input tabular" data-worker-field="proxy_url" value="${esc(workerDraft.proxy_url ?? '')}" placeholder="http://127.0.0.1:10808" />
+                    </label>
+                    <label class="lg-worker-check">
+                      <input type="checkbox" data-worker-field="enable_12306" ${workerDraft.enable_12306 ? 'checked' : ''} />
+                      <span>同时启用 12306 本地直连补齐高铁/动车</span>
+                    </label>
+                    <label class="lg-worker-check">
+                      <input type="checkbox" data-worker-field="insecure_ssl" ${workerDraft.insecure_ssl ? 'checked' : ''} />
+                      <span>兼容本机代理（跳过 SSL 证书校验）</span>
+                    </label>
+                  </div>
+                  <div class="lg-colmap-foot">
+                    <span class="meta-caption tabular">本地库已缓存 ${workerCfg.cache_count || 0} 条</span>
+                    <div style="display:flex;gap:6px;">
+                      <button type="button" class="btn-secondary btn-xs" data-action="test-worker-config" data-id="${esc(project.id)}">测试连接</button>
+                      <button type="button" class="btn-primary btn-xs" data-action="save-worker-config" data-id="${esc(project.id)}">保存</button>
+                    </div>
+                  </div>
+                `}
+              </div>
+            ` : ''}
+          </div>
+
+          <button type="button" class="lg-act-btn ${dirtyCnt > 0 ? 'is-warn-soft' : 'is-secondary'}" data-action="clean-dirty-trips-agy" data-id="${esc(project.id)}" data-tip="${dirtyCnt > 0 ? `将规则未识别的 ${dirtyCnt} 条（去程 ${dirtyArr} · 返程 ${dirtyDep}）发给 AGY 语义拆解` : 'AGY 语义清洗：当前无待清洗项'}">
+            ${icon('zap')}
+            <span>AGY 清洗${dirtyCnt > 0 ? ` (${dirtyCnt})` : ''}</span>
+          </button>
+
+          ${tripsBlue > 0 ? `
+            <button type="button" class="lg-act-btn is-ok-soft" data-action="approve-logistics-blue" data-id="${esc(project.id)}" data-kinds="trips,transfers" data-tip="确认 ${tripsBlue} 条 AGY 行程更新">
+              ${ICON_CHECK_SM}
+              <span>确认通过 (${tripsBlue})</span>
+            </button>
+          ` : ''}
+
           <div class="lg-colmap-wrap">
-            <button type="button" class="lg-ico-step ${state.logisticsColMapOpen ? 'is-active' : ''}" data-action="toggle-colmap-popover" data-id="${esc(project.id)}" data-tip="② 原表列映射与规则预清洗：只读原表并幂等拆解（绝不修改原表）">${icon('sliders')}</button>
+            <button type="button" class="lg-act-btn is-secondary ${(dataMenuOpen || state.logisticsColMapOpen) ? 'is-active' : ''}" data-action="toggle-logistics-data-menu" data-id="${esc(project.id)}">
+              <span>数据操作</span>
+              <span class="lg-caret">▾</span>
+            </button>
+            ${dataMenuOpen ? `
+              <div class="lg-data-menu" data-stop-prop="1">
+                <button type="button" class="lg-data-opt" data-action="sync-logistics-guests" data-id="${esc(project.id)}">
+                  <span>同步主表名单</span><span class="lg-data-sub">身份证关联</span>
+                </button>
+                <button type="button" class="lg-data-opt" data-action="toggle-colmap-popover" data-id="${esc(project.id)}">
+                  <span>原表列映射与预清洗</span><span class="lg-data-sub">只读原表</span>
+                </button>
+                <div class="lg-data-div"></div>
+                <button type="button" class="lg-data-opt" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="trips">
+                  <span>导出行程与接送汇总表</span><span class="lg-data-sub">.xlsx</span>
+                </button>
+                <button type="button" class="lg-data-opt" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="all">
+                  <span>导出全套保障实体表</span><span class="lg-data-sub">3 张表</span>
+                </button>
+              </div>
+            ` : ''}
             ${state.logisticsColMapOpen ? `
               <div class="lg-colmap-popover" data-stop-prop="1">
                 <div class="lg-colmap-title">绑定原表列字母（只读原表，绝不修改原表）</div>
@@ -905,118 +1028,11 @@ export function renderLogisticsSubView(project, activeTab) {
               </div>
             ` : ''}
           </div>
-          <span class="lg-flow-sep">›</span>
-          <button type="button" class="lg-ico-step ${state.logisticsApplyingTemplates ? 'is-active' : ''}" ${state.logisticsApplyingTemplates ? 'disabled' : ''} data-action="apply-flight-templates" data-id="${esc(project.id)}" data-tip="③ 一键补齐航班/车次：表内自愈 → 本地库 → Worker 抓航班 + 12306 抓高铁">${state.logisticsApplyingTemplates ? icon('loader') : icon('layers')}</button>
-          <div class="lg-worker-wrap">
-            <button type="button" class="lg-ico-step ${state.logisticsWorkerConfigOpen ? 'is-active' : ''}" data-action="toggle-worker-config" data-id="${esc(project.id)}" data-tip="${workerCfg.configured ? `航班 Worker 已配置 · 本地库已缓存 ${workerCfg.cache_count || 0} 条${multiPending > 0 ? ` · ${multiPending} 个多航段待核对` : ''}` : `配置 Cloudflare 航班 Worker（本地库已缓存 ${workerCfg.cache_count || 0} 条）`}">
-              ${ICON_CLOUD}${workerCfg.configured ? `<i class="lg-worker-dot ${multiPending > 0 ? 'is-warn' : ''}"></i>` : ''}
-            </button>
-            ${state.logisticsWorkerConfigOpen ? `
-              <div class="lg-colmap-popover lg-worker-popover" data-stop-prop="1">
-                <div class="lg-colmap-title">Cloudflare 航班 Worker 与本地缓存</div>
-                <div class="lg-worker-fields">
-                  <label>
-                    <span>Worker 地址</span>
-                    <input type="text" class="rm2-input" data-worker-field="worker_url" value="${esc(workerDraft.worker_url || '')}" placeholder="https://flight-lookup.xxx.workers.dev" />
-                  </label>
-                  <label>
-                    <span>密钥（AUTH_TOKEN，仅存本机）</span>
-                    <input type="password" class="rm2-input" data-worker-field="worker_token" value="${esc(workerDraft.worker_token || '')}" placeholder="${workerCfg.has_token ? '已保存（留空保持不变）' : '填写你设置的 AUTH_TOKEN'}" />
-                  </label>
-                  <label>
-                    <span>本地代理（留空则直连）</span>
-                    <input type="text" class="rm2-input tabular" data-worker-field="proxy_url" value="${esc(workerDraft.proxy_url ?? '')}" placeholder="http://127.0.0.1:10808" />
-                  </label>
-                  <label class="lg-worker-check">
-                    <input type="checkbox" data-worker-field="enable_12306" ${workerDraft.enable_12306 ? 'checked' : ''} />
-                    <span>同时启用 12306 本地直连补齐高铁/动车</span>
-                  </label>
-                  <label class="lg-worker-check">
-                    <input type="checkbox" data-worker-field="insecure_ssl" ${workerDraft.insecure_ssl ? 'checked' : ''} />
-                    <span>兼容本机代理（跳过 SSL 证书校验）</span>
-                  </label>
-                </div>
-                <div class="lg-colmap-foot">
-                  <span class="meta-caption tabular">本地库已缓存 ${workerCfg.cache_count || 0} 条</span>
-                  <div style="display:flex;gap:6px;">
-                    <button type="button" class="btn-secondary btn-xs" data-action="test-worker-config" data-id="${esc(project.id)}">测试连接</button>
-                    <button type="button" class="btn-primary btn-xs" data-action="save-worker-config" data-id="${esc(project.id)}">保存</button>
-                  </div>
-                </div>
-                ${cachedFlights.length > 0 ? `
-                  <div class="lg-cache-sec">
-                    <div class="lg-cache-sec-head">
-                      <span>已识别航班与多航段核对</span>
-                      ${multiPending > 0
-                        ? `<span class="lg-cache-pill is-warn tabular">${multiPending} 个多航段待核对</span>`
-                        : `<span class="meta-caption tabular">共 ${cachedFlights.length} 个航班/车次</span>`}
-                    </div>
-                    <div class="lg-cache-list">
-                      ${cachedFlights.map((cf) => {
-                        const cands = Array.isArray(cf.candidates) ? cf.candidates : [];
-                        const isRef = state.logisticsRefreshingFlight === cf.transport_no;
-                        return `
-                          <div class="lg-cache-item ${cf.needs_review ? 'is-review' : ''}">
-                            <div class="lg-cache-head">
-                              <div class="lg-cache-id">
-                                <span class="lg-cache-code tabular">${esc(cf.transport_no)}</span>
-                                ${cf.airline ? `<span class="lg-cache-airline">${esc(cf.airline)}</span>` : ''}
-                                ${cf.needs_review
-                                  ? '<span class="lg-cache-pill is-warn">多航段待核对</span>'
-                                  : (cf.is_multi && cf.confirmed ? '<span class="lg-cache-pill is-ok">已统一</span>' : '')}
-                              </div>
-                              <button type="button" class="lg-cache-ref-btn ${isRef ? 'is-spin' : ''}" ${isRef ? 'disabled' : ''} data-action="refresh-cached-flight" data-id="${esc(project.id)}" data-code="${esc(cf.transport_no)}" data-date="${esc(cf.trip_date || '')}" data-tip="强制重抓此航班（绕过缓存拉齐多航段）">${isRef ? icon('loader') : icon('refresh')}</button>
-                            </div>
-                            ${cands.length > 1 ? `
-                              <div class="lg-cache-cands">
-                                ${cands.map((c) => {
-                                  const isSel = c.key === cf.active_key;
-                                  return `
-                                    <button type="button" class="lg-cache-cand ${isSel ? 'is-selected' : ''}" data-action="select-flight-segment" data-id="${esc(project.id)}" data-code="${esc(cf.transport_no)}" data-dep-st="${esc(c.dep_station || '')}" data-arr-st="${esc(c.arr_station || '')}" data-dep-tm="${esc(c.dep_time || '')}" data-arr-tm="${esc(c.arr_time || '')}">
-                                      <i class="lg-cache-radio"></i>
-                                      <span class="lg-cache-tm tabular">${esc(c.trip_time || '—')}</span>
-                                      <span class="lg-cache-rt">${esc(c.route || '—')}</span>
-                                      ${c.is_full ? '<span class="lg-cache-tag">全程</span>' : ''}
-                                    </button>
-                                  `;
-                                }).join('')}
-                              </div>
-                            ` : `
-                              <div class="lg-cache-single">
-                                <span class="lg-cache-tm tabular">${esc(cf.trip_time || '—')}</span>
-                                <span class="lg-cache-rt">${esc(cf.route || '—')}</span>
-                              </div>
-                            `}
-                          </div>
-                        `;
-                      }).join('')}
-                    </div>
-                  </div>
-                ` : ''}
-              </div>
-            ` : ''}
-          </div>
-          <span class="lg-flow-sep">›</span>
-          <button type="button" class="lg-ico-step ${dirtyCnt > 0 ? 'is-accent' : ''}" data-action="clean-dirty-trips-agy" data-id="${esc(project.id)}" data-tip="${dirtyCnt > 0 ? `④ AGY 语义清洗：将规则未识别的 ${dirtyCnt} 条（去程 ${dirtyArr} · 返程 ${dirtyDep}）发给 AGY 拆解` : '④ AGY 语义清洗：当前无待清洗项'}">
-            ${icon('zap')}${dirtyCnt > 0 ? `<span class="lg-ico-badge tabular">${dirtyCnt}</span>` : ''}
+
+          <button type="button" class="lg-act-btn is-primary" ${state.logisticsApplyingTemplates ? 'disabled' : ''} data-action="apply-flight-templates" data-id="${esc(project.id)}" data-tip="一键补齐：表内自愈 → 本地库 → Worker 航班 + 12306 高铁">
+            ${state.logisticsApplyingTemplates ? icon('loader') : icon('layers')}
+            <span>一键补齐</span>
           </button>
-          ${tripsBlue > 0 ? `
-            <span class="lg-flow-sep">›</span>
-            <button type="button" class="lg-ico-step is-ok" data-action="approve-logistics-blue" data-id="${esc(project.id)}" data-kinds="trips,transfers" data-tip="⑤ 人工确认通过：确认 ${tripsBlue} 条 AGY 行程更新">
-              ${ICON_CHECK_SM}<span class="lg-ico-badge tabular">${tripsBlue}</span>
-            </button>
-          ` : ''}
-          <span class="lg-flow-sep lg-flow-div"></span>
-          <div class="lg-export-wrap">
-            <button type="button" class="lg-ico-step" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="trips" data-tip="导出行程实体表（含身份证号关联键）">${icon('external')}</button>
-            <button type="button" class="lg-ico-step lg-ico-caret" data-action="toggle-logistics-export-menu" data-tip="更多导出选项">▾</button>
-            ${menuOpen ? `
-              <div class="lg-export-menu">
-                <button type="button" class="lg-export-opt" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="trips">仅导出：行程与接送汇总表</button>
-                <button type="button" class="lg-export-opt" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="all">导出全套保障实体表（3张表）</button>
-              </div>
-            ` : ''}
-          </div>
         </div>
       </div>
     `;

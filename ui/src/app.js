@@ -1553,6 +1553,7 @@ document.addEventListener('click', async (ev) => {
     }
 
     case 'sync-logistics-guests': {
+      state.logisticsDataMenuOpen = false;
       const tid = target.getAttribute('data-id');
       if (!tid) return;
       try {
@@ -1605,6 +1606,7 @@ document.addEventListener('click', async (ev) => {
     }
 
     case 'toggle-colmap-popover': {
+      state.logisticsDataMenuOpen = false;
       state.logisticsColMapOpen = !state.logisticsColMapOpen;
       render();
       break;
@@ -1642,9 +1644,24 @@ document.addEventListener('click', async (ev) => {
       break;
     }
 
+    case 'toggle-logistics-data-menu': {
+      state.logisticsColMapOpen = false;
+      state.logisticsWorkerConfigOpen = false;
+      state.logisticsDataMenuOpen = !state.logisticsDataMenuOpen;
+      render();
+      break;
+    }
+
+    case 'set-worker-popover-tab': {
+      state.logisticsWorkerTab = target.getAttribute('data-tab') || 'review';
+      render();
+      break;
+    }
+
     case 'toggle-worker-config': {
       const tid = target.getAttribute('data-id');
       state.logisticsColMapOpen = false;
+      state.logisticsDataMenuOpen = false;
       state.logisticsWorkerConfigOpen = !state.logisticsWorkerConfigOpen;
       if (state.logisticsWorkerConfigOpen) {
         const cfg = state.logisticsBoards?.[tid]?.worker_config || {};
@@ -2355,6 +2372,7 @@ document.addEventListener('click', async (ev) => {
     }
 
     case 'export-logistics-excel': {
+      state.logisticsDataMenuOpen = false;
       const tid = target.getAttribute('data-id');
       const kind = target.getAttribute('data-kind') || 'all';
       if (!tid) return;

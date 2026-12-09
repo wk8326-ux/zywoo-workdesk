@@ -510,7 +510,7 @@ html.theme-animating * {
 
 .dot-running {
   background: var(--accent);
-  animation: pulse-dot 1.2s ease-in-out infinite;
+  /* pulse removed per unslop spec */
 }
 
 .dot-alert {
@@ -730,7 +730,7 @@ html.theme-animating * {
   border-color: var(--done-border);
 }
 .status-beacon.online svg {
-  animation: beacon-breathe 2.4s ease-in-out infinite;
+  /* breathe removed per unslop spec */
 }
 .status-beacon.offline {
   color: var(--text-3);
@@ -1090,7 +1090,7 @@ html.theme-animating * {
   border-radius: 50%;
 }
 .q-dot.amber { background: var(--accent); }
-.q-dot.running { background: var(--done); animation: pulse-dot 1.2s infinite; }
+.q-dot.running { background: var(--done); /* pulse removed per unslop spec */ }
 .q-dot.muted { background: var(--text-3); }
 
 .q-list {
@@ -4179,7 +4179,7 @@ html.theme-animating * {
 }
 .proj-ring-ico .ring-core-pulse {
   fill: var(--done);
-  animation: pulse-dot 1.2s ease-in-out infinite;
+  /* pulse removed per unslop spec */
 }
 .proj-ring-ico .ring-core-alert {
   fill: var(--accent);
@@ -4859,7 +4859,7 @@ html.theme-animating * {
 }
 .telemetry-dot.is-online {
   background: var(--done);
-  animation: beacon-breathe 2.6s ease-in-out infinite;
+  /* breathe removed per unslop spec */
 }
 
 .telemetry-label {
@@ -5528,11 +5528,11 @@ html.theme-animating * {
 /* Center dot inside 14px circular countdown ring */
 .proj-ring-ico .ring-core-alert {
   fill: var(--accent);
-  animation: dot-breathe 2.4s cubic-bezier(0.25, 0.1, 0.25, 1) infinite;
+  /* breathe removed per unslop spec */
 }
 .proj-ring-ico .ring-core-pulse {
   fill: var(--done);
-  animation: dot-breathe 1.6s cubic-bezier(0.25, 0.1, 0.25, 1) infinite;
+  /* breathe removed per unslop spec */
 }
 
 /* 5px breathing corner dot on Quick / Suibi icons when human action needed */
@@ -5544,7 +5544,7 @@ html.theme-animating * {
   height: 5px;
   border-radius: 50%;
   background: var(--accent);
-  animation: dot-breathe 2.4s cubic-bezier(0.25, 0.1, 0.25, 1) infinite;
+  /* breathe removed per unslop spec */
   pointer-events: none;
 }
 .nav-ico-dot.is-ready {
@@ -6850,3 +6850,243 @@ html.theme-animating * {
 .rm2-band-actions { display: inline-flex; align-items: center; gap: 6px; }
 .lg-ico-step.is-danger { color: #f87171; border-color: rgba(248, 113, 113, 0.28); }
 .lg-ico-step.is-danger:hover { background: rgba(239, 68, 68, 0.14); border-color: rgba(248, 113, 113, 0.55); color: #fca5a5; }
+
+
+/* ==========================================================================
+   v1.1.18 UI Polish — De-boxing, Linear-grade Toolbar, Compact Rooms & Quiet Chrome
+   ========================================================================== */
+.lg-toolbar-v2 {
+  min-height: 44px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.lg-actions-v2 {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.lg-act-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--r-md);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  transition: background 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease), transform 140ms var(--ease);
+}
+.lg-act-btn:active { transform: scale(0.98); }
+.lg-act-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.lg-act-btn svg { width: 14px; height: 14px; flex-shrink: 0; }
+.lg-act-btn.is-ghost:hover,
+.lg-act-btn.is-ghost.is-active {
+  color: var(--text-1);
+  background: var(--bg-card);
+  border-color: var(--border);
+}
+.lg-act-btn.is-secondary {
+  background: var(--bg-card);
+  color: var(--text-1);
+  border-color: var(--border);
+}
+.lg-act-btn.is-secondary:hover,
+.lg-act-btn.is-secondary.is-active {
+  background: var(--bg-card-hover);
+  border-color: var(--border-strong);
+}
+.lg-act-btn.is-primary {
+  background: var(--btn-main-bg);
+  color: var(--btn-main-fg);
+  font-weight: 600;
+}
+.lg-act-btn.is-primary:hover { background: var(--btn-main-hover); }
+.lg-act-btn.is-warn-soft {
+  background: var(--accent-bg);
+  color: var(--accent);
+  border-color: var(--accent-border);
+}
+.lg-act-btn.is-warn-soft:hover { background: rgba(234, 179, 8, 0.18); }
+.lg-act-btn.is-ok-soft {
+  background: var(--done-bg);
+  color: var(--done);
+  border-color: var(--done-border);
+}
+.lg-caret { font-size: 10px; opacity: 0.7; margin-left: -2px; }
+
+/* Grouped Data Menu (Solid raised surface, zero heavy blur) */
+.lg-data-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 45;
+  min-width: 224px;
+  padding: 6px;
+  border-radius: var(--r-lg);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-menu);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.lg-data-opt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--text-1);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms var(--ease);
+}
+.lg-data-opt:hover { background: var(--bg-card-hover); }
+.lg-data-sub { font-size: 11px; color: var(--text-3); }
+.lg-data-div { height: 1px; background: var(--border); margin: 4px 6px; }
+
+/* Worker Popover Two-Tab Layout */
+.lg-wp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+.lg-wp-tabs {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--r-md);
+  background: var(--bg-input);
+  margin-bottom: 10px;
+}
+.lg-wp-tab {
+  flex: 1;
+  height: 26px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 140ms var(--ease), color 140ms var(--ease);
+}
+.lg-wp-tab:hover { color: var(--text-1); }
+.lg-wp-tab.is-active {
+  background: var(--bg-card-hover);
+  color: var(--text-1);
+}
+
+/* De-boxed Underline Filter Bar (Trips) */
+.lg-filter-bar {
+  padding-bottom: 0;
+  border-bottom: 1px solid var(--border);
+  gap: 12px;
+}
+.lg-filter-pills {
+  gap: 16px;
+}
+.lg-filter-pills .lg-pill {
+  height: 34px;
+  padding: 0 2px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: color 140ms var(--ease), border-color 140ms var(--ease);
+}
+.lg-filter-pills .lg-pill:hover {
+  background: transparent;
+  color: var(--text-1);
+}
+.lg-filter-pills .lg-pill.is-active {
+  background: transparent;
+  border-color: transparent;
+  border-bottom-color: var(--text-1);
+  color: var(--text-1);
+  font-weight: 600;
+}
+
+/* De-boxed Rooms Waiting Pool & Inset Segmented Filters */
+.rm2-sex-pills {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--r-md);
+  background: var(--bg-input);
+}
+.rm2-sex-pills .lg-pill {
+  height: 22px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11.5px;
+}
+.rm2-sex-pills .lg-pill:hover { color: var(--text-1); background: transparent; }
+.rm2-sex-pills .lg-pill.is-active {
+  background: var(--bg-elevated);
+  color: var(--text-1);
+  border: none;
+  font-weight: 600;
+}
+.rm2-guest-chip {
+  border-color: transparent;
+  background: transparent;
+  border-radius: var(--r-md);
+  padding: 6px 8px;
+  transition: background 140ms var(--ease);
+}
+.rm2-guest-chip.sex-male {
+  background: rgba(56, 189, 248, 0.06);
+  border-color: transparent;
+}
+.rm2-guest-chip.sex-female {
+  background: rgba(244, 114, 182, 0.06);
+  border-color: transparent;
+}
+.rm2-guest-chip:hover {
+  background: var(--bg-card-hover);
+}
+
+/* Compact Room Card Width & De-boxed Inner Bed Slots */
+.rm2-grid {
+  grid-template-columns: repeat(auto-fill, minmax(148px, 168px));
+  gap: 10px 8px;
+}
+.rm2-slot-guest {
+  border-color: transparent;
+}
+.rm2-slot-guest.sex-male {
+  background: rgba(56, 189, 248, 0.11);
+  border-color: transparent;
+}
+.rm2-slot-guest.sex-female {
+  background: rgba(244, 114, 182, 0.11);
+  border-color: transparent;
+}
+.rm2-staff-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  flex-shrink: 0;
+  opacity: 0.92;
+}
