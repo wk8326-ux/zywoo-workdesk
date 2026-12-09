@@ -462,7 +462,7 @@ class LogisticsStore:
         sex_col = _find_col(headers, ("性别",))
         mob_col = _find_col(headers, ("手机", "电话", "联系方式"))
         id_col = _find_col(headers, ("身份证", "证件号"))
-        staff_col = _find_col(headers, ("工作人员", "是否工作"))
+        staff_col = _find_col(headers, ("工作人员", "是否工作", "人员类型", "身份", "类别", "角色", "类型"))
         diet_col = _find_col(headers, ("忌口", "饮食", "用餐备注"))
 
         now = _now_iso()
@@ -481,7 +481,10 @@ class LogisticsStore:
                 mob = str(r.get(mob_col, "")).strip() if mob_col else ""
                 idv = str(r.get(id_col, "")).strip() if id_col else ""
                 staff_raw = str(r.get(staff_col, "")).strip() if staff_col else ""
-                is_staff = 1 if staff_raw in ("是", "1", "true", "True", "工作人员") else 0
+                is_staff = 1 if (
+                    staff_raw in ("是", "1", "true", "True")
+                    or any(k in staff_raw.lower() for k in ("工作", "领队", "带队", "员工", "staff", "组委", "会务"))
+                ) else 0
                 diet = str(r.get(diet_col, "")).strip() if diet_col else ""
 
                 cur = conn.execute("SELECT review_state FROM guests WHERE guest_id = ?", (gid,)).fetchone()
@@ -1369,9 +1372,27 @@ class LogisticsStore:
                 (json.dumps(normalized, ensure_ascii=False),),
             )
             if sync_rooms:
+                # Migrate any legacy rooms (empty hotel_id) whose hotel_name still exists in normalized config
+                name_to_hotel = {h["name"]: h for h in normalized}
                 all_rooms = [dict(r) for r in conn.execute("SELECT * FROM rooms ORDER BY rowid").fetchall()]
                 for rm in all_rooms:
-                    if rm["hotel_id"] and (rm["hotel_id"] not in valid_hotel_ids or (rm["room_type_id"] and rm["room_type_id"] not in valid_type_ids)):
+                    h_id = str(rm.get("hotel_id") or "").strip()
+                    rt_id = str(rm.get("room_type_id") or "").strip()
+                    if not h_id:
+                        matched_h = name_to_hotel.get(str(rm.get("hotel_name") or "主酒店").strip())
+                        if matched_h:
+                            matched_rt = next((t for t in matched_h["roomTypes"] if t["name"] == rm.get("room_type")), None)
+                            if matched_rt:
+                                conn.execute(
+                                    "UPDATE rooms SET hotel_id = ?, room_type_id = ?, updated_at = ? WHERE room_id = ?",
+                                    (matched_h["id"], matched_rt["id"], now, rm["room_id"]),
+                                )
+                                continue
+                        slots = _normalize_slots(rm["slots_json"])
+                        returned_guests += sum(1 for sl in slots if sl["type"] == "guest")
+                        conn.execute("DELETE FROM rooms WHERE room_id = ?", (rm["room_id"],))
+                        continue
+                    if (h_id not in valid_hotel_ids) or (rt_id and rt_id not in valid_type_ids):
                         slots = _normalize_slots(rm["slots_json"])
                         returned_guests += sum(1 for sl in slots if sl["type"] == "guest")
                         conn.execute("DELETE FROM rooms WHERE room_id = ?", (rm["room_id"],))
@@ -1597,6 +1618,7 @@ class LogisticsStore:
 
             if act == "rough_assign":
                 hid = str(data.get("hotel_id") or "").strip()
+                scope_gids = {str(x).strip() for x in (data.get("guest_ids") or []) if str(x).strip()}
                 guests = [dict(r) for r in conn.execute("SELECT * FROM guests WHERE status = 'active' AND COALESCE(attendance_status, 'confirmed') != 'cancelled'").fetchall()]
                 g_map = {g["guest_id"]: g for g in guests}
                 all_rooms = [dict(r) for r in conn.execute("SELECT * FROM rooms ORDER BY rowid").fetchall()]
@@ -1606,43 +1628,130 @@ class LogisticsStore:
                     for sl in _normalize_slots(rm["slots_json"])
                     if sl["type"] == "guest"
                 }
-                unassigned = [g for g in guests if g["guest_id"] not in assigned_gids]
+                unassigned = [
+                    g for g in guests
+                    if g["guest_id"] not in assigned_gids
+                    and (not scope_gids or g["guest_id"] in scope_gids)
+                ]
                 if not unassigned:
                     return {"status": "ok", "placed": 0}
 
-                target_rooms = [rm for rm in all_rooms if (not hid or rm["hotel_id"] == hid) and not int(rm.get("locked") or 0)]
-                rm_slots = {rm["room_id"]: _normalize_slots(rm["slots_json"]) for rm in target_rooms}
+                def _is_hotel_match(rm: dict[str, Any]) -> bool:
+                    if not hid:
+                        return True
+                    if rm.get("hotel_id"):
+                        return rm["hotel_id"] == hid
+                    return hid == f"legacy_{rm.get('hotel_name') or '主酒店'}"
 
-                males = sorted([g for g in unassigned if g.get("gender") == "男"], key=lambda x: (x.get("dept") or "", x.get("name") or ""))
-                females = sorted([g for g in unassigned if g.get("gender") != "男"], key=lambda x: (x.get("dept") or "", x.get("name") or ""))
-                queue = males + females
+                target_rooms = []
+                rm_slots: dict[str, list[dict[str, Any]]] = {}
+                for rm in all_rooms:
+                    if not _is_hotel_match(rm) or int(rm.get("locked") or 0):
+                        continue
+                    sls = _normalize_slots(rm["slots_json"])
+                    if any(sl["type"] == "placeholder" for sl in sls):
+                        continue
+                    target_rooms.append(rm)
+                    rm_slots[rm["room_id"]] = sls
+
                 placed = 0
-                for g in queue:
-                    chosen = None
-                    for rm in target_rooms:
-                        sls = rm_slots[rm["room_id"]]
-                        max_cap = int(rm["capacity"]) + int(rm.get("extra_cap") or 0)
-                        if not sls or len(sls) >= max_cap:
-                            continue
-                        occs = [g_map[s["guest_id"]] for s in sls if s["type"] == "guest" and s["guest_id"] in g_map]
-                        if occs and all(o.get("gender") == g.get("gender") for o in occs) and any(o.get("dept") == g.get("dept") for o in occs):
-                            chosen = rm
+                remaining = list(unassigned)
+
+                # Step 1: Top up any partially-filled unlocked rooms (same gender) so no redundant 1-person rooms remain
+                for rm in target_rooms:
+                    sls = rm_slots[rm["room_id"]]
+                    max_cap = int(rm["capacity"]) + int(rm.get("extra_cap") or 0)
+                    if not sls or len(sls) >= max_cap:
+                        continue
+                    occs = [g_map[s["guest_id"]] for s in sls if s["type"] == "guest" and s["guest_id"] in g_map]
+                    if not occs:
+                        continue
+                    room_sex = "男" if occs[0].get("gender") == "男" else "女"
+                    if not all(("男" if o.get("gender") == "男" else "女") == room_sex for o in occs):
+                        continue
+                    occ_depts = {o.get("dept") or "" for o in occs}
+                    occ_staff = int(occs[0].get("is_staff") or 0)
+                    while len(sls) < max_cap:
+                        cands = [g for g in remaining if ("男" if g.get("gender") == "男" else "女") == room_sex]
+                        if not cands:
                             break
-                    if not chosen:
-                        for rm in target_rooms:
-                            sls = rm_slots[rm["room_id"]]
-                            max_cap = int(rm["capacity"]) + int(rm.get("extra_cap") or 0)
-                            if not sls or len(sls) >= max_cap:
-                                continue
-                            occs = [g_map[s["guest_id"]] for s in sls if s["type"] == "guest" and s["guest_id"] in g_map]
-                            if occs and all(o.get("gender") == g.get("gender") for o in occs):
-                                chosen = rm
-                                break
-                    if not chosen:
-                        empties = [rm for rm in target_rooms if len(rm_slots[rm["room_id"]]) == 0]
-                        chosen = next((rm for rm in empties if int(rm["capacity"]) >= 2), empties[0] if empties else None)
-                    if chosen:
-                        rm_slots[chosen["room_id"]].append({"type": "guest", "guest_id": g["guest_id"]})
+                        cands.sort(
+                            key=lambda g: (
+                                0 if ((g.get("dept") or "") in occ_depts and int(g.get("is_staff") or 0) == occ_staff) else
+                                1 if ((g.get("dept") or "") in occ_depts) else
+                                2 if (int(g.get("is_staff") or 0) == occ_staff) else 3,
+                                g.get("dept") or "",
+                                g.get("name") or "",
+                            )
+                        )
+                        pick = cands[0]
+                        sls.append({"type": "guest", "guest_id": pick["guest_id"]})
+                        remaining.remove(pick)
+                        placed += 1
+
+                # Step 2: Strict gender -> dept -> (client+client / staff+staff) -> dept mix -> cross-dept mix
+                def _build_gender_groups(pool: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+                    by_dept_role: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
+                    depts_set: set[str] = set()
+                    for g in sorted(pool, key=lambda x: (x.get("dept") or "", int(x.get("is_staff") or 0), x.get("name") or "")):
+                        dp = g.get("dept") or ""
+                        depts_set.add(dp)
+                        by_dept_role[(dp, int(g.get("is_staff") or 0))].append(g)
+
+                    pairs: list[list[dict[str, Any]]] = []
+                    cross_dept_singles: list[dict[str, Any]] = []
+                    for dp in sorted(depts_set):
+                        dept_singles: list[dict[str, Any]] = []
+                        for role_flag in (0, 1):  # 0=客户, 1=工作人员
+                            grp = by_dept_role.get((dp, role_flag), [])
+                            idx = 0
+                            while idx + 1 < len(grp):
+                                pairs.append([grp[idx], grp[idx + 1]])
+                                idx += 2
+                            if idx < len(grp):
+                                dept_singles.append(grp[idx])
+                        if len(dept_singles) == 2:
+                            pairs.append(dept_singles)
+                        elif len(dept_singles) == 1:
+                            cross_dept_singles.append(dept_singles[0])
+
+                    idx = 0
+                    while idx + 1 < len(cross_dept_singles):
+                        pairs.append([cross_dept_singles[idx], cross_dept_singles[idx + 1]])
+                        idx += 2
+                    if idx < len(cross_dept_singles):
+                        pairs.append([cross_dept_singles[idx]])
+                    return pairs
+
+                males = [g for g in remaining if g.get("gender") == "男"]
+                females = [g for g in remaining if g.get("gender") != "男"]
+                all_groups = _build_gender_groups(males) + _build_gender_groups(females)
+
+                empty_twins = [rm for rm in target_rooms if len(rm_slots[rm["room_id"]]) == 0 and int(rm["capacity"]) >= 2]
+                empty_singles = [rm for rm in target_rooms if len(rm_slots[rm["room_id"]]) == 0 and int(rm["capacity"]) == 1]
+
+                # Place pairs first into twin rooms (fallback to two single rooms if twins exhausted)
+                pair_groups = [g for g in all_groups if len(g) == 2]
+                single_groups = [g for g in all_groups if len(g) == 1]
+
+                for grp in pair_groups:
+                    if empty_twins:
+                        rm = empty_twins.pop(0)
+                        for g in grp:
+                            rm_slots[rm["room_id"]].append({"type": "guest", "guest_id": g["guest_id"]})
+                            placed += 1
+                    else:
+                        for g in grp:
+                            if empty_singles:
+                                rm = empty_singles.pop(0)
+                                rm_slots[rm["room_id"]].append({"type": "guest", "guest_id": g["guest_id"]})
+                                placed += 1
+
+                # Place final singles (at most 1 male + 1 female): prefer single rooms first, then twin rooms
+                for grp in single_groups:
+                    rm = empty_singles.pop(0) if empty_singles else (empty_twins.pop(0) if empty_twins else None)
+                    if rm:
+                        rm_slots[rm["room_id"]].append({"type": "guest", "guest_id": grp[0]["guest_id"]})
                         placed += 1
 
                 for rm in target_rooms:

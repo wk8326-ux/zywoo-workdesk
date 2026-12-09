@@ -1,9 +1,10 @@
 import { App, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
 import { icon } from './icons.js';
-import { applyDocumentTheme, applySnapshot, buildDiscussionPreview, copyText, formatElapsed, getQuickTasks, getSnapshotSig, getTask, getTaskMode, imeGuard, renderRenamePreviewLocal, resetProjectTransientViewState, saveSidebarWidth, saveTextareaHeight, showToast, state, todayIso, toggleProjSummaryDefaultExpanded, toggleSidebarCollapsed } from './state.js';
+import { applyDocumentTheme, applySnapshot, buildDiscussionPreview, copyText, formatElapsed, getQuickTasks, getSnapshotSig, getTask, getTaskMode, imeGuard, renderRenamePreviewLocal, resetProjectTransientViewState, saveRoomPoolWidth, saveSidebarWidth, saveTextareaHeight, showToast, state, todayIso, toggleProjSummaryDefaultExpanded, toggleSidebarCollapsed } from './state.js';
 import { ensureProjectConfigDraft, renderDrawer, renderGlobalDropOverlay, renderModal } from './views/overlays.js';
 import { renderProjectView } from './views/project.js';
 import { renderQuickView } from './views/quick.js';
+import { getEffectiveHotels } from './views/logistics.js';
 import { renderSidebar } from './views/sidebar.js';
 import { renderTodoListHtml, renderTodoView } from './views/todo.js';
 
@@ -90,6 +91,12 @@ function render() {
   const root = document.getElementById('appRoot');
   if (!root) return;
 
+  const scrollSelectors = ['.rm2-canvas', '.rm2-pool-list', '.lg-table-scroll', '.main-canvas'];
+  const savedScrolls = scrollSelectors.map((sel) => {
+    const el = root.querySelector(sel);
+    return el ? [sel, el.scrollTop, el.scrollLeft] : null;
+  }).filter(Boolean);
+
   let mainHtml = '';
   if (state.activeView === 'todo') {
     mainHtml = renderTodoView();
@@ -110,6 +117,14 @@ function render() {
       ${renderGlobalDropOverlay()}
     </div>
   `;
+
+  for (const [sel, top, left] of savedScrolls) {
+    const el = root.querySelector(sel);
+    if (el) {
+      el.scrollTop = top;
+      el.scrollLeft = left;
+    }
+  }
 }
 
 /* Refresh State with IME Protection */
@@ -1695,6 +1710,15 @@ document.addEventListener('click', async (ev) => {
       break;
     }
 
+    case 'rm2-role-filter': {
+      const tid = target.getAttribute('data-id');
+      const role = target.getAttribute('data-role') || '';
+      if (!tid) return;
+      state.roomRoleFilterByTask[tid] = role;
+      render();
+      break;
+    }
+
     case 'rm2-clear-sel': {
       const tid = target.getAttribute('data-id');
       if (tid) { state.roomSelectedByTask[tid] = ''; render(); }
@@ -1829,16 +1853,48 @@ document.addEventListener('click', async (ev) => {
     case 'rm2-rough-assign': {
       const tid = target.getAttribute('data-id');
       const hid = target.getAttribute('data-hid') || '';
-      if (!tid) return;
+      const board = state.logisticsBoards?.[tid];
+      if (!tid || !board) return;
+      const searchQ = (state.roomSearchByTask?.[tid] || '').trim().toLowerCase();
+      const sexFilter = state.roomSexFilterByTask?.[tid] || '';
+      const deptFilter = state.roomDeptFilterByTask?.[tid] || '';
+      const roleFilter = state.roomRoleFilterByTask?.[tid] || '';
+      const hasFilter = Boolean(searchQ || sexFilter || deptFilter || roleFilter);
+      const assigned = new Set();
+      for (const rm of (board.rooms || [])) {
+        for (const sl of (rm.slots || [])) if (sl.type === 'guest') assigned.add(sl.guest_id);
+      }
+      let guestIds = [];
+      if (hasFilter) {
+        guestIds = (board.guests || [])
+          .filter((g) => g.attendance_status !== 'cancelled' && !assigned.has(g.guest_id))
+          .filter((g) => {
+            if (sexFilter && g.gender !== sexFilter) return false;
+            if (deptFilter && (g.dept || '') !== deptFilter) return false;
+            if (roleFilter === 'staff' && Number(g.is_staff || 0) !== 1) return false;
+            if (roleFilter === 'client' && Number(g.is_staff || 0) === 1) return false;
+            if (searchQ) {
+              const tail = String(g.id_card || '').trim().slice(-4);
+              const hay = `${g.name}${tail} ${g.dept || ''}`.toLowerCase();
+              if (!hay.includes(searchQ)) return false;
+            }
+            return true;
+          })
+          .map((g) => g.guest_id);
+        if (guestIds.length === 0) {
+          showToast('当前筛选范围内暂无待分房人员', 'alert');
+          return;
+        }
+      }
       try {
         const res = await callAppTool('app_logistics_room_action', {
           task_id: tid,
           action: 'rough_assign',
-          payload: { hotel_id: hid },
+          payload: { hotel_id: hid, ...(hasFilter ? { guest_ids: guestIds } : {}) },
         });
         const sc = res?.structuredContent;
         if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
-        showToast(`已按「男女分开 · 同部门优先」粗排 ${sc?.action_result?.placed || 0} 人`, 'check');
+        showToast(`已按「男女分开 · 部门/身份优先」粗排 ${sc?.action_result?.placed || 0} 人入当前酒店`, 'check');
         render();
       } catch (err) {
         showToast(err?.message || '自动粗排失败', 'alert');
@@ -1859,6 +1915,7 @@ document.addEventListener('click', async (ev) => {
           hotelId: '',
           confirmDelete: false,
           name: '',
+          nights: 1,
           types: [
             { id: '', name: '套房', cap: 1, count: 1, unit_price: 880 },
             { id: '', name: '大床房', cap: 1, count: 10, unit_price: 420 },
@@ -1866,20 +1923,21 @@ document.addEventListener('click', async (ev) => {
           ],
         };
       } else {
-        const cfg = Array.isArray(board.hotels_config) ? board.hotels_config : [];
+        const cfg = getEffectiveHotels(board);
         const h = cfg.find((x) => x.id === hid);
-        const hRooms = (board.rooms || []).filter((r) => (r.hotel_id ? r.hotel_id === hid : false));
+        const hRooms = (board.rooms || []).filter((r) => (r.hotel_id ? r.hotel_id === hid : (r.hotel_name || '主酒店') === h?.name));
         state.hotelConfigModal = {
           taskId: tid,
           mode: 'edit',
           hotelId: hid,
           confirmDelete: false,
-          name: h?.name || '酒店',
+          name: h?.name || '主酒店',
+          nights: Math.max(1, Number(h?.nights || 1)),
           types: (h?.roomTypes || []).map((t) => ({
             id: t.id,
             name: t.name,
             cap: t.cap,
-            count: hRooms.filter((r) => r.room_type_id === t.id).length || t.count || 1,
+            count: hRooms.filter((r) => (r.room_type_id ? r.room_type_id === t.id : r.room_type === t.name)).length || t.count || 1,
             unit_price: t.unit_price || 0,
           })),
         };
@@ -1924,7 +1982,7 @@ document.addEventListener('click', async (ev) => {
       const hm = state.hotelConfigModal;
       const board = state.logisticsBoards?.[tid];
       if (!tid || !hm || !board) return;
-      const nextCfg = (board.hotels_config || []).filter((h) => h.id !== hm.hotelId);
+      const nextCfg = getEffectiveHotels(board).filter((h) => h.id !== hm.hotelId);
       try {
         const res = await callAppTool('app_save_hotels_config', { task_id: tid, hotels_config: nextCfg, sync_rooms: true });
         if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
@@ -1945,7 +2003,8 @@ document.addEventListener('click', async (ev) => {
       if (!tid || !hm || !board) return;
       const hName = (hm.name || '').trim();
       if (!hName) { showToast('请输入酒店名称', 'alert'); return; }
-      const existingCfg = Array.isArray(board.hotels_config) ? JSON.parse(JSON.stringify(board.hotels_config)) : [];
+      const existingCfg = JSON.parse(JSON.stringify(getEffectiveHotels(board)));
+      const nightsVal = Math.max(1, Number(hm.nights || 1));
       let nextHotelId = hm.hotelId;
       if (hm.mode === 'add') {
         nextHotelId = `h_${Date.now()}`;
@@ -1953,7 +2012,7 @@ document.addEventListener('click', async (ev) => {
           id: nextHotelId,
           name: hName,
           billing_mode: 'checked_in',
-          nights: 1,
+          nights: nightsVal,
           discount: 1.0,
           roomTypes: hm.types.map((t, i) => ({
             id: `${nextHotelId}_rt_${i + 1}`,
@@ -1968,6 +2027,7 @@ document.addEventListener('click', async (ev) => {
         const tgt = existingCfg.find((h) => h.id === hm.hotelId);
         if (tgt) {
           tgt.name = hName;
+          tgt.nights = nightsVal;
           tgt.roomTypes = hm.types.map((t, i) => ({
             id: t.id || `${tgt.id}_rt_${Date.now()}_${i}`,
             name: (t.name || '标间').trim(),
@@ -1995,7 +2055,7 @@ document.addEventListener('click', async (ev) => {
       const tid = target.getAttribute('data-id');
       const hid = target.getAttribute('data-hid');
       const board = state.logisticsBoards?.[tid];
-      const h = (board?.hotels_config || []).find((x) => x.id === hid);
+      const h = getEffectiveHotels(board).find((x) => x.id === hid);
       if (!tid || !hid) return;
       state.roomFeeModal = {
         taskId: tid,
@@ -2019,7 +2079,7 @@ document.addEventListener('click', async (ev) => {
       const fm = state.roomFeeModal;
       const board = state.logisticsBoards?.[tid];
       if (!tid || !fm || !board) return;
-      const cfg = JSON.parse(JSON.stringify(board.hotels_config || []));
+      const cfg = JSON.parse(JSON.stringify(getEffectiveHotels(board)));
       const h = cfg.find((x) => x.id === fm.hotelId);
       if (h) {
         h.billing_mode = fm.billing_mode || 'checked_in';
@@ -3311,6 +3371,14 @@ window.addEventListener('focus', () => {
   document.addEventListener('click', (e) => {
     const t = e.target;
     if (!t || !t.closest) return;
+    if (t.hasAttribute && t.hasAttribute('data-rm2-backdrop-close')) {
+      const kind = t.getAttribute('data-rm2-backdrop-close');
+      if (kind === 'hotel') state.hotelConfigModal = null;
+      else if (kind === 'picker') state.roomPickerModal = null;
+      else if (kind === 'fee') state.roomFeeModal = null;
+      render();
+      return;
+    }
     if (t.closest('[data-action]') || t.closest('[data-stop-prop]') || t.closest('input,select')) return;
     const card = t.closest('[data-rm2-room-card]');
     if (card) {
@@ -3355,12 +3423,22 @@ window.addEventListener('focus', () => {
       state.hotelConfigModal.name = el.value;
       return;
     }
+    if (el.matches('input[data-hm-field="nights"]') && state.hotelConfigModal) {
+      state.hotelConfigModal.nights = Math.max(1, Number(el.value || 1));
+      return;
+    }
     if (el.matches('input[data-hm-idx]') && state.hotelConfigModal) {
       const idx = Number(el.getAttribute('data-hm-idx'));
       const tf = el.getAttribute('data-hm-tf');
       if (state.hotelConfigModal.types[idx]) {
         state.hotelConfigModal.types[idx][tf] = tf === 'name' ? el.value : Number(el.value || 0);
-        if (tf === 'cap' || tf === 'count') render();
+        if (tf === 'cap' || tf === 'count') {
+          const capEl = document.getElementById('rm2HmCapTotal');
+          if (capEl) {
+            const total = (state.hotelConfigModal.types || []).reduce((acc, t) => acc + (Number(t.cap) || 0) * (Number(t.count) || 0), 0);
+            capEl.textContent = String(total);
+          }
+        }
       }
       return;
     }
@@ -3374,6 +3452,14 @@ window.addEventListener('focus', () => {
   document.addEventListener('change', async (e) => {
     const el = e.target;
     if (!el || !el.matches) return;
+    if (el.matches('select[data-rm2-dept-id]')) {
+      const tid = el.getAttribute('data-rm2-dept-id');
+      if (tid) {
+        state.roomDeptFilterByTask[tid] = el.value || '';
+        render();
+      }
+      return;
+    }
     if (el.matches('select[data-att-guest]')) {
       const tid = el.getAttribute('data-id');
       const gid = el.getAttribute('data-att-guest');
@@ -3535,6 +3621,52 @@ window.addEventListener('focus', () => {
     if (!handle || state.sidebarCollapsed) return;
     const w = saveSidebarWidth(232);
     const el = document.querySelector('.sidebar');
+    if (el) el.style.width = `${w}px`;
+  });
+})();
+
+
+/* Rooms Pool Drag Resize */
+(() => {
+  let dragging = false;
+  let startX = 0;
+  let startW = 216;
+  let poolEl = null;
+
+  document.addEventListener('pointerdown', (e) => {
+    const handle = e.target?.closest?.('[data-rm2-pool-resize="1"]');
+    if (!handle) return;
+    poolEl = handle.closest('.rm2-pool');
+    if (!poolEl) return;
+    dragging = true;
+    startX = e.clientX;
+    startW = poolEl.getBoundingClientRect().width || state.roomPoolWidth || 216;
+    poolEl.classList.add('is-resizing');
+    e.preventDefault();
+  });
+
+  window.addEventListener('pointermove', (e) => {
+    if (!dragging || !poolEl) return;
+    const nextW = Math.max(164, Math.min(360, Math.round(startW + (e.clientX - startX))));
+    poolEl.style.width = `${nextW}px`;
+    state.roomPoolWidth = nextW;
+  });
+
+  window.addEventListener('pointerup', () => {
+    if (!dragging) return;
+    dragging = false;
+    if (poolEl) {
+      poolEl.classList.remove('is-resizing');
+      saveRoomPoolWidth(poolEl.getBoundingClientRect().width || state.roomPoolWidth);
+      poolEl = null;
+    }
+  });
+
+  document.addEventListener('dblclick', (e) => {
+    const handle = e.target?.closest?.('[data-rm2-pool-resize="1"]');
+    if (!handle) return;
+    const w = saveRoomPoolWidth(216);
+    const el = handle.closest('.rm2-pool');
     if (el) el.style.width = `${w}px`;
   });
 })();

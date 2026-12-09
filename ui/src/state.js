@@ -89,6 +89,9 @@ export const state = {
   roomSelectedByTask: {},
   roomSearchByTask: {},
   roomSexFilterByTask: {},
+  roomDeptFilterByTask: {},
+  roomRoleFilterByTask: {},
+  roomPoolWidth: loadRoomPoolWidth(),
   roomPickerModal: null,
   hotelConfigModal: null,
   roomFeeModal: null,
@@ -212,6 +215,26 @@ export function saveSidebarWidth(px) {
   state.sidebarWidth = w;
   try {
     localStorage.setItem('zywoo_sb_width_v1', String(w));
+  } catch {
+    // ignore
+  }
+  return w;
+}
+
+export function loadRoomPoolWidth() {
+  try {
+    const n = Number(localStorage.getItem('zywoo_rm2_pool_w_v1'));
+    if (Number.isFinite(n) && n >= 164 && n <= 360) return Math.round(n);
+  } catch {
+    // ignore
+  }
+  return 216;
+}
+export function saveRoomPoolWidth(px) {
+  const w = Math.max(164, Math.min(360, Math.round(Number(px) || 216)));
+  state.roomPoolWidth = w;
+  try {
+    localStorage.setItem('zywoo_rm2_pool_w_v1', String(w));
   } catch {
     // ignore
   }

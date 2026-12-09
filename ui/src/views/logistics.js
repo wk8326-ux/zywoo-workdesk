@@ -187,7 +187,14 @@ function renderDomainInputBar(project, activeTab) {
   `;
 }
 
-function getEffectiveHotels(board) {
+function renderRoleBadge(g) {
+  if (!g) return '';
+  return Number(g.is_staff || 0) === 1
+    ? '<span class="rm2-role-tag is-staff" title="工作人员">工</span>'
+    : '<span class="rm2-role-tag is-client" title="客户">客</span>';
+}
+
+export function getEffectiveHotels(board) {
   const cfg = Array.isArray(board.hotels_config) ? board.hotels_config : [];
   if (cfg.length > 0) return cfg;
   // Backward-compatible fallback if rooms exist before hotel_config was created
@@ -243,6 +250,8 @@ function renderRoomsV2(project, board, guestMap) {
   const selectedRoomId = state.roomSelectedByTask?.[project.id] || '';
   const searchQ = (state.roomSearchByTask?.[project.id] || '').trim().toLowerCase();
   const sexFilter = state.roomSexFilterByTask?.[project.id] || '';
+  const deptFilter = state.roomDeptFilterByTask?.[project.id] || '';
+  const roleFilter = state.roomRoleFilterByTask?.[project.id] || '';
 
   // Map guest_id -> current location across all rooms
   const locMap = {};
@@ -256,8 +265,13 @@ function renderRoomsV2(project, board, guestMap) {
 
   const activeGuests = guests.filter((g) => g.attendance_status !== 'cancelled');
   const unassignedAll = activeGuests.filter((g) => !locMap[g.guest_id]);
+  const poolDepts = Array.from(new Set(unassignedAll.map((g) => g.dept || '').filter(Boolean))).sort();
+  const hasPoolFilter = Boolean(sexFilter || deptFilter || roleFilter || searchQ);
   const unassignedFiltered = unassignedAll.filter((g) => {
     if (sexFilter && g.gender !== sexFilter) return false;
+    if (deptFilter && (g.dept || '') !== deptFilter) return false;
+    if (roleFilter === 'staff' && Number(g.is_staff || 0) !== 1) return false;
+    if (roleFilter === 'client' && Number(g.is_staff || 0) === 1) return false;
     if (searchQ) {
       const hay = `${g.name}${getIdLast4(g)} ${g.dept || ''}`.toLowerCase();
       if (!hay.includes(searchQ)) return false;
@@ -269,13 +283,14 @@ function renderRoomsV2(project, board, guestMap) {
     ? rooms.filter((r) => (r.hotel_id ? r.hotel_id === activeHotel.id : (r.hotel_name || '主酒店') === activeHotel.name))
     : [];
 
-  let stEmpty = 0, stPartial = 0, stFull = 0, stLocked = 0, stCheckedIn = 0, totalCap = 0, totalUsed = 0, realGuests = 0;
+  let stEmpty = 0, stPartial = 0, stFull = 0, stLocked = 0, stCheckedIn = 0, totalCap = 0, totalUsed = 0, realGuests = 0, totalPh = 0;
   for (const rm of hotelRooms) {
     const cap = Number(rm.capacity || 2) + Number(rm.extra_cap || 0);
     const sls = rm.slots || [];
     totalCap += cap;
     totalUsed += sls.length;
     realGuests += sls.filter((s) => s.type === 'guest').length;
+    totalPh += sls.filter((s) => s.type === 'placeholder').length;
     if (rm.checked_in) stCheckedIn += 1;
     const vs = getRoomVisualState(rm, guestMap);
     if (vs === 'empty') stEmpty += 1;
@@ -295,7 +310,7 @@ function renderRoomsV2(project, board, guestMap) {
           return `
             <button type="button" class="rm2-hotel-tab ${h.id === activeHotelId ? 'is-active' : ''}" data-action="rm2-select-hotel" data-id="${esc(project.id)}" data-hid="${esc(h.id)}">
               <span>${esc(h.name)}</span>
-              <span class="rm2-hotel-cap tabular">${hRms.length}间·${hCap}人</span>
+              <span class="rm2-hotel-cap tabular">${hRms.length}间·${hCap}人·${h.nights || 1}晚</span>
             </button>
           `;
         }).join('')}
@@ -313,7 +328,7 @@ function renderRoomsV2(project, board, guestMap) {
             <span><i class="rm2-sw sw-checkin"></i>已入住 ${stCheckedIn}</span>
           </div>
           <button type="button" class="btn-ghost-xs" data-action="rm2-clear-unlocked" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}">清空未锁排房</button>
-          <button type="button" class="btn-primary btn-xs" data-action="rm2-rough-assign" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}">自动粗排</button>
+          <button type="button" class="btn-primary btn-xs" data-action="rm2-rough-assign" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-tip="${hasPoolFilter ? `仅将左侧已筛选的 ${unassignedFiltered.length} 人粗排进「${esc(activeHotel.name)}」（不跨酒店重排）` : `按男女→部门→客户/工作人员优先将待分房人员粗排进「${esc(activeHotel.name)}」`}">${hasPoolFilter ? `粗排筛选 (${unassignedFiltered.length}人)` : '自动粗排'}</button>
         ` : ''}
         ${renderExportMenu(project, 'rooms')}
       </div>
@@ -353,8 +368,9 @@ function renderRoomsV2(project, board, guestMap) {
         ${poolCollapsed ? `<button type="button" class="btn-secondary btn-xs" data-action="rm2-toggle-pool" data-id="${esc(project.id)}">展开待分房 (${unassignedAll.length})</button>` : ''}
         <span><strong>${esc(activeHotel.name)}</strong></span>
         <span>共 <strong>${hotelRooms.length}</strong> 间</span>
-        <span>总容量 <strong>${totalCap}</strong> 人</span>
-        <span>已入住 <strong>${realGuests}</strong> 人</span>
+        <span>总容量 <strong>${totalCap}</strong> 床</span>
+        <span>已分房 <strong>${realGuests}</strong> 人</span>
+        ${totalPh > 0 ? `<span>占位 <strong>${totalPh}</strong> 床</span>` : ''}
         <span>空床 <strong>${Math.max(0, totalCap - totalUsed)}</strong></span>
         <span>核验入住 <strong>${stCheckedIn}/${hotelRooms.length}</strong> 间</span>
       </div>
@@ -375,7 +391,7 @@ function renderRoomsV2(project, board, guestMap) {
         return `${g.name}${getIdLast4(g)} ${g.dept || ''} ${g.gender || ''}`.toLowerCase().includes(pq);
       }).sort((a, b) => (locMap[a.guest_id] ? 1 : 0) - (locMap[b.guest_id] ? 1 : 0) || (a.dept || '').localeCompare(b.dept || '', 'zh-CN'));
       modalsHtml += `
-        <div class="rm2-modal-backdrop" data-action="rm2-close-picker">
+        <div class="rm2-modal-backdrop" data-rm2-backdrop-close="picker">
           <div class="rm2-modal rm2-modal-sm" data-stop-prop="1">
             <div class="rm2-modal-head">
               <span>调入人员至 ${esc(pRoom.room_no || pRoom.room_id)}</span>
@@ -391,7 +407,7 @@ function renderRoomsV2(project, board, guestMap) {
                 const locTxt = isHere ? '已在本房' : loc ? `调离 ${loc.hotelName} ${loc.roomNo}` : '待分房';
                 return `
                   <button type="button" class="rm2-picker-item" data-action="rm2-pick-guest" data-id="${esc(project.id)}" data-rid="${esc(pRoom.room_id)}" data-gid="${esc(g.guest_id)}" ${isHere ? 'disabled' : ''}>
-                    <span class="rm2-name-row"><i class="rm2-sex-dot ${dotCls}"></i><span class="tabular">${esc(disp)}</span><span class="meta-caption">${esc(g.dept || '')}</span></span>
+                    <span class="rm2-name-row"><i class="rm2-sex-dot ${dotCls}"></i>${renderRoleBadge(g)}<span class="tabular">${esc(disp)}</span><span class="meta-caption">${esc(g.dept || '')}</span></span>
                     <span class="rm2-picker-loc ${loc && !isHere ? 'is-move' : ''}">${esc(locTxt)}</span>
                   </button>
                 `;
@@ -407,15 +423,21 @@ function renderRoomsV2(project, board, guestMap) {
     const hm = state.hotelConfigModal;
     const totalCapEst = (hm.types || []).reduce((s, t) => s + (Number(t.cap) || 0) * (Number(t.count) || 0), 0);
     modalsHtml += `
-      <div class="rm2-modal-backdrop" data-action="rm2-close-hotel-modal">
+      <div class="rm2-modal-backdrop" data-rm2-backdrop-close="hotel">
         <div class="rm2-modal" data-stop-prop="1">
           <div class="rm2-modal-head">
             <span>${hm.mode === 'add' ? '添加酒店与房型配额' : '酒店与房型设置'}</span>
             <button type="button" class="btn-ghost-xs" data-action="rm2-close-hotel-modal">关闭</button>
           </div>
-          <div class="rm2-field">
-            <label class="meta-caption">酒店名称</label>
-            <input type="text" class="rm2-input" data-hm-field="name" value="${esc(hm.name || '')}" placeholder="例如：四季酒店" />
+          <div class="rm2-field-row">
+            <div class="rm2-field" style="flex:1;">
+              <label class="meta-caption">酒店名称</label>
+              <input type="text" class="rm2-input" data-hm-field="name" value="${esc(hm.name || '')}" placeholder="例如：四季酒店" />
+            </div>
+            <div class="rm2-field" style="width:96px;">
+              <label class="meta-caption">入住晚数</label>
+              <input type="number" min="1" max="30" class="rm2-input tabular" data-hm-field="nights" value="${Number(hm.nights || 1)}" />
+            </div>
           </div>
           <div class="rm2-field">
             <div style="display:flex;justify-content:space-between;align-items:center;">
@@ -444,7 +466,7 @@ function renderRoomsV2(project, board, guestMap) {
                   ? `<button type="button" class="btn-ghost-danger btn-xs" data-action="rm2-hm-confirm-del" data-id="${esc(project.id)}">确认删除此酒店？</button>`
                   : `<button type="button" class="btn-ghost-danger btn-xs" data-action="rm2-hm-arm-del">删除酒店</button>`
               ) : ''}
-              <span class="meta-caption tabular">可住 <strong>${totalCapEst}</strong> 人</span>
+              <span class="meta-caption tabular">可住 <strong id="rm2HmCapTotal">${totalCapEst}</strong> 人</span>
             </div>
             <div style="display:flex;gap:6px;">
               <button type="button" class="btn-secondary btn-xs" data-action="rm2-close-hotel-modal">取消</button>
@@ -476,7 +498,7 @@ function renderRoomsV2(project, board, guestMap) {
     });
 
     modalsHtml += `
-      <div class="rm2-modal-backdrop" data-action="rm2-close-fee-modal">
+      <div class="rm2-modal-backdrop" data-rm2-backdrop-close="fee">
         <div class="rm2-modal" data-stop-prop="1">
           <div class="rm2-modal-head">
             <span>房费核算 · ${esc(feeHotel.name)}</span>
@@ -517,7 +539,7 @@ function renderRoomsV2(project, board, guestMap) {
             </tbody>
           </table>
           <div class="rm2-modal-foot">
-            <span class="tabular" style="font-size:13px;">预计总房费：<strong style="font-size:15px;">¥${grandTotal.toFixed(0)}</strong>（${nights}晚 × ${(discount * 10).toFixed(1)}折）</span>
+            <span class="tabular" style="font-size:13px;">预计总房费：<strong style="font-size:15px;">¥${grandTotal.toFixed(0)}</strong>（按房间计费 · ${nights}晚 × ${(discount * 10).toFixed(1)}折）</span>
             <div style="display:flex;gap:6px;">
               <button type="button" class="btn-secondary btn-xs" data-action="rm2-close-fee-modal">关闭</button>
               <button type="button" class="btn-primary btn-xs" data-action="rm2-save-fee-settings" data-id="${esc(project.id)}">保存核算口径</button>
@@ -533,16 +555,27 @@ function renderRoomsV2(project, board, guestMap) {
     ${renderLinkageBanner(project, board.cancelled_occupied)}
     <div class="rm2-split ${poolCollapsed ? 'is-pool-collapsed' : ''}">
       ${poolCollapsed ? '' : `
-        <aside class="rm2-pool">
+        <aside class="rm2-pool" style="width:${state.roomPoolWidth || 216}px">
           <div class="rm2-pool-head">
-            <span>待分房 <strong class="tabular">${unassignedAll.length}</strong></span>
+            <span>待分房 <strong class="tabular">${hasPoolFilter ? `${unassignedFiltered.length}/${unassignedAll.length}` : unassignedAll.length}</strong></span>
             <button type="button" class="btn-ghost-xs" data-action="rm2-toggle-pool" data-id="${esc(project.id)}">收起列表</button>
           </div>
           <input type="text" class="rm2-input" data-rm2-search-id="${esc(project.id)}" value="${esc(state.roomSearchByTask?.[project.id] || '')}" placeholder="搜姓名 / 部门 / 尾号…" />
-          <div class="rm2-sex-pills">
-            <button type="button" class="lg-pill ${sexFilter === '' ? 'is-active' : ''}" data-action="rm2-sex-filter" data-id="${esc(project.id)}" data-sex="">全部</button>
-            <button type="button" class="lg-pill ${sexFilter === '男' ? 'is-active' : ''}" data-action="rm2-sex-filter" data-id="${esc(project.id)}" data-sex="男">男</button>
-            <button type="button" class="lg-pill ${sexFilter === '女' ? 'is-active' : ''}" data-action="rm2-sex-filter" data-id="${esc(project.id)}" data-sex="女">女</button>
+          <select class="lg-select rm2-dept-select" data-rm2-dept-id="${esc(project.id)}">
+            <option value="">全部部门 (${unassignedAll.length})</option>
+            ${poolDepts.map((d) => `<option value="${esc(d)}" ${deptFilter === d ? 'selected' : ''}>${esc(d)}</option>`).join('')}
+          </select>
+          <div class="rm2-filter-row">
+            <div class="rm2-sex-pills">
+              <button type="button" class="lg-pill ${sexFilter === '' ? 'is-active' : ''}" data-action="rm2-sex-filter" data-id="${esc(project.id)}" data-sex="">全部</button>
+              <button type="button" class="lg-pill ${sexFilter === '男' ? 'is-active' : ''}" data-action="rm2-sex-filter" data-id="${esc(project.id)}" data-sex="男">男</button>
+              <button type="button" class="lg-pill ${sexFilter === '女' ? 'is-active' : ''}" data-action="rm2-sex-filter" data-id="${esc(project.id)}" data-sex="女">女</button>
+            </div>
+            <div class="rm2-sex-pills">
+              <button type="button" class="lg-pill ${roleFilter === '' ? 'is-active' : ''}" data-action="rm2-role-filter" data-id="${esc(project.id)}" data-role="">全员</button>
+              <button type="button" class="lg-pill ${roleFilter === 'client' ? 'is-active' : ''}" data-action="rm2-role-filter" data-id="${esc(project.id)}" data-role="client">客</button>
+              <button type="button" class="lg-pill ${roleFilter === 'staff' ? 'is-active' : ''}" data-action="rm2-role-filter" data-id="${esc(project.id)}" data-role="staff">工</button>
+            </div>
           </div>
           <div class="rm2-pool-list" data-rm2-pool-drop="${esc(project.id)}">
             ${unassignedFiltered.length ? unassignedFiltered.map((g) => {
@@ -553,14 +586,16 @@ function renderRoomsV2(project, board, guestMap) {
                 <div class="rm2-guest-chip ${sexCls}" draggable="true" data-rm2-drag-guest="${esc(g.guest_id)}" data-task-id="${esc(project.id)}">
                   <div class="rm2-name-row">
                     <i class="rm2-sex-dot ${dotCls}"></i>
-                    <span class="tabular">${esc(disp)}</span>
+                    ${renderRoleBadge(g)}
+                    <span class="rm2-name-txt tabular">${esc(disp)}</span>
                     ${g.attendance_status === 'delayed' ? '<span class="rm2-late-tag">晚到</span>' : ''}
                   </div>
                   <div class="rm2-guest-dept">${esc(g.dept || '')}</div>
                 </div>
               `;
-            }).join('') : `<div class="meta-caption" style="text-align:center;padding:16px 4px;">已全部入房<br/>可点「收起列表」腾出画布</div>`}
+            }).join('') : `<div class="meta-caption" style="text-align:center;padding:16px 4px;">${hasPoolFilter ? '当前筛选无待分房人员' : '已全部入房<br/>可点「收起列表」腾出画布'}</div>`}
           </div>
+          <div class="rm2-pool-resize" data-rm2-pool-resize="1" title="拖拽调整待分房区宽度（双击恢复默认）"></div>
         </aside>
       `}
 
@@ -569,13 +604,14 @@ function renderRoomsV2(project, board, guestMap) {
         ${sortedTypes.map((rt) => {
           const rtRooms = hotelRooms.filter((r) => (r.room_type_id ? r.room_type_id === rt.id : r.room_type === rt.name));
           const rtCap = rtRooms.reduce((s, r) => s + Number(r.capacity || 2) + Number(r.extra_cap || 0), 0);
-          const rtUsed = rtRooms.reduce((s, r) => s + (r.slots || []).length, 0);
+          const rtGuests = rtRooms.reduce((s, r) => s + (r.slots || []).filter((sl) => sl.type === 'guest').length, 0);
+          const rtPh = rtRooms.reduce((s, r) => s + (r.slots || []).filter((sl) => sl.type === 'placeholder').length, 0);
           return `
             <div class="rm2-band">
               <div class="rm2-band-head">
                 <div class="rm2-band-title">
                   <span>${esc(rt.name)}</span>
-                  <span class="meta-caption tabular">${rt.cap}人/间 · ${rtRooms.length}间 · 已占 ${rtUsed}/${rtCap}${Number(rt.unit_price || 0) > 0 ? ` · ¥${rt.unit_price}/晚` : ''}</span>
+                  <span class="meta-caption tabular">${rt.cap}人/间 · ${rtRooms.length}间 · 已住 ${rtGuests}人/${rtCap}床${rtPh > 0 ? ` · 占位 ${rtPh}` : ''}${Number(rt.unit_price || 0) > 0 ? ` · ¥${rt.unit_price}/晚` : ''}</span>
                 </div>
                 <button type="button" class="btn-ghost-xs" data-action="rm2-add-one-room" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-hname="${esc(activeHotel.name)}" data-rtid="${esc(rt.id)}" data-rtname="${esc(rt.name)}" data-cap="${rt.cap}" data-price="${rt.unit_price || 0}">+ 新增房间</button>
               </div>
@@ -619,7 +655,7 @@ function renderRoomsV2(project, board, guestMap) {
                           const disp = formatGuestDisplay(g, dupSet);
                           return `
                             <div class="rm2-slot-guest ${sexCls}" draggable="true" data-rm2-drag-guest="${esc(sl.guest_id)}" data-task-id="${esc(project.id)}">
-                              <span class="rm2-slot-txt"><i class="rm2-sex-dot ${dotCls}"></i><span class="tabular">${esc(disp)}</span></span>
+                              <span class="rm2-slot-txt"><i class="rm2-sex-dot ${dotCls}"></i>${renderRoleBadge(g)}<span class="tabular">${esc(disp)}</span></span>
                               <button type="button" class="rm2-slot-x" data-action="rm2-rm-slot" data-id="${esc(project.id)}" data-rid="${esc(rm.room_id)}" data-idx="${idx}">×</button>
                             </div>
                           `;

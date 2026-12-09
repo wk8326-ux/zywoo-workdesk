@@ -370,5 +370,79 @@ class LogisticsEngineTests(unittest.TestCase):
         self.assertEqual(r3["cleaned"], 1)
         self.assertEqual(r3["dirty"], 0)
 
+    def test_v114_rooms_legacy_delete_and_role_aware_rough_assign(self) -> None:
+        master4 = self.ws / "黑河分房_v114.xlsx"
+        _write_minimal_xlsx(
+            master4,
+            [
+                ["姓名", "部门", "性别", "身份"],
+                ["男客1", "一部", "男", "客户"],
+                ["男客2", "一部", "男", "客户"],
+                ["男客3", "一部", "男", "客户"],
+                ["男工1", "一部", "男", "工作人员"],
+                ["男客4", "二部", "男", "客户"],
+                ["男客5", "三部", "男", "客户"],
+                ["女客1", "一部", "女", "客户"],
+                ["女工1", "二部", "女", "工作人员"],
+                ["女客2", "三部", "女", "客户"],
+            ],
+        )
+        t4 = self.storage.create_task(title="黑河分房v114", workspace_dir=str(self.ws))
+        tid4 = t4["id"]
+        self.storage.update_task_meta(tid4, master_file=str(master4))
+        self.storage.sync_logistics_guests(tid4)
+
+        # 1. Legacy room with empty hotel_id ("主酒店") MUST be deletable via save_hotels_config([])
+        self.storage.upsert_logistics_items(
+            tid4,
+            "rooms",
+            [{"room_id": "legacy_rm_1", "hotel_name": "主酒店", "room_type": "标间", "capacity": 2, "slots": [{"type": "guest", "guest_id": "一部::男客1"}]}],
+            actor="agent",
+        )
+        del_res = self.storage.save_logistics_hotels_config(tid4, [], sync_rooms=True)
+        self.assertEqual(del_res["returned_guests"], 1)
+        self.assertEqual(len(self.storage.get_logistics_board(tid4)["rooms"]), 0)
+
+        # 2. Configure Hotel 1 (6 twin rooms, 2 nights) & Hotel 2 (2 twin rooms, 1 night)
+        self.storage.save_logistics_hotels_config(
+            tid4,
+            [
+                {"id": "h1", "name": "四季酒店", "nights": 2, "roomTypes": [{"id": "h1_twin", "name": "标间", "cap": 2, "count": 6, "unit_price": 400, "order": 1}]},
+                {"id": "h2", "name": "维也纳", "nights": 1, "roomTypes": [{"id": "h2_twin", "name": "标间", "cap": 2, "count": 2, "unit_price": 300, "order": 1}]},
+            ],
+        )
+
+        # 3. Scoped rough_assign: only 一部 (4 males + 1 female) into h1 -> h2 untouched, 二部/三部 still unassigned
+        b_pre = self.storage.get_logistics_board(tid4)
+        dept1_gids = [g["guest_id"] for g in b_pre["guests"] if g["dept"] == "一部"]
+        ra1 = self.storage.logistics_room_action(tid4, "rough_assign", {"hotel_id": "h1", "guest_ids": dept1_gids})
+        self.assertEqual(ra1["placed"], 5)
+
+        b_mid = self.storage.get_logistics_board(tid4)
+        h1_rooms = [r for r in b_mid["rooms"] if r["hotel_id"] == "h1"]
+        h2_rooms = [r for r in b_mid["rooms"] if r["hotel_id"] == "h2"]
+        self.assertTrue(all(len(r["slots"]) == 0 for r in h2_rooms))
+
+        # Check 一部 males: 男客1+男客2 in 1 room, 男客3+男工1 (same dept leftover mix) in 1 room!
+        male_pairs = [
+            sorted(sl["guest_id"] for sl in r["slots"])
+            for r in h1_rooms
+            if len(r["slots"]) == 2
+        ]
+        self.assertEqual(len(male_pairs), 2)
+        self.assertIn(["一部::男客1", "一部::男客2"], male_pairs)
+        self.assertIn(["一部::男客3", "一部::男工1"], male_pairs)
+
+        # 4. Rough assign remaining 二部 & 三部 into h1 -> top up 女客1's 1-person room + pair 男客4+男客5!
+        ra2 = self.storage.logistics_room_action(tid4, "rough_assign", {"hotel_id": "h1"})
+        self.assertEqual(ra2["placed"], 4)
+        b_end = self.storage.get_logistics_board(tid4)
+        h1_occ = [r for r in b_end["rooms"] if r["hotel_id"] == "h1" and len(r["slots"]) > 0]
+        # Total 6 males (3 full rooms) + 3 females (1 full room + 1 single room) = 4 full rooms + 1 single room
+        single_rooms = [r for r in h1_occ if len(r["slots"]) == 1]
+        full_rooms = [r for r in h1_occ if len(r["slots"]) == 2]
+        self.assertEqual(len(full_rooms), 4)
+        self.assertEqual(len(single_rooms), 1)
+
 if __name__ == "__main__":
     unittest.main()
