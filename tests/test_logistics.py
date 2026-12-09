@@ -294,5 +294,81 @@ class LogisticsEngineTests(unittest.TestCase):
         self.assertTrue(Path(exp_trips["exported_paths"][0]).exists())
 
 
+    def test_v114_chinese_regex_idempotent_sync_and_agent_clean_reset(self) -> None:
+        master3 = self.ws / "黑河总表_v114.xlsx"
+        rows = [
+            ["姓名", "部门", "性别", "手机号", "去程时间", "去程航班号", "返程时间", "返程航班号", "备注"],
+            ["富大鹏", "公益一部三局", "男", "13900000001", "2026-12-25", "南航CZ8949大兴17:35-20:35", "", "", ""],
+            ["周铭", "公益一部二局", "男", "13900000002", "2026-12-24", "首都T3—太平T2国航CA1643 / MU5613", "", "", ""],
+            ["张涛静", "公益二部一局", "女", "13900000003", "2026-12-24", "G213 / V5156 高铁联程", "", "", ""],
+            ["周琦", "公益一部三局", "女", "13900000004", "2026-12-24", "", "", "", ""],
+            ["周诗雅", "公益一部三局", "女", "13900000005", "12-24", "自费", "", "", ""],
+            ["于晓丽", "公益一部二局", "女", "13900000006", "2026-12-24", "统一安排", "", "", ""],
+            ["王五", "公益三部", "男", "13900000007", "24号先到哈尔滨找亲戚再拼车过来", "待定", "", "", ""],
+        ]
+        _write_minimal_xlsx(master3, rows)
+
+        t3 = self.storage.create_task(title="黑河活动v114", workspace_dir=str(self.ws))
+        tid3 = t3["id"]
+        self.storage.update_task_meta(tid3, master_file=str(master3))
+        self.storage.sync_logistics_guests(tid3)
+
+        # 1st sync: 3 Chinese-adjacent/multi-leg clean, 3 pending_ticket, 1 dirty
+        r1 = self.storage.sync_logistics_trips_from_master(
+            tid3,
+            column_map={"arr_time_col": "E", "arr_no_col": "F", "dep_time_col": "G", "dep_no_col": "H", "remark_col": "I"},
+        )
+        self.assertEqual(r1["cleaned"], 3)
+        self.assertEqual(r1["pending_ticket"], 3)
+        self.assertEqual(r1["dirty"], 1)
+        self.assertEqual(r1["unchanged"], 0)
+
+        b1 = self.storage.get_logistics_board(tid3)
+        self.assertEqual(b1["dirty_trips_count"], 1)
+        self.assertEqual(b1["dirty_arrival_count"], 1)
+        self.assertEqual(b1["dirty_departure_count"], 0)
+        self.assertEqual(b1["completeness"]["l1_pct"], 100)
+        self.assertGreater(b1["completeness"]["l2_pct"], 0)
+
+        tr_map = {t["guest_id"]: t for t in b1["trips"] if t["direction"] == "arrival"}
+        self.assertEqual(tr_map["公益一部三局::富大鹏"]["transport_no"], "CZ8949")
+        self.assertEqual(tr_map["公益一部三局::富大鹏"]["trip_time"], "17:35")
+        self.assertEqual(tr_map["公益一部二局::周铭"]["transport_no"], "CA1643 / MU5613")
+        self.assertEqual(tr_map["公益二部一局::张涛静"]["transport_no"], "G213 / V5156")
+        self.assertEqual(tr_map["公益一部三局::周琦"]["parse_status"], "pending_ticket")
+        self.assertEqual(tr_map["公益一部三局::周诗雅"]["parse_status"], "pending_ticket")
+        self.assertEqual(tr_map["公益一部二局::于晓丽"]["parse_status"], "pending_ticket")
+        self.assertEqual(tr_map["公益三部::王五"]["parse_status"], "dirty")
+
+        # 2nd sync on unchanged Excel: 100% idempotent (7 unchanged, 0 reprocessed)
+        r2 = self.storage.sync_logistics_trips_from_master(tid3)
+        self.assertEqual(r2["unchanged"], 7)
+        self.assertEqual(r2["cleaned"], 0)
+        self.assertEqual(r2["dirty"], 0)
+
+        # AGY cleans the 1 dirty row via upsert_items -> parse_status MUST reset to 'clean'
+        self.storage.upsert_logistics_items(
+            tid3,
+            "trips",
+            [{
+                "guest_id": "公益三部::王五",
+                "direction": "arrival",
+                "trip_date": "2026-12-24",
+                "transport_no": "拼车",
+                "route": "哈尔滨-黑河",
+            }],
+            actor="agent",
+        )
+        b2 = self.storage.get_logistics_board(tid3)
+        self.assertEqual(b2["dirty_trips_count"], 0)
+
+        # Incremental update: edit only 周琦 in Excel -> only 1 row re-runs, 6 skipped
+        rows[4][5] = "国航CA1635 09:30"
+        _write_minimal_xlsx(master3, rows)
+        r3 = self.storage.sync_logistics_trips_from_master(tid3)
+        self.assertEqual(r3["unchanged"], 6)
+        self.assertEqual(r3["cleaned"], 1)
+        self.assertEqual(r3["dirty"], 0)
+
 if __name__ == "__main__":
     unittest.main()

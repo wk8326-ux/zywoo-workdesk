@@ -132,7 +132,7 @@ export function renderSidebar() {
 
   return `
     ${state.mobileNavOpen ? `<div class="sb-mobile-backdrop" data-action="close-mobile-nav"></div>` : ''}
-    <aside class="sidebar ${collapsed ? 'is-collapsed' : ''} ${state.mobileNavOpen ? 'mobile-open' : ''}">
+    <aside class="sidebar ${collapsed ? 'is-collapsed' : ''} ${state.mobileNavOpen ? 'mobile-open' : ''}"${!collapsed && state.sidebarWidth ? ` style="width:${state.sidebarWidth}px"` : ''}>
       <div class="sb-header">
         <div class="sb-brand" data-tip="zywoo工作节点">
           <span class="brand-dot">${icon('nodeLogo')}</span>
@@ -336,6 +336,7 @@ export function renderSidebar() {
           ${icon('settings')}
         </button>
       </div>
+      <div class="sb-resize-handle" data-sb-resize="1" title="拖拽调整侧边栏宽度（双击恢复默认）"></div>
     </aside>
 
     <header class="mobile-topbar">

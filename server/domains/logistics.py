@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -68,13 +69,14 @@ def _normalize_trip_fields(item: dict[str, Any]) -> tuple[str, str, str, str, st
 
 
 _FLIGHT_OR_TRAIN_RE = re.compile(
-    r"\b((?:[A-Z]{2}|[A-Z]\d|\d[A-Z])\d{3,4}|[GDZTKC]\d{1,4})\b",
+    r"(?<![A-Za-z0-9])((?:[A-Z]{2}|[A-Z]\d|\d[A-Z])\d{3,4}|[GDZKC]\d{1,4}|[TV]\d{2,4})(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 _DATE_YMD_RE = re.compile(r"(\d{4})[\-/.年](\d{1,2})[\-/.月](\d{1,2})日?")
 _DATE_MD_RE = re.compile(r"(?<!\d)(\d{1,2})[月\-/.](\d{1,2})日?(?!\d)")
 _TIME_HM_RE = re.compile(r"(?<!\d)([01]?\d|2[0-3])[:：点]([0-5]\d)(?!\d)")
-_ROUTE_RE = re.compile(r"([\u4e00-\u9fff]{2,6})\s*(?:[-—–→到至飞往]+)\s*([\u4e00-\u9fff]{2,6})")
+_ROUTE_RE = re.compile(r"([\u4e00-\u9fff]{2,6}(?:T\d)?)\s*(?:[-—–→到至飞往]+)\s*([\u4e00-\u9fff]{2,6}(?:T\d)?)")
+_PENDING_TICKET_WORDS = ("统一安排", "待定", "未定", "自费", "暂定", "未出票", "待出票", "出发", "返程", "到达")
 
 
 def _col_letter_to_idx(letter: str) -> int | None:
@@ -87,8 +89,20 @@ def _col_letter_to_idx(letter: str) -> int | None:
     return idx - 1
 
 
+def _hash_raw_trip(t_raw: str, n_raw: str, rk_raw: str) -> str:
+    payload = f"{str(t_raw or '').strip()}||{str(n_raw or '').strip()}||{str(rk_raw or '').strip()}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
 def _parse_raw_trip_cell(time_raw: str, no_raw: str, remark_raw: str = "") -> dict[str, str]:
-    """Deterministic Python regex pre-cleaner for messy Excel flight/train cells."""
+    """Deterministic Python regex pre-cleaner for messy Excel flight/train cells.
+
+    Returns parse_status in:
+      - 'empty': no input
+      - 'clean': extracted flight/train number(s) cleanly (supports Chinese-adjacent & multi-leg)
+      - 'pending_ticket': only date / short note like '统一安排' / '自费' / '待定' (no need to burn AGY tokens)
+      - 'dirty': substantial unstructured travel text without a recognizable flight/train number (send to AGY)
+    """
     t_str = str(time_raw or "").strip()
     n_str = str(no_raw or "").strip()
     r_str = str(remark_raw or "").strip()
@@ -96,10 +110,14 @@ def _parse_raw_trip_cell(time_raw: str, no_raw: str, remark_raw: str = "") -> di
     if not combined:
         return {"trip_date": "", "transport_no": "", "trip_time": "", "route": "", "remark": r_str, "raw_text": "", "parse_status": "empty"}
 
-    transport_no = ""
-    m_no = _FLIGHT_OR_TRAIN_RE.search(n_str) or _FLIGHT_OR_TRAIN_RE.search(t_str)
-    if m_no:
-        transport_no = m_no.group(1).upper()
+    # Extract all flight/train numbers in order (deduplicated, supports multi-leg like CA1643 / MU5613)
+    found_nos: list[str] = []
+    for src in (n_str, t_str):
+        for m in _FLIGHT_OR_TRAIN_RE.finditer(src):
+            code = m.group(1).upper()
+            if code not in found_nos:
+                found_nos.append(code)
+    transport_no = " / ".join(found_nos)
 
     trip_date = ""
     m_ymd = _DATE_YMD_RE.search(combined)
@@ -112,18 +130,27 @@ def _parse_raw_trip_cell(time_raw: str, no_raw: str, remark_raw: str = "") -> di
             if 1 <= mm <= 12 and 1 <= dd <= 31:
                 trip_date = f"{mm:02d}-{dd:02d}"
 
-    trip_time = ""
-    m_hm = _TIME_HM_RE.search(combined)
-    if m_hm:
-        trip_time = f"{int(m_hm.group(1)):02d}:{int(m_hm.group(2)):02d}"
+    times = [f"{int(m.group(1)):02d}:{int(m.group(2)):02d}" for m in _TIME_HM_RE.finditer(combined)]
+    trip_time = times[0] if times else ""
 
     route = ""
     m_rt = _ROUTE_RE.search(combined)
     if m_rt:
         route = f"{m_rt.group(1)}-{m_rt.group(2)}"
 
-    parse_status = "clean" if transport_no else "dirty"
-    remark = r_str if r_str else (combined if parse_status == "dirty" else "")
+    if transport_no:
+        parse_status = "clean"
+    else:
+        # Strip recognized date & common pending-ticket phrases to see if real unstructured content remains
+        leftover = _DATE_YMD_RE.sub("", combined)
+        leftover = _DATE_MD_RE.sub("", leftover)
+        leftover = _TIME_HM_RE.sub("", leftover)
+        for w in _PENDING_TICKET_WORDS:
+            leftover = leftover.replace(w, "")
+        leftover = re.sub(r"[\s\-/.:,，。、；;()（）]+", "", leftover)
+        parse_status = "pending_ticket" if len(leftover) <= 4 else "dirty"
+
+    remark = r_str if r_str else (combined if parse_status != "clean" else ("" if len(combined) <= 24 else combined))
     return {
         "trip_date": trip_date,
         "transport_no": transport_no,
@@ -366,6 +393,7 @@ class LogisticsStore:
             ("remark", "TEXT DEFAULT ''"),
             ("raw_text", "TEXT DEFAULT ''"),
             ("parse_status", "TEXT DEFAULT 'clean'"),
+            ("raw_hash", "TEXT DEFAULT ''"),
         ):
             if col_name not in trip_cols:
                 conn.execute(f"ALTER TABLE trips ADD COLUMN {col_name} {col_def}")
@@ -641,10 +669,10 @@ class LogisticsStore:
                         """
                         INSERT INTO trips(
                             trip_id, guest_id, direction, transport_no, terminal, eta,
-                            trip_date, trip_time, route, remark,
+                            trip_date, trip_time, route, remark, parse_status,
                             status, review_state, source_note, updated_at
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'clean', ?, ?, ?, ?)
                         ON CONFLICT(trip_id) DO UPDATE SET
                             transport_no=COALESCE(NULLIF(excluded.transport_no,''), trips.transport_no),
                             terminal=COALESCE(NULLIF(excluded.terminal,''), trips.terminal),
@@ -653,6 +681,7 @@ class LogisticsStore:
                             trip_time=COALESCE(NULLIF(excluded.trip_time,''), trips.trip_time),
                             route=COALESCE(NULLIF(excluded.route,''), trips.route),
                             remark=COALESCE(NULLIF(excluded.remark,''), trips.remark),
+                            parse_status='clean',
                             status=excluded.status,
                             review_state=excluded.review_state,
                             source_note=excluded.source_note,
@@ -1122,7 +1151,9 @@ class LogisticsStore:
 
         now = _now_iso()
         cleaned = 0
+        pending_ticket = 0
         dirty = 0
+        unchanged = 0
         skipped_locked = 0
 
         with self._connect(task_id) as conn:
@@ -1156,22 +1187,26 @@ class LogisticsStore:
                     n_raw = str(r.get(n_h, "")).strip() if n_h else ""
                     if not t_raw and not n_raw:
                         continue
-                    parsed = _parse_raw_trip_cell(t_raw, n_raw, rk_raw)
-                    if parsed["parse_status"] == "empty":
-                        continue
                     trp_id = f"trp_{direction[:3]}_{gid}"
-                    cur = conn.execute("SELECT review_state FROM trips WHERE trip_id = ?", (trp_id,)).fetchone()
+                    new_hash = _hash_raw_trip(t_raw, n_raw, rk_raw)
+                    cur = conn.execute("SELECT review_state, raw_hash FROM trips WHERE trip_id = ?", (trp_id,)).fetchone()
+                    if cur and cur["raw_hash"] and cur["raw_hash"] == new_hash:
+                        unchanged += 1
+                        continue
                     if cur and cur["review_state"] == "human_edited":
                         skipped_locked += 1
+                        continue
+                    parsed = _parse_raw_trip_cell(t_raw, n_raw, rk_raw)
+                    if parsed["parse_status"] == "empty":
                         continue
                     eta = f"{parsed['trip_date']} {parsed['trip_time']}".strip()
                     conn.execute(
                         """
                         INSERT INTO trips(
                             trip_id, guest_id, direction, transport_no, terminal, eta,
-                            trip_date, trip_time, route, remark, raw_text, parse_status,
+                            trip_date, trip_time, route, remark, raw_text, parse_status, raw_hash,
                             status, review_state, source_note, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ontime', 'confirmed', '原表规则预清洗', ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ontime', 'confirmed', '原表规则预清洗', ?)
                         ON CONFLICT(trip_id) DO UPDATE SET
                             transport_no=excluded.transport_no,
                             terminal=excluded.terminal,
@@ -1182,22 +1217,27 @@ class LogisticsStore:
                             remark=excluded.remark,
                             raw_text=excluded.raw_text,
                             parse_status=excluded.parse_status,
+                            raw_hash=excluded.raw_hash,
                             updated_at=excluded.updated_at
                         """,
                         (
                             trp_id, gid, direction, parsed["transport_no"], parsed["route"], eta,
                             parsed["trip_date"], parsed["trip_time"], parsed["route"], parsed["remark"],
-                            parsed["raw_text"], parsed["parse_status"], now,
+                            parsed["raw_text"], parsed["parse_status"], new_hash, now,
                         ),
                     )
                     if parsed["parse_status"] == "clean":
                         cleaned += 1
+                    elif parsed["parse_status"] == "pending_ticket":
+                        pending_ticket += 1
                     else:
                         dirty += 1
 
         return {
             "cleaned": cleaned,
+            "pending_ticket": pending_ticket,
             "dirty": dirty,
+            "unchanged": unchanged,
             "skipped_locked": skipped_locked,
             "column_map": resolved_map,
         }
@@ -1686,6 +1726,12 @@ class LogisticsStore:
                     })
 
         dirty_trips = [tr for tr in trips if tr.get("parse_status") == "dirty" and tr.get("raw_text")]
+        dirty_arr = sum(1 for tr in dirty_trips if tr.get("direction") != "departure")
+        dirty_dep = sum(1 for tr in dirty_trips if tr.get("direction") == "departure")
+        l1_ready = sum(1 for g in guests if g.get("name") and g.get("dept") and (g.get("gender") or g.get("mobile")))
+        l1_pct = round(l1_ready * 100 / len(guests)) if guests else 0
+        l2_pct = round(len(arr_set) * 100 / len(active_guests)) if active_guests else 0
+        l3_pct = round(len(roomed_set) * 100 / len(active_guests)) if active_guests else 0
         trips_blue = sum(1 for x in (*trips, *transfers) if x.get("review_state") == "agent_pending")
         rooms_blue = sum(1 for x in rooms if x.get("review_state") == "agent_pending")
         meals_blue = sum(1 for x in meals if x.get("review_state") == "agent_pending")
@@ -1700,6 +1746,9 @@ class LogisticsStore:
             "hotels_config": hotels_config,
             "cancelled_occupied": cancelled_occupied,
             "dirty_trips_count": len(dirty_trips),
+            "dirty_arrival_count": dirty_arr,
+            "dirty_departure_count": dirty_dep,
+            "completeness": {"l1_pct": l1_pct, "l2_pct": l2_pct, "l3_pct": l3_pct},
             "counts": {
                 "total_guests": len(guests),
                 "active_guests": len(active_guests),

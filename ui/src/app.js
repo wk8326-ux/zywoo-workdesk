@@ -1,6 +1,6 @@
 import { App, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
 import { icon } from './icons.js';
-import { applyDocumentTheme, applySnapshot, buildDiscussionPreview, copyText, formatElapsed, getQuickTasks, getSnapshotSig, getTask, getTaskMode, imeGuard, renderRenamePreviewLocal, resetProjectTransientViewState, saveTextareaHeight, showToast, state, todayIso, toggleProjSummaryDefaultExpanded, toggleSidebarCollapsed } from './state.js';
+import { applyDocumentTheme, applySnapshot, buildDiscussionPreview, copyText, formatElapsed, getQuickTasks, getSnapshotSig, getTask, getTaskMode, imeGuard, renderRenamePreviewLocal, resetProjectTransientViewState, saveSidebarWidth, saveTextareaHeight, showToast, state, todayIso, toggleProjSummaryDefaultExpanded, toggleSidebarCollapsed } from './state.js';
 import { ensureProjectConfigDraft, renderDrawer, renderGlobalDropOverlay, renderModal } from './views/overlays.js';
 import { renderProjectView } from './views/project.js';
 import { renderQuickView } from './views/quick.js';
@@ -118,9 +118,34 @@ async function refreshState(silent = true) {
   state.isSyncing = true;
   try {
     const prevSig = getSnapshotSig();
+    const activeTid = state.activeView === 'project' ? state.activeProjectId : '';
+    const prevProj = activeTid ? getTask(activeTid) : null;
+    const prevStatus = prevProj?.status || '';
+    const prevSummary = String(prevProj?.ai_summary || '');
+
     await callAppTool('app_get_state', {});
     const newSig = getSnapshotSig();
-    if (!silent || newSig !== prevSig) {
+
+    let boardReloaded = false;
+    if (activeTid) {
+      const activeSub = state.projectSubTab?.[activeTid] || 'overview';
+      const curProj = getTask(activeTid);
+      const finishedRun = prevStatus === 'running' && curProj?.status !== 'running';
+      const summaryChanged = Boolean(curProj?.ai_summary) && String(curProj.ai_summary) !== prevSummary;
+      if (activeSub !== 'overview' && (finishedRun || summaryChanged)) {
+        try {
+          const bRes = await callAppTool('app_get_logistics_board', { task_id: activeTid });
+          if (bRes?.structuredContent?.logistics_board) {
+            state.logisticsBoards[activeTid] = bRes.structuredContent.logistics_board;
+            boardReloaded = true;
+          }
+        } catch {
+          // ignore transient board reload errors
+        }
+      }
+    }
+
+    if (!silent || newSig !== prevSig || boardReloaded) {
       const editingPersonal = Boolean(document.activeElement?.closest?.('.sb-card-editing, .suibi-composer, .cf-note-input, .lg-search-input, .lg-composer-input, .drw-body input, .drw-body textarea, .drw-body select'));
       if (silent && (imeGuard.composing || editingPersonal)) {
         imeGuard.pendingRender = true;
@@ -544,23 +569,7 @@ document.addEventListener('click', async (ev) => {
       }
       toggleSidebarCollapsed();
       hideTip();
-      const sbEl = document.querySelector('.sidebar');
-      if (sbEl) {
-        sbEl.classList.toggle('is-collapsed', state.sidebarCollapsed);
-        const cBtn = document.getElementById('sbCollapseBtn');
-        if (cBtn) {
-          cBtn.innerHTML = state.sidebarCollapsed ? icon('panelLeftOpen') : icon('panelLeftClose');
-          cBtn.setAttribute('data-tip', state.sidebarCollapsed ? '展开左侧导航' : '收起左侧导航');
-        }
-        sbEl.querySelectorAll('[data-collapsed-tip]').forEach((el) => {
-          const tipVal = state.sidebarCollapsed
-            ? (el.getAttribute('data-collapsed-tip') || '')
-            : (el.getAttribute('data-expanded-tip') || '');
-          el.setAttribute('data-tip', tipVal);
-        });
-      } else {
-        render();
-      }
+      render();
       break;
     }
 
@@ -1567,6 +1576,14 @@ document.addEventListener('click', async (ev) => {
       break;
     }
 
+    case 'toggle-lg-session-expand': {
+      const tid = target.getAttribute('data-id');
+      if (!tid) return;
+      state.lgSessionExpandedByTask[tid] = !state.lgSessionExpandedByTask[tid];
+      render();
+      break;
+    }
+
     case 'sync-trips-from-master': {
       const tid = target.getAttribute('data-id');
       if (!tid) return;
@@ -1577,7 +1594,13 @@ document.addEventListener('click', async (ev) => {
         if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
         const r = sc?.sync_trips_result || {};
         state.logisticsColMapOpen = false;
-        showToast(`原表预清洗完成：规则识别 ${r.cleaned || 0} 条，待 AGY 清洗 ${r.dirty || 0} 条`, 'check');
+        const parts = [
+          `规则识别 ${r.cleaned || 0}`,
+          r.pending_ticket ? `待出票 ${r.pending_ticket}` : '',
+          `待 AGY ${r.dirty || 0}`,
+          r.unchanged ? `无变化跳过 ${r.unchanged}` : '',
+        ].filter(Boolean);
+        showToast(`原表预清洗完成：${parts.join(' · ')}`, 'check');
         render();
       } catch (err) {
         showToast(err?.message || '读取原表行程失败', 'alert');
@@ -3467,5 +3490,51 @@ window.addEventListener('focus', () => {
         showToast(err?.message || '退回失败', 'alert');
       }
     }
+  });
+})();
+
+
+/* Sidebar Drag Resize (v1.1.4) */
+(() => {
+  let dragging = false;
+  let startX = 0;
+  let startW = 232;
+  let sbEl = null;
+
+  document.addEventListener('pointerdown', (e) => {
+    const handle = e.target?.closest?.('[data-sb-resize="1"]');
+    if (!handle || state.sidebarCollapsed || window.innerWidth < 640) return;
+    sbEl = document.querySelector('.sidebar');
+    if (!sbEl) return;
+    dragging = true;
+    startX = e.clientX;
+    startW = sbEl.getBoundingClientRect().width || state.sidebarWidth || 232;
+    sbEl.classList.add('is-resizing');
+    e.preventDefault();
+  });
+
+  window.addEventListener('pointermove', (e) => {
+    if (!dragging || !sbEl) return;
+    const nextW = Math.max(176, Math.min(340, Math.round(startW + (e.clientX - startX))));
+    sbEl.style.width = `${nextW}px`;
+    state.sidebarWidth = nextW;
+  });
+
+  window.addEventListener('pointerup', () => {
+    if (!dragging) return;
+    dragging = false;
+    if (sbEl) {
+      sbEl.classList.remove('is-resizing');
+      saveSidebarWidth(sbEl.getBoundingClientRect().width || state.sidebarWidth);
+      sbEl = null;
+    }
+  });
+
+  document.addEventListener('dblclick', (e) => {
+    const handle = e.target?.closest?.('[data-sb-resize="1"]');
+    if (!handle || state.sidebarCollapsed) return;
+    const w = saveSidebarWidth(232);
+    const el = document.querySelector('.sidebar');
+    if (el) el.style.width = `${w}px`;
   });
 })();

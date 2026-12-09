@@ -1,5 +1,5 @@
 import { icon } from '../icons.js';
-import { esc, state } from '../state.js';
+import { esc, formatElapsed, renderMarkdownLite, state } from '../state.js';
 
 const ICON_LOCK_CLOSED = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>`;
 const ICON_LOCK_OPEN = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.6-1.6"/></svg>`;
@@ -105,6 +105,48 @@ function renderExportMenu(project, activeTab) {
   `;
 }
 
+function renderGlobalSessionBar(project) {
+  const isRunning = project.status === 'running';
+  const summary = String(project.ai_summary || '').trim();
+  const expanded = Boolean(state.lgSessionExpandedByTask?.[project.id]);
+  const conflictsCnt = Array.isArray(project.conflicts) ? project.conflicts.length : 0;
+  const preview = summary ? summary.replace(/\s+/g, ' ') : '';
+
+  let statusHtml = '';
+  if (isRunning) {
+    statusHtml = `
+      <span class="lg-session-dot is-running"></span>
+      <span class="lg-session-title">AGY 正在处理…</span>
+      <span class="meta-caption tabular" data-run-timer="${esc(project.running_since || '')}">${formatElapsed(project.running_since)}</span>
+    `;
+  } else if (preview) {
+    statusHtml = `
+      <span class="lg-session-dot ${project.doorbell_online ? 'is-online' : ''}"></span>
+      <span class="lg-session-preview" title="${esc(preview)}">${esc(preview)}</span>
+    `;
+  } else {
+    statusHtml = `
+      <span class="lg-session-dot ${project.doorbell_online ? 'is-online' : ''}"></span>
+      <span class="meta-caption">专属会话${project.doorbell_online ? '在线' : '离线'} · 在下方发送或点「AGY 清洗未识别」后结果将同步显示于此</span>
+    `;
+  }
+
+  return `
+    <div class="lg-session-bar ${isRunning ? 'is-running' : ''} ${expanded ? 'is-expanded' : ''}">
+      <div class="lg-session-head">
+        <div class="lg-session-main">${statusHtml}</div>
+        <div class="lg-session-actions">
+          ${conflictsCnt > 0 ? `<button type="button" class="btn-ghost-xs lg-session-alert" data-action="set-project-subtab" data-id="${esc(project.id)}" data-subtab="overview">待裁决 ${conflictsCnt}</button>` : ''}
+          ${summary ? `<button type="button" class="btn-ghost-xs" data-action="toggle-lg-session-expand" data-id="${esc(project.id)}">${expanded ? '收起回复' : '展开回复'}</button>` : ''}
+          <button type="button" class="btn-ghost-xs" data-action="reload-logistics-board" data-id="${esc(project.id)}" data-tip="刷新当前保障台账">${icon('refresh')}</button>
+          <button type="button" class="btn-ghost-xs" data-action="set-project-subtab" data-id="${esc(project.id)}" data-subtab="overview">总览</button>
+        </div>
+      </div>
+      ${expanded && summary ? `<div class="lg-session-body">${renderMarkdownLite(summary)}</div>` : ''}
+    </div>
+  `;
+}
+
 function renderDomainInputBar(project, activeTab) {
   const isRunning = project.status === 'running';
   const draft = state.logisticsNoteDrafts?.[`${project.id}:${activeTab}`] || '';
@@ -115,6 +157,7 @@ function renderDomainInputBar(project, activeTab) {
     meals: '输入用餐/忌口/排桌要求，直接发给 AGY 整理…',
   };
   return `
+    ${renderGlobalSessionBar(project)}
     <div class="lg-composer" data-drop-zone="project" data-task-id="${esc(project.id)}">
       ${staged.length > 0 ? `
         <div class="lg-staged-row">
@@ -690,13 +733,14 @@ export function renderLogisticsSubView(project, activeTab) {
       const missingTrip = att !== 'cancelled' && (!tr || !tr.transport_no);
       const missingTransfer = att !== 'cancelled' && !missingTrip && !tf;
       const isDirty = Boolean(tr && tr.parse_status === 'dirty');
+      const isPendingTicket = Boolean(tr && tr.parse_status === 'pending_ticket' && !tr.transport_no);
       const isBlue = tr?.review_state === 'agent_pending';
       const cfMsgs = [
         ...(conflictsByTarget[g.guest_id] || []),
         ...(tf ? (conflictsByTarget[tf.transfer_id] || []) : []),
       ];
       const hasConflict = cfMsgs.length > 0;
-      return { g, tr, tf, att, missingTrip, missingTransfer, isDirty, isBlue, hasConflict, cfTip: cfMsgs.join('；') };
+      return { g, tr, tf, att, missingTrip, missingTransfer, isDirty, isPendingTicket, isBlue, hasConflict, cfTip: cfMsgs.join('；') };
     });
 
     const filtered = rows.filter((r) => {
@@ -705,6 +749,7 @@ export function renderLogisticsSubView(project, activeTab) {
       if (filterKey === 'missing_trip' && !r.missingTrip) return false;
       if (filterKey === 'missing_transfer' && !r.missingTransfer) return false;
       if (filterKey === 'dirty' && !r.isDirty) return false;
+      if (filterKey === 'pending_ticket' && !r.isPendingTicket) return false;
       if (filterKey === 'conflict' && !r.hasConflict) return false;
       if (filterKey === 'cancelled' && r.att !== 'cancelled') return false;
       if (searchQ) {
@@ -722,9 +767,24 @@ export function renderLogisticsSubView(project, activeTab) {
 
     const colMap = { ...(board.trip_column_map || {}), ...(state.logisticsColMapDraft?.[project.id] || {}) };
     const dirtyCnt = Number(board.dirty_trips_count || 0);
+    const dirtyArr = Number(board.dirty_arrival_count || 0);
+    const dirtyDep = Number(board.dirty_departure_count || 0);
     const tripsBlue = Number(counts.trips_blue_pending || 0);
+    const comp = board.completeness || { l1_pct: 0, l2_pct: 0, l3_pct: 0 };
+
+    const completenessHtml = `
+      <div class="lg-completeness-bar tabular">
+        <div class="lg-comp-items">
+          <span class="lg-comp-item"><span>L1 名单</span><i class="lg-comp-track"><b style="width:${comp.l1_pct || 0}%"></b></i><strong>${comp.l1_pct || 0}%</strong></span>
+          <span class="lg-comp-item"><span>L2 行程</span><i class="lg-comp-track"><b style="width:${comp.l2_pct || 0}%"></b></i><strong>${comp.l2_pct || 0}%</strong></span>
+          <span class="lg-comp-item"><span>L3 分房</span><i class="lg-comp-track"><b style="width:${comp.l3_pct || 0}%"></b></i><strong>${comp.l3_pct || 0}%</strong></span>
+        </div>
+        ${(comp.l2_pct || 0) < 80 ? `<span class="lg-comp-hint">行程完备度低于 80%，建议补齐原表后再批量 AGY 清洗（测试期不拦截）</span>` : `<span class="lg-comp-hint is-ready">L2 行程信息较完整，可执行同航班补齐与 AGY 精洗</span>`}
+      </div>
+    `;
 
     const tripsToolbarHtml = `
+      ${completenessHtml}
       <div class="lg-toolbar">
         <div class="lg-toolbar-left">
           <span class="meta-caption tabular">总计 ${guests.length} 人 · 缺${dirLabel} ${rows.filter((x) => x.missingTrip).length}${counts.trips_conflicts > 0 ? ` · 异常 ${counts.trips_conflicts}` : ''}</span>
@@ -751,7 +811,7 @@ export function renderLogisticsSubView(project, activeTab) {
             ` : ''}
           </div>
           <button type="button" class="btn-secondary btn-xs" data-action="apply-flight-templates" data-id="${esc(project.id)}" data-tip="按「同日期+同航班号」自动补齐时间与出发-到达">同航班补齐</button>
-          ${dirtyCnt > 0 ? `<button type="button" class="btn-primary btn-xs" data-action="clean-dirty-trips-agy" data-id="${esc(project.id)}" data-tip="仅把正则未能拆解的少数原始文本发给 AGY 拆解">AGY 清洗未识别 (${dirtyCnt})</button>` : ''}
+          ${dirtyCnt > 0 ? `<button type="button" class="btn-primary btn-xs" data-action="clean-dirty-trips-agy" data-id="${esc(project.id)}" data-tip="待清洗：去程 ${dirtyArr} 条 · 返程 ${dirtyDep} 条（不含待出票与已识别）">AGY 清洗未识别 (${dirtyCnt})</button>` : ''}
           ${tripsBlue > 0 ? `<button type="button" class="btn-secondary btn-xs" data-action="approve-logistics-blue" data-id="${esc(project.id)}" data-kinds="trips,transfers">确认行程更新 (${tripsBlue})</button>` : ''}
           ${renderExportMenu(project, 'trips')}
         </div>
@@ -772,6 +832,7 @@ export function renderLogisticsSubView(project, activeTab) {
             <button type="button" class="lg-pill ${filterKey === 'missing_trip' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="missing_trip">缺${dirLabel} ${rows.filter((x) => x.missingTrip).length}</button>
             <button type="button" class="lg-pill ${filterKey === 'missing_transfer' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="missing_transfer">未派${tfLabel} ${rows.filter((x) => x.missingTransfer).length}</button>
             ${rows.some((x) => x.isDirty) ? `<button type="button" class="lg-pill ${filterKey === 'dirty' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="dirty">待清洗 ${rows.filter((x) => x.isDirty).length}</button>` : ''}
+            ${rows.some((x) => x.isPendingTicket) ? `<button type="button" class="lg-pill ${filterKey === 'pending_ticket' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="pending_ticket">待出票 ${rows.filter((x) => x.isPendingTicket).length}</button>` : ''}
             ${rows.some((x) => x.hasConflict) ? `<button type="button" class="lg-pill ${filterKey === 'conflict' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="conflict">有异常 ${rows.filter((x) => x.hasConflict).length}</button>` : ''}
             ${rows.some((x) => x.att === 'cancelled') ? `<button type="button" class="lg-pill ${filterKey === 'cancelled' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="cancelled">未成行 ${rows.filter((x) => x.att === 'cancelled').length}</button>` : ''}
           </div>
@@ -820,13 +881,13 @@ export function renderLogisticsSubView(project, activeTab) {
                 </td>
                 <td>${esc(r.g.dept || '—')}</td>
                 <td class="tabular">${esc(r.tr?.trip_date || '—')}</td>
-                <td class="tabular">
-                  ${r.tr?.transport_no ? esc(r.tr.transport_no) : (r.isDirty ? '<span class="lg-dirty-tag">待清洗</span>' : '<span class="meta-caption">未填</span>')}
+                <td class="tabular lg-nowrap">
+                  ${r.tr?.transport_no ? esc(r.tr.transport_no) : (r.isDirty ? '<span class="lg-dirty-tag">待清洗</span>' : (r.isPendingTicket ? '<span class="lg-pending-tag">待出票</span>' : '<span class="meta-caption">未填</span>'))}
                 </td>
-                <td class="tabular">${esc(r.tr?.trip_time || '—')}</td>
-                <td>${esc(r.tr?.route || r.tr?.terminal || '—')}</td>
-                <td>${r.tf ? esc(r.tf.label || r.tf.transfer_id) : '<span class="meta-caption">未派车</span>'}</td>
-                <td class="lg-remark-cell">${esc(r.tr?.remark || r.tr?.raw_text || '—')}</td>
+                <td class="tabular lg-nowrap">${esc(r.tr?.trip_time || '—')}</td>
+                <td class="lg-route-cell">${esc(r.tr?.route || r.tr?.terminal || '—')}</td>
+                <td class="lg-nowrap">${r.tf ? esc(r.tf.label || r.tf.transfer_id) : '<span class="meta-caption">未派车</span>'}</td>
+                <td class="lg-remark-cell" title="${esc(r.tr?.remark || r.tr?.raw_text || '')}">${esc(r.tr?.remark || r.tr?.raw_text || '—')}</td>
               </tr>
             `).join('') : `<tr><td colspan="9" class="meta-caption" style="text-align:center;padding:16px;">当前筛选条件下暂无人员</td></tr>`}
           </tbody>

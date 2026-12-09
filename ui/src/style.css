@@ -6411,3 +6411,161 @@ html.theme-animating * {
 .rm2-picker-loc { font-size: 11px; color: var(--text-3); }
 .rm2-picker-loc.is-move { color: var(--accent); }
 .rm2-fee-controls { display: grid; grid-template-columns: 1.8fr 0.8fr 0.9fr; gap: 8px; }
+
+/* ==========================================================================
+   v1.1.4: Sidebar Collapse Fix, Resizable Width + Fade Mask, Trips Sieve & Global Session Bar
+   ========================================================================== */
+.sidebar { position: sticky; }
+.sidebar.is-collapsed { width: 56px !important; }
+.sidebar.is-collapsed .sb-proj-subnav,
+.sidebar.is-collapsed .sb-resize-handle { display: none !important; }
+.sidebar.is-resizing { transition: none !important; user-select: none; }
+
+.sb-resize-handle {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 5px;
+  cursor: col-resize;
+  z-index: 30;
+  background: transparent;
+  transition: background 140ms ease;
+}
+.sb-resize-handle:hover,
+.sidebar.is-resizing .sb-resize-handle {
+  background: rgba(245, 158, 11, 0.28);
+}
+
+/* Right-edge soft fade-out when sidebar is narrow */
+.sidebar:not(.is-collapsed) .nav-label,
+.sidebar:not(.is-collapsed) .sb-proj-subitem > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: clip;
+  -webkit-mask-image: linear-gradient(to right, #000 84%, transparent 100%);
+  mask-image: linear-gradient(to right, #000 84%, transparent 100%);
+}
+.sb-proj-subnav {
+  margin: 4px 0 8px 16px;
+  padding-left: 10px;
+  gap: 3px;
+}
+.sb-proj-subitem {
+  gap: 6px;
+  min-width: 0;
+}
+.sb-sub-badge { flex-shrink: 0; }
+
+/* L1/L2/L3 Completeness Strip */
+.lg-completeness-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+}
+.lg-comp-items { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.lg-comp-item { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); }
+.lg-comp-item strong { color: var(--text-1); font-weight: 600; min-width: 30px; }
+.lg-comp-track {
+  width: 44px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--bg-input);
+  overflow: hidden;
+  display: inline-block;
+}
+.lg-comp-track b {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+.lg-comp-hint { font-size: 11px; color: var(--text-3); }
+.lg-comp-hint.is-ready { color: var(--done); }
+
+/* Crisp Trips Table Alignment & Sieve Badges */
+.lg-table th,
+.lg-table td {
+  text-align: left !important;
+  vertical-align: middle;
+  padding: 7px 10px;
+}
+.lg-nowrap { white-space: nowrap; }
+.lg-route-cell { max-width: 180px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lg-remark-cell { max-width: 240px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-2); }
+.lg-pending-tag {
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+/* Global AGY Session Bar across all logistics tabs */
+.lg-session-bar {
+  margin-top: 6px;
+  border-radius: 8px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+.lg-session-bar.is-running {
+  border-color: rgba(245, 158, 11, 0.42);
+}
+.lg-session-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  min-height: 32px;
+}
+.lg-session-main {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+.lg-session-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-3);
+  flex-shrink: 0;
+}
+.lg-session-dot.is-online { background: var(--done); }
+.lg-session-dot.is-running {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.22);
+}
+.lg-session-title { font-size: 12px; font-weight: 600; color: var(--accent); white-space: nowrap; }
+.lg-session-preview {
+  font-size: 12px;
+  color: var(--text-2);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lg-session-actions { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.lg-session-alert { color: var(--accent) !important; }
+.lg-session-body {
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--border);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-1);
+}

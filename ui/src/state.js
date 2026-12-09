@@ -30,6 +30,8 @@ export const state = {
   activeView: 'quick', // 'quick' | 'todo' | 'project'
   activeProjectId: '',
   sidebarCollapsed: loadSidebarCollapsed(),
+  sidebarWidth: loadSidebarWidth(),
+  lgSessionExpandedByTask: {},
   projSummaryDefaultExpanded: loadProjSummaryDefaultExpanded(),
   projSummaryExpandedOverride: {}, // taskId -> boolean
   projSelectedNodeByTask: {}, // taskId -> timeline node id (empty = latest)
@@ -194,6 +196,26 @@ export function toggleSidebarCollapsed() {
   } catch {
     // ignore
   }
+}
+
+export function loadSidebarWidth() {
+  try {
+    const n = Number(localStorage.getItem('zywoo_sb_width_v1'));
+    if (Number.isFinite(n) && n >= 176 && n <= 340) return Math.round(n);
+  } catch {
+    // ignore
+  }
+  return 232;
+}
+export function saveSidebarWidth(px) {
+  const w = Math.max(176, Math.min(340, Math.round(Number(px) || 232)));
+  state.sidebarWidth = w;
+  try {
+    localStorage.setItem('zywoo_sb_width_v1', String(w));
+  } catch {
+    // ignore
+  }
+  return w;
 }
 
 export function loadProjSummaryDefaultExpanded() {
