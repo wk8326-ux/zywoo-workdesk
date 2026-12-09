@@ -943,5 +943,108 @@ class LogisticsEngineTests(unittest.TestCase):
         self.assertIn("CA1644", rows["t3"]["transport_no"])
         self.assertEqual(rows["t3"]["route"], "黑河瑷珲-哈尔滨太平 / 哈尔滨太平-北京首都")
 
+
+    def test_v1121_timeline_stays_day_close_and_conflict_resolution(self) -> None:
+        tid = "t_v1121_timeline"
+        store = self.storage.logistics
+        store.upsert_items(
+            tid,
+            "guests",
+            [
+                {"guest_id": "g1", "name": "陈晨", "dept": "统筹组", "gender": "男", "is_staff": 1},
+                {"guest_id": "g2", "name": "赵凯", "dept": "公益二部", "gender": "男", "is_staff": 0},
+                {"guest_id": "g3", "name": "李明", "dept": "公益二部", "gender": "男", "is_staff": 0},
+            ],
+        )
+        store.upsert_items(
+            tid,
+            "trips",
+            [
+                {"trip_id": "tr1a", "guest_id": "g1", "direction": "arrival", "trip_date": "2026-12-06"},
+                {"trip_id": "tr1d", "guest_id": "g1", "direction": "departure", "trip_date": "2026-12-10"},
+                {"trip_id": "tr2a", "guest_id": "g2", "direction": "arrival", "trip_date": "2026-12-09"},
+                {"trip_id": "tr2d", "guest_id": "g2", "direction": "departure", "trip_date": "2026-12-12"},
+                {"trip_id": "tr3a", "guest_id": "g3", "direction": "arrival", "trip_date": "2026-12-09"},
+                {"trip_id": "tr3d", "guest_id": "g3", "direction": "departure", "trip_date": "2026-12-12"},
+            ],
+        )
+        store.save_hotels_config(
+            tid,
+            [
+                {
+                    "id": "h1",
+                    "name": "四季酒店",
+                    "nights": 3,
+                    "roomTypes": [{"id": "rt1", "name": "标间", "cap": 2, "count": 2, "unit_price": 600, "order": 1}],
+                },
+                {
+                    "id": "h2",
+                    "name": "欢朋酒店",
+                    "nights": 3,
+                    "roomTypes": [{"id": "rt2", "name": "标间", "cap": 2, "count": 1, "unit_price": 400, "order": 1}],
+                },
+            ],
+            sync_rooms=True,
+        )
+        b0 = store.get_board(tid)
+        self.assertIn("2026-12-06", b0["timeline_days"])
+        self.assertIn("2026-12-11", b0["timeline_days"])
+        self.assertEqual(b0["guest_trip_windows"]["g1"]["check_in"], "2026-12-06")
+        self.assertEqual(b0["guest_trip_windows"]["g1"]["check_out"], "2026-12-10")
+
+        h1_rooms = [r for r in b0["rooms"] if r["hotel_id"] == "h1"]
+        h2_rooms = [r for r in b0["rooms"] if r["hotel_id"] == "h2"]
+        r1, r2 = h1_rooms[0]["room_id"], h1_rooms[1]["room_id"]
+        r_h2 = h2_rooms[0]["room_id"]
+
+        # Place 3 guests into 2-bed r1 -> triggers overcap on 2026-12-09
+        res1 = store.room_action(tid, "place_guest_stay", {"guest_id": "g1", "room_id": r1})
+        store.room_action(tid, "place_guest_stay", {"guest_id": "g2", "room_id": r1})
+        res3 = store.room_action(tid, "place_guest_stay", {"guest_id": "g3", "room_id": r1})
+        b1 = store.get_board(tid)
+        overcap = [c for c in b1["stay_conflicts"] if c["kind"] == "overcap" and c["day"] == "2026-12-09"]
+        self.assertEqual(len(overcap), 1)
+        self.assertEqual(overcap[0]["count"], 3)
+
+        # Resolve conflict by moving g3 to empty r2
+        store.room_action(tid, "resolve_stay_conflict", {"mode": "move_whole", "stay_id": res3["stay_id"], "target_room_id": r2})
+        b2 = store.get_board(tid)
+        self.assertEqual(len(b2["stay_conflicts"]), 0)
+
+        # Split g1 stay across hotels on 2026-12-08
+        store.room_action(tid, "split_stay", {"stay_id": res1["stay_id"], "split_date": "2026-12-08", "target_room_id": r_h2})
+        b3 = store.get_board(tid)
+        g1_stays = [s for s in b3["room_stays"] if s["guest_id"] == "g1"]
+        self.assertEqual(len(g1_stays), 2)
+
+        # Close day 2026-12-06 -> needs audit first because g1 is not checked in yet
+        audit = store.room_action(tid, "close_day", {"day": "2026-12-06"})
+        self.assertEqual(audit["status"], "needs_audit")
+        self.assertEqual(len(audit["unconfirmed"]), 1)
+
+        # Resolve unconfirmed as checkin and seal 2026-12-06
+        closed = store.room_action(
+            tid,
+            "close_day",
+            {"day": "2026-12-06", "resolutions": {audit["unconfirmed"][0]["stay_id"]: "checkin"}},
+        )
+        self.assertEqual(closed["status"], "closed")
+        b4 = store.get_board(tid)
+        self.assertIn("2026-12-06", b4["closed_days"])
+
+        # Cancelling g1 preserves closed night 2026-12-06 while releasing unclosed future nights
+        store.update_guest_attendance(tid, "g1", "cancelled", release_assignments=True)
+        b5 = store.get_board(tid)
+        g1_after = [s for s in b5["room_stays"] if s["guest_id"] == "g1"]
+        self.assertEqual(len(g1_after), 1)
+        self.assertEqual(g1_after[0]["check_in"], "2026-12-06")
+        self.assertEqual(g1_after[0]["check_out"], "2026-12-07")
+
+        # Reopen day works cleanly
+        store.room_action(tid, "reopen_day", {"day": "2026-12-06"})
+        b6 = store.get_board(tid)
+        self.assertNotIn("2026-12-06", b6["closed_days"])
+
+
 if __name__ == "__main__":
     unittest.main()

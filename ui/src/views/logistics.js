@@ -245,9 +245,41 @@ function getRoomVisualState(rm, guestMap) {
   return 'full';
 }
 
+function formatShortYmd(ymd) {
+  return ymd && ymd.length >= 10 ? `${ymd.slice(5, 7)}/${ymd.slice(8, 10)}` : (ymd || '');
+}
+
+function getWeekdayCn(ymd) {
+  if (!ymd || ymd.length < 10) return '';
+  const dt = new Date(`${ymd}T00:00:00`);
+  if (Number.isNaN(dt.getTime())) return '';
+  return ['日', '一', '二', '三', '四', '五', '六'][dt.getDay()] || '';
+}
+
+function addDaysYmd(ymd, delta) {
+  if (!ymd || ymd.length < 10) return ymd || '';
+  const dt = new Date(`${ymd}T00:00:00`);
+  if (Number.isNaN(dt.getTime())) return ymd;
+  dt.setDate(dt.getDate() + delta);
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, '0');
+  const d = String(dt.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 function renderRoomsV2(project, board, guestMap) {
   const guests = Array.isArray(board.guests) ? board.guests : [];
   const rooms = Array.isArray(board.rooms) ? board.rooms : [];
+  const stays = Array.isArray(board.room_stays) ? board.room_stays : [];
+  const closedDays = Array.isArray(board.closed_days) ? board.closed_days : [];
+  const closedSet = new Set(closedDays);
+  const timelineDays = Array.isArray(board.timeline_days) && board.timeline_days.length
+    ? board.timeline_days
+    : [new Date().toISOString().slice(0, 10)];
+  const tripWindows = board.guest_trip_windows || {};
+  const stayConflicts = Array.isArray(board.stay_conflicts) ? board.stay_conflicts : [];
+  const hotelNightStats = board.hotel_night_stats || {};
+
   const dupSet = getDuplicateNameSet(guests);
   const hotels = getEffectiveHotels(board);
   const activeHotelId = state.roomActiveHotelByTask?.[project.id] && hotels.some((h) => h.id === state.roomActiveHotelByTask[project.id])
@@ -261,27 +293,68 @@ function renderRoomsV2(project, board, guestMap) {
   const deptFilter = state.roomDeptFilterByTask?.[project.id] || '';
   const roleFilter = state.roomRoleFilterByTask?.[project.id] || '';
 
-  // Map guest_id -> current location across all rooms (with hotelId for auto-locate)
+  const viewMode = state.roomViewModeByTask?.[project.id] || 'cards';
+  const defaultDay = timelineDays.find((d) => !closedSet.has(d)) || timelineDays[0];
+  const selectedDay = state.roomSelectedDayByTask?.[project.id] && timelineDays.includes(state.roomSelectedDayByTask[project.id])
+    ? state.roomSelectedDayByTask[project.id]
+    : defaultDay;
+  const isSelectedDayClosed = closedSet.has(selectedDay);
+  const poolScope = state.roomPoolScopeByTask?.[project.id] || 'day';
+  const focusFilter = state.roomFocusFilterByTask?.[project.id] || '';
+  const collapsedTypes = state.roomCollapsedTypesByTask?.[project.id] || {};
+  const ganttZoom = state.roomGanttZoomByTask?.[project.id] || 'all';
+  const nextDayStr = addDaysYmd(selectedDay, 1);
+
+  const roomById = {};
+  for (const rm of rooms) roomById[rm.room_id] = rm;
+
+  // Map guest_id -> stays list & quick location map
+  const staysByGuest = {};
+  const staysByRoom = {};
+  for (const st of stays) {
+    (staysByGuest[st.guest_id] ||= []).push(st);
+    (staysByRoom[st.room_id] ||= []).push(st);
+  }
   const locMap = {};
   for (const rm of rooms) {
     const rmHid = rm.hotel_id || (hotels.find((h) => h.name === (rm.hotel_name || '主酒店'))?.id || '');
-    for (const sl of (rm.slots || [])) {
-      if (sl.type === 'guest') {
-        locMap[sl.guest_id] = {
+    const rmStays = staysByRoom[rm.room_id] || [];
+    for (const st of rmStays) {
+      if (!locMap[st.guest_id] || (st.check_in <= selectedDay && selectedDay < st.check_out)) {
+        locMap[st.guest_id] = {
           roomId: rm.room_id,
           roomNo: rm.room_no || rm.room_id,
           hotelId: rmHid,
           hotelName: rm.hotel_name || '',
+          stayId: st.stay_id,
+          checkIn: st.check_in,
+          checkOut: st.check_out,
         };
       }
     }
   }
 
   const activeGuests = guests.filter((g) => g.attendance_status !== 'cancelled');
-  const unassignedAll = activeGuests.filter((g) => !locMap[g.guest_id]);
-  const poolDepts = Array.from(new Set(unassignedAll.map((g) => g.dept || '').filter(Boolean))).sort();
+  // Unassigned guests for 'all' scope (no stay at all) vs 'day' scope (needs bed on selectedDay and not covered on selectedDay)
+  const unassignedAllCycle = activeGuests.filter((g) => !(staysByGuest[g.guest_id] && staysByGuest[g.guest_id].length > 0));
+  const unassignedForDay = activeGuests.filter((g) => {
+    const w = tripWindows[g.guest_id];
+    const needsDay = !w || (w.check_in <= selectedDay && selectedDay < w.check_out);
+    if (!needsDay) return false;
+    const gStays = staysByGuest[g.guest_id] || [];
+    return !gStays.some((st) => st.check_in <= selectedDay && selectedDay < st.check_out);
+  });
+  const poolBase = (poolScope === 'day' ? unassignedForDay : unassignedAllCycle)
+    .slice()
+    .sort((a, b) => {
+      const wa = tripWindows[a.guest_id]?.check_in || '';
+      const wb = tripWindows[b.guest_id]?.check_in || '';
+      return wa.localeCompare(wb) || (Number(b.is_staff || 0) - Number(a.is_staff || 0)) || (a.dept || '').localeCompare(b.dept || '', 'zh-CN');
+    });
+
+  const poolDepts = Array.from(new Set(poolBase.map((g) => g.dept || '').filter(Boolean))).sort();
   const hasPoolFilter = Boolean(sexFilter || deptFilter || roleFilter || searchQ);
-  const unassignedFiltered = unassignedAll.filter((g) => {
+  const unassignedFiltered = poolBase.filter((g) => {
     if (sexFilter && g.gender !== sexFilter) return false;
     if (deptFilter && (g.dept || '') !== deptFilter) return false;
     if (roleFilter === 'staff' && Number(g.is_staff || 0) !== 1) return false;
@@ -292,6 +365,7 @@ function renderRoomsV2(project, board, guestMap) {
     }
     return true;
   });
+
   const matchedSeatedGuests = searchQ
     ? activeGuests.filter((g) => {
         if (!locMap[g.guest_id]) return false;
@@ -306,22 +380,6 @@ function renderRoomsV2(project, board, guestMap) {
     ? rooms.filter((r) => (r.hotel_id ? r.hotel_id === activeHotel.id : (r.hotel_name || '主酒店') === activeHotel.name))
     : [];
 
-  let stEmpty = 0, stPartial = 0, stFull = 0, stLocked = 0, stCheckedIn = 0, totalCap = 0, totalUsed = 0, realGuests = 0, totalPh = 0;
-  for (const rm of hotelRooms) {
-    const cap = Number(rm.capacity || 2) + Number(rm.extra_cap || 0);
-    const sls = rm.slots || [];
-    totalCap += cap;
-    totalUsed += sls.length;
-    realGuests += sls.filter((s) => s.type === 'guest').length;
-    totalPh += sls.filter((s) => s.type === 'placeholder').length;
-    if (rm.checked_in) stCheckedIn += 1;
-    const vs = getRoomVisualState(rm, guestMap);
-    if (vs === 'empty') stEmpty += 1;
-    else if (vs === 'partial') stPartial += 1;
-    else if (vs === 'full') stFull += 1;
-    else stLocked += 1;
-  }
-
   const rawSelIds = Array.isArray(state.roomSelectedIdsByTask?.[project.id]) && state.roomSelectedIdsByTask[project.id].length
     ? state.roomSelectedIdsByTask[project.id]
     : (selectedRoomId ? [selectedRoomId] : []);
@@ -329,6 +387,36 @@ function renderRoomsV2(project, board, guestMap) {
   const selectedIds = rawSelIds.filter((id) => hotelRoomIdSet.has(id));
   const selectedIdSet = new Set(selectedIds);
   const selectedRoom = selectedIds.length === 1 ? (hotelRooms.find((r) => r.room_id === selectedIds[0]) || null) : null;
+
+  // Per-day room helpers for activeHotel
+  const dayConflictsAll = stayConflicts.filter((c) => c.day === selectedDay);
+  const dayConflictByRoom = {};
+  for (const c of dayConflictsAll) {
+    if (!dayConflictByRoom[c.room_id]) dayConflictByRoom[c.room_id] = c;
+  }
+
+  let focusCntConflict = 0;
+  let focusCntUnconfirmed = 0;
+  let focusCntArriving = 0;
+  let focusCntDeparting = 0;
+  let focusCntEmpty = 0;
+  const roomDayMeta = {};
+  for (const rm of hotelRooms) {
+    const maxCap = Number(rm.capacity || 2) + Number(rm.extra_cap || 0);
+    const activeStays = (staysByRoom[rm.room_id] || []).filter((st) => st.check_in <= selectedDay && selectedDay < st.check_out);
+    const placeholders = (rm.slots || []).filter((sl) => sl.type === 'placeholder');
+    const hasConflict = Boolean(dayConflictByRoom[rm.room_id]);
+    const hasUnconfirmed = activeStays.some((st) => !(st.checked_in_days || []).includes(selectedDay));
+    const hasArriving = activeStays.some((st) => st.check_in === selectedDay);
+    const hasDeparting = activeStays.some((st) => st.check_out === nextDayStr);
+    const hasEmpty = activeStays.length + placeholders.length < maxCap;
+    if (hasConflict) focusCntConflict += 1;
+    if (hasUnconfirmed) focusCntUnconfirmed += 1;
+    if (hasArriving) focusCntArriving += 1;
+    if (hasDeparting) focusCntDeparting += 1;
+    if (hasEmpty) focusCntEmpty += 1;
+    roomDayMeta[rm.room_id] = { activeStays, placeholders, maxCap, hasConflict, hasUnconfirmed, hasArriving, hasDeparting, hasEmpty };
+  }
 
   const undoDepth = Number(board.room_undo_depth || 0);
   const rmExportOpen = Boolean(state.logisticsExportMenuOpen);
@@ -339,13 +427,14 @@ function renderRoomsV2(project, board, guestMap) {
           ${hotels.map((h) => {
             const hRms = rooms.filter((r) => (r.hotel_id ? r.hotel_id === h.id : (r.hotel_name || '主酒店') === h.name));
             const hCap = hRms.reduce((s, r) => s + Number(r.capacity || 2) + Number(r.extra_cap || 0), 0);
-            const hGuests = hRms.reduce((s, r) => s + (r.slots || []).filter((sl) => sl.type === 'guest').length, 0);
-            const hUsedRms = hRms.filter((r) => (r.slots || []).length > 0).length;
+            const hDayGuests = hRms.reduce((s, r) => s + (staysByRoom[r.room_id] || []).filter((st) => st.check_in <= selectedDay && selectedDay < st.check_out).length, 0);
+            const hDayUsedRms = hRms.filter((r) => (staysByRoom[r.room_id] || []).some((st) => st.check_in <= selectedDay && selectedDay < st.check_out)).length;
+            const nStat = hotelNightStats[h.id] || hotelNightStats[h.name] || { total_room_nights: 0 };
             return `
-              <button type="button" class="rm2-hotel-tab rm2-hotel-card ${h.id === activeHotelId ? 'is-active' : ''}" draggable="true" data-rm2-drag-hotel="${esc(h.id)}" data-task-id="${esc(project.id)}" data-action="rm2-select-hotel" data-id="${esc(project.id)}" data-hid="${esc(h.id)}" title="${esc(h.name)}（可拖拽调整顺序）">
+              <button type="button" class="rm2-hotel-tab rm2-hotel-card ${h.id === activeHotelId ? 'is-active' : ''}" draggable="true" data-rm2-drag-hotel="${esc(h.id)}" data-task-id="${esc(project.id)}" data-action="rm2-select-hotel" data-id="${esc(project.id)}" data-hid="${esc(h.id)}" title="${esc(h.name)}（可拖拽调整顺序 · 全期 ${nStat.total_room_nights || 0} 间夜）">
                 <span class="rm2-hotel-name">${esc(h.name)}</span>
-                <span class="rm2-hotel-stat"><span>入住</span><strong class="tabular">${hGuests}/${hCap}</strong></span>
-                <span class="rm2-hotel-stat"><span>房间</span><strong class="tabular">${hUsedRms}/${hRms.length}</strong></span>
+                <span class="rm2-hotel-stat"><span>入住</span><strong class="tabular">${hDayGuests}/${hCap}</strong></span>
+                <span class="rm2-hotel-stat"><span>房间</span><strong class="tabular">${hDayUsedRms}/${hRms.length}</strong></span>
               </button>
             `;
           }).join('')}
@@ -354,7 +443,7 @@ function renderRoomsV2(project, board, guestMap) {
           <button type="button" class="lg-ico-step" data-action="rm2-open-hotel-modal" data-id="${esc(project.id)}" data-mode="add" data-tip="添加新酒店与房型配额">${ICON_PLUS_SM}</button>
           ${activeHotel ? `
             <button type="button" class="lg-ico-step" data-action="rm2-open-hotel-modal" data-id="${esc(project.id)}" data-mode="edit" data-hid="${esc(activeHotel.id)}" data-tip="当前酒店与房型设置 / 删除酒店">${icon('sliders')}</button>
-            <button type="button" class="lg-ico-step" data-action="rm2-open-fee-modal" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-tip="房费核算计算器">${ICON_CALC}</button>
+            <button type="button" class="lg-ico-step" data-action="rm2-open-fee-modal" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-tip="房费核算计算器（含封账实住间夜）">${ICON_CALC}</button>
           ` : ''}
         </div>
       </div>
@@ -362,7 +451,7 @@ function renderRoomsV2(project, board, guestMap) {
         ${activeHotel ? `
           <button type="button" class="lg-ico-step" ${undoDepth === 0 ? 'disabled' : ''} data-action="rm2-undo" data-id="${esc(project.id)}" data-tip="${undoDepth > 0 ? `撤销上一步排房操作（可撤 ${undoDepth} 步 · Ctrl+Z）` : '暂无可撤销的排房操作'}">${ICON_UNDO}</button>
           <button type="button" class="lg-ico-step" data-action="rm2-clear-unlocked" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-tip="清空当前酒店未锁定房间">${ICON_CLEAR}</button>
-          <button type="button" class="btn-primary btn-xs" data-action="rm2-rough-assign" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-tip="${hasPoolFilter ? `仅将左侧已筛选的 ${unassignedFiltered.length} 人粗排进「${esc(activeHotel.name)}」（不跨酒店重排）` : `按男女→部门→客户/工作人员优先将待分房人员粗排进「${esc(activeHotel.name)}」`}">${hasPoolFilter ? `粗排筛选 (${unassignedFiltered.length}人)` : '自动粗排'}</button>
+          <button type="button" class="btn-primary btn-xs" data-action="rm2-rough-assign" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-tip="${hasPoolFilter ? `仅将左侧已筛选的 ${unassignedFiltered.length} 人粗排进「${esc(activeHotel.name)}」` : `按男女→部门→客户/工作人员优先将待分房人员粗排进「${esc(activeHotel.name)}」`}">${hasPoolFilter ? `粗排筛选 (${unassignedFiltered.length}人)` : '自动粗排'}</button>
         ` : ''}
         <div class="lg-export-wrap">
           <button type="button" class="lg-ico-step" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="rooms" data-tip="导出当前分房表">${icon('external')}</button>
@@ -377,6 +466,46 @@ function renderRoomsV2(project, board, guestMap) {
       </div>
     </div>
   `;
+
+  // Lightweight precision Calendar Timeline Strip + View Switcher + Day Close
+  const maxDayCount = Math.max(1, ...timelineDays.map((d) => stays.filter((st) => st.check_in <= d && d < st.check_out).length));
+  const calendarRailHtml = activeHotel ? `
+    <div class="rm2-cal-rail">
+      <div class="rm2-cal-days">
+        ${timelineDays.map((d) => {
+          const isClosed = closedSet.has(d);
+          const isActive = d === selectedDay;
+          const cnt = stays.filter((st) => st.check_in <= d && d < st.check_out).length;
+          const pct = Math.min(100, Math.round((cnt / maxDayCount) * 100));
+          const hasC = stayConflicts.some((c) => c.day === d);
+          return `
+            <button type="button" class="rm2-cal-day ${isActive ? 'is-active' : ''} ${isClosed ? 'is-closed' : ''} ${hasC ? 'has-conflict' : ''}" data-action="rm2-select-day" data-id="${esc(project.id)}" data-day="${esc(d)}" title="${esc(d)}（周${getWeekdayCn(d)}）· 入住 ${cnt} 人${isClosed ? ' · 已封账锁定' : ''}${hasC ? ' · 有撞床/混住冲突' : ''}">
+              ${hasC ? '<span class="rm2-cal-cf-dot"></span>' : ''}
+              <span class="rm2-cal-md tabular">${formatShortYmd(d)}<small>周${getWeekdayCn(d)}</small></span>
+              <span class="rm2-cal-sub tabular">${isClosed ? `${ICON_LOCK_CLOSED} 已封` : `${cnt}人`}</span>
+              <span class="rm2-cal-bar"><i style="width:${pct}%"></i></span>
+            </button>
+          `;
+        }).join('')}
+      </div>
+      <div class="rm2-cal-actions">
+        ${stayConflicts.length > 0 ? `
+          <button type="button" class="rm2-cal-cf-btn" data-action="rm2-open-conflict" data-id="${esc(project.id)}" data-cid="${esc(stayConflicts[0].conflict_id)}">
+            <span class="rm2-cf-dot-inline"></span>${stayConflicts.length} 冲突
+          </button>
+        ` : ''}
+        <div class="rm2-view-seg">
+          <button type="button" class="rm2-view-btn ${viewMode === 'cards' ? 'is-active' : ''}" data-action="rm2-set-view" data-id="${esc(project.id)}" data-mode="cards">按日卡片</button>
+          <button type="button" class="rm2-view-btn ${viewMode === 'gantt' ? 'is-active' : ''}" data-action="rm2-set-view" data-id="${esc(project.id)}" data-mode="gantt">房态甘特</button>
+        </div>
+        ${isSelectedDayClosed ? `
+          <button type="button" class="rm2-close-day-btn is-closed" data-action="rm2-reopen-day" data-id="${esc(project.id)}" data-day="${esc(selectedDay)}" data-tip="解除 ${formatShortYmd(selectedDay)} 封账锁定以便修改">${ICON_LOCK_CLOSED} 解锁重审</button>
+        ` : `
+          <button type="button" class="rm2-close-day-btn" data-action="rm2-close-day" data-id="${esc(project.id)}" data-day="${esc(selectedDay)}" data-tip="核对今日入住并封账锁定 ${formatShortYmd(selectedDay)}">${ICON_CHECK_SM} 本日封账</button>
+        `}
+      </div>
+    </div>
+  ` : '';
 
   const renderHotelModalOnly = () => {
     if (!(state.hotelConfigModal && state.hotelConfigModal.taskId === project.id)) return '';
@@ -468,7 +597,6 @@ function renderRoomsV2(project, board, guestMap) {
       <div class="rm2-stats tabular">
         <span>已选中 <strong>${esc(selectedRoom.room_no || selectedRoom.room_id)}</strong></span>
         <span>${esc(selectedRoom.room_type)} · 核定 ${selectedRoom.capacity}人${Number(selectedRoom.extra_cap || 0) > 0 ? `（+${selectedRoom.extra_cap}）` : ''}</span>
-        <span>${selectedRoom.checked_in ? '已入住' : '未入住'}</span>
       </div>
       <div class="rm2-sel-actions">
         <button type="button" class="lg-ico-step" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="add_placeholder" data-rid="${esc(selectedRoom.room_id)}" data-tip="设为单住占位">${ICON_PH}</button>
@@ -484,7 +612,7 @@ function renderRoomsV2(project, board, guestMap) {
 
   const sortedTypes = [...(activeHotel.roomTypes || [])].sort((a, b) => (a.order || 0) - (b.order || 0));
 
-  // Modals (Picker / Hotel Config / Fee Calculator)
+  // Modals (Picker / Hotel Config / Fee Calculator / Stay Edit & Split / Conflict Resolver / Day Close Audit)
   let modalsHtml = '';
   if (state.roomPickerModal && state.roomPickerModal.taskId === project.id) {
     const pRoom = rooms.find((r) => r.room_id === state.roomPickerModal.roomId);
@@ -508,7 +636,9 @@ function renderRoomsV2(project, board, guestMap) {
                 const isHere = loc && loc.roomId === pRoom.room_id;
                 const dotCls = g.gender === '男' ? 'male' : 'female';
                 const disp = formatGuestDisplay(g, dupSet);
-                const locTxt = isHere ? '已在本房' : loc ? `调离 ${loc.hotelName} ${loc.roomNo}` : '待分房';
+                const w = tripWindows[g.guest_id];
+                const spanTxt = w ? `${formatShortYmd(w.check_in)}-${formatShortYmd(w.check_out)}` : '';
+                const locTxt = isHere ? '已在本房' : loc ? `调离 ${loc.hotelName} ${loc.roomNo}` : (spanTxt || '待分房');
                 return `
                   <button type="button" class="rm2-picker-item" data-action="rm2-pick-guest" data-id="${esc(project.id)}" data-rid="${esc(pRoom.room_id)}" data-gid="${esc(g.guest_id)}" ${isHere ? 'disabled' : ''}>
                     <span class="rm2-name-row"><i class="rm2-sex-dot ${dotCls}"></i>${renderRoleBadge(g)}<span class="tabular">${esc(disp)}</span><span class="meta-caption">${esc(g.dept || '')}</span></span>
@@ -532,16 +662,24 @@ function renderRoomsV2(project, board, guestMap) {
     const mode = fm.billing_mode || 'checked_in';
     const nights = Math.max(1, Number(fm.nights || 1));
     const discount = Math.max(0.1, Math.min(1, Number(fm.discount || 1)));
+    const hNStat = hotelNightStats[feeHotel.id] || hotelNightStats[feeHotel.name] || { closed_room_nights: 0, planned_room_nights: 0, total_room_nights: 0 };
     let grandTotal = 0;
     const breakdownRows = (feeHotel.roomTypes || []).map((rt) => {
       const rtRms = fRooms.filter((r) => (r.room_type_id ? r.room_type_id === rt.id : r.room_type === rt.name));
       const bookedCnt = rtRms.length;
       const checkedCnt = rtRms.filter((r) => Boolean(r.checked_in)).length;
+      let actualRoomNights = 0;
+      for (const r of rtRms) {
+        const rStays = staysByRoom[r.room_id] || [];
+        for (const d of timelineDays) {
+          if (rStays.some((st) => st.check_in <= d && d < st.check_out)) actualRoomNights += 1;
+        }
+      }
       const billCnt = mode === 'booked' ? bookedCnt : checkedCnt;
       const price = Number(rt.unit_price || 0);
-      const sub = billCnt * price * nights * discount;
+      const sub = mode === 'room_nights' ? (actualRoomNights * price * discount) : (billCnt * price * nights * discount);
       grandTotal += sub;
-      return { name: rt.name, price, bookedCnt, checkedCnt, billCnt, sub };
+      return { name: rt.name, price, bookedCnt, checkedCnt, actualRoomNights, billCnt, sub };
     });
 
     modalsHtml += `
@@ -551,10 +689,12 @@ function renderRoomsV2(project, board, guestMap) {
             <span>房费核算 · ${esc(feeHotel.name)}</span>
             <button type="button" class="btn-ghost-xs" data-action="rm2-close-fee-modal">关闭</button>
           </div>
+          <div class="meta-caption tabular" style="padding:4px 0 8px;">时间轴精确统计：已封账实住 <strong>${hNStat.closed_room_nights || 0}</strong> 间夜 · 未来预估 <strong>${hNStat.planned_room_nights || 0}</strong> 间夜 · 合计 <strong>${hNStat.total_room_nights || 0}</strong> 间夜</div>
           <div class="rm2-fee-controls">
             <label class="rm2-field">
               <span class="meta-caption">计费口径</span>
               <select class="lg-select" data-fee-field="billing_mode">
+                <option value="room_nights" ${mode === 'room_nights' ? 'selected' : ''}>按时间轴实际间夜数收费</option>
                 <option value="checked_in" ${mode === 'checked_in' ? 'selected' : ''}>按实际确认入住房间收费</option>
                 <option value="booked" ${mode === 'booked' ? 'selected' : ''}>按预定全部房间收费</option>
               </select>
@@ -570,23 +710,22 @@ function renderRoomsV2(project, board, guestMap) {
           </div>
           <table class="md-table lg-table tabular">
             <thead>
-              <tr><th>房型</th><th>单价</th><th>预定</th><th>已入住</th><th>计费间数</th><th>小计(元)</th></tr>
+              <tr><th>房型</th><th>单价</th><th>预定</th><th>实住间夜</th><th>小计(元)</th></tr>
             </thead>
             <tbody>
               ${breakdownRows.map((b) => `
                 <tr>
                   <td>${esc(b.name)}</td>
                   <td>${b.price > 0 ? `¥${b.price}` : '未填'}</td>
-                  <td>${b.bookedCnt}</td>
-                  <td>${b.checkedCnt}</td>
-                  <td><strong>${b.billCnt}</strong></td>
+                  <td>${b.bookedCnt}间</td>
+                  <td><strong>${b.actualRoomNights}</strong></td>
                   <td><strong>¥${b.sub.toFixed(0)}</strong></td>
                 </tr>
               `).join('')}
             </tbody>
           </table>
           <div class="rm2-modal-foot">
-            <span class="tabular" style="font-size:13px;">预计总房费：<strong style="font-size:15px;">¥${grandTotal.toFixed(0)}</strong>（按房间计费 · ${nights}晚 × ${(discount * 10).toFixed(1)}折）</span>
+            <span class="tabular" style="font-size:13px;">预计总房费：<strong style="font-size:15px;">¥${grandTotal.toFixed(0)}</strong>（${(discount * 10).toFixed(1)}折）</span>
             <div style="display:flex;gap:6px;">
               <button type="button" class="btn-secondary btn-xs" data-action="rm2-close-fee-modal">关闭</button>
               <button type="button" class="btn-primary btn-xs" data-action="rm2-save-fee-settings" data-id="${esc(project.id)}">保存核算口径</button>
@@ -594,6 +733,391 @@ function renderRoomsV2(project, board, guestMap) {
           </div>
         </div>
       </div>
+    `;
+  }
+
+  // Stay Edit & Split Hotel Modal
+  if (state.roomStayModal && state.roomStayModal.taskId === project.id) {
+    const st = stays.find((x) => x.stay_id === state.roomStayModal.stayId);
+    if (st) {
+      const g = guestMap[st.guest_id] || { name: st.guest_id };
+      const rm = roomById[st.room_id] || { room_no: st.room_id };
+      const otherRooms = rooms.filter((r) => r.room_id !== st.room_id);
+      const splitDays = timelineDays.filter((d) => d > st.check_in && d < st.check_out && !closedSet.has(d));
+      const endChoices = [...timelineDays.slice(1), addDaysYmd(timelineDays[timelineDays.length - 1], 1)];
+      modalsHtml += `
+        <div class="rm2-modal-backdrop" data-rm2-backdrop-close="stay">
+          <div class="rm2-modal rm2-modal-sm" data-stop-prop="1">
+            <div class="rm2-modal-head">
+              <span>入住段设置 · ${esc(g.name)}（${esc(rm.room_no || rm.room_id)} 房）</span>
+              <button type="button" class="btn-ghost-xs" data-action="rm2-close-stay-modal">关闭</button>
+            </div>
+            <div class="rm2-field-row">
+              <div class="rm2-field" style="flex:1;">
+                <label class="meta-caption">入住日期（首晚）</label>
+                <select class="lg-select" id="rm2StayEditIn">
+                  ${timelineDays.map((d) => `<option value="${esc(d)}" ${d === st.check_in ? 'selected' : ''}>${formatShortYmd(d)} (周${getWeekdayCn(d)})</option>`).join('')}
+                </select>
+              </div>
+              <div class="rm2-field" style="flex:1;">
+                <label class="meta-caption">退房日期（离店日）</label>
+                <select class="lg-select" id="rm2StayEditOut">
+                  ${endChoices.map((d) => `<option value="${esc(d)}" ${d === st.check_out ? 'selected' : ''}>${formatShortYmd(d)} (周${getWeekdayCn(d)})</option>`).join('')}
+                </select>
+              </div>
+            </div>
+            ${splitDays.length > 0 && otherRooms.length > 0 ? `
+              <div class="rm2-split-box">
+                <div class="meta-caption" style="margin-bottom:6px;color:var(--text-1);font-weight:600;">中途换酒店 / 换房（拆段）</div>
+                <div class="rm2-field-row">
+                  <div class="rm2-field" style="flex:1;">
+                    <label class="meta-caption">从哪天起切换</label>
+                    <select class="lg-select" id="rm2StaySplitDay">
+                      ${splitDays.map((d) => `<option value="${esc(d)}">${formatShortYmd(d)} 起</option>`).join('')}
+                    </select>
+                  </div>
+                  <div class="rm2-field" style="flex:1.4;">
+                    <label class="meta-caption">目标酒店房间</label>
+                    <select class="lg-select" id="rm2StaySplitRoom">
+                      ${otherRooms.map((r) => `<option value="${esc(r.room_id)}">${esc(r.hotel_name || '')} ${esc(r.room_no || r.room_id)} (${esc(r.room_type)})</option>`).join('')}
+                    </select>
+                  </div>
+                </div>
+                <div style="display:flex;justify-content:flex-end;margin-top:8px;">
+                  <button type="button" class="btn-secondary btn-xs" data-action="rm2-exec-split-stay" data-id="${esc(project.id)}" data-sid="${esc(st.stay_id)}">执行拆段换房</button>
+                </div>
+              </div>
+            ` : ''}
+            <div class="rm2-modal-foot">
+              <button type="button" class="btn-ghost-danger btn-xs" data-action="rm2-remove-stay" data-id="${esc(project.id)}" data-sid="${esc(st.stay_id)}">移回待分房</button>
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="btn-secondary btn-xs" data-action="rm2-close-stay-modal">取消</button>
+                <button type="button" class="btn-primary btn-xs" data-action="rm2-save-stay-dates" data-id="${esc(project.id)}" data-sid="${esc(st.stay_id)}">保存日期</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+  }
+
+  // Conflict Resolver Modal
+  if (state.roomConflictModal && state.roomConflictModal.taskId === project.id) {
+    const cf = stayConflicts.find((c) => c.conflict_id === state.roomConflictModal.conflictId) || stayConflicts[0];
+    if (cf) {
+      const cfStays = stays.filter((s) => (cf.stay_ids || []).includes(s.stay_id));
+      const freeRm = rooms.find((r) => {
+        if (r.room_id === cf.room_id) return false;
+        if (cf.hotel_id && r.hotel_id && r.hotel_id !== cf.hotel_id) return false;
+        const cap = Number(r.capacity || 2) + Number(r.extra_cap || 0);
+        const occ = (staysByRoom[r.room_id] || []).filter((s) => s.check_in <= cf.day && cf.day < s.check_out).length;
+        return occ < cap;
+      });
+      const targetStay = cfStays[cfStays.length - 1];
+      const earlyStay = cfStays[0];
+      modalsHtml += `
+        <div class="rm2-modal-backdrop" data-rm2-backdrop-close="conflict">
+          <div class="rm2-modal rm2-modal-sm" data-stop-prop="1">
+            <div class="rm2-modal-head">
+              <span style="color:#fca5a5;">${cf.kind === 'mixed_gender' ? '男女混住冲突' : '超员撞床冲突'} · ${esc(cf.room_no)} 房（${formatShortYmd(cf.day)} 晚）</span>
+              <button type="button" class="btn-ghost-xs" data-action="rm2-close-conflict-modal">关闭</button>
+            </div>
+            <div class="rm2-split-box">
+              <div class="meta-caption" style="color:var(--text-2);line-height:1.6;">
+                核定 ${cf.cap} 床，当前重叠 ${cf.count} 人：<br/>
+                ${cfStays.map((s) => {
+                  const g = guestMap[s.guest_id] || { name: s.guest_id };
+                  return `• <strong>${esc(g.name)}</strong>（${esc(g.gender || '未填')} · ${formatShortYmd(s.check_in)}–${formatShortYmd(s.check_out)}）`;
+                }).join('<br/>')}
+              </div>
+            </div>
+            <div class="rm2-solve-list">
+              ${freeRm && targetStay ? `
+                <button type="button" class="rm2-solve-btn" data-action="rm2-resolve-conflict" data-id="${esc(project.id)}" data-mode="move_whole" data-sid="${esc(targetStay.stay_id)}" data-trid="${esc(freeRm.room_id)}">
+                  <span><strong>方案 1：将 ${esc((guestMap[targetStay.guest_id] || {}).name || '')} 整体改排至空房 ${esc(freeRm.room_no || freeRm.room_id)}</strong><small>全程连住不换房（推荐）</small></span>
+                  <span class="rm2-solve-tag">一键执行</span>
+                </button>
+              ` : ''}
+              ${freeRm && earlyStay && earlyStay.check_in < cf.day ? `
+                <button type="button" class="rm2-solve-btn" data-action="rm2-resolve-conflict" data-id="${esc(project.id)}" data-mode="split_night" data-sid="${esc(earlyStay.stay_id)}" data-cday="${esc(cf.day)}" data-trid="${esc(freeRm.room_id)}">
+                  <span><strong>方案 2：仅将 ${esc((guestMap[earlyStay.guest_id] || {}).name || '')} ${formatShortYmd(cf.day)} 起拆段移至 ${esc(freeRm.room_no || freeRm.room_id)}</strong><small>保留此前已住记录，仅调冲突起止段</small></span>
+                  <span class="rm2-solve-tag">拆段过渡</span>
+                </button>
+              ` : ''}
+              ${cf.kind === 'overcap' ? `
+                <button type="button" class="rm2-solve-btn" data-action="rm2-resolve-conflict" data-id="${esc(project.id)}" data-mode="extra_bed" data-rid="${esc(cf.room_id)}">
+                  <span><strong>方案 3：${esc(cf.room_no)} 房临时加床（+1 床位）</strong><small>核定容量 ${cf.cap} → ${cf.cap + 1} 床</small></span>
+                  <span class="rm2-solve-tag">加床解决</span>
+                </button>
+              ` : ''}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+  }
+
+  // Night Audit / Pre-Day-Close Modal
+  if (state.roomDayCloseModal && state.roomDayCloseModal.taskId === project.id) {
+    const dm = state.roomDayCloseModal;
+    const unconf = dm.unconfirmed || [];
+    const resMap = dm.resolutions || {};
+    modalsHtml += `
+      <div class="rm2-modal-backdrop" data-rm2-backdrop-close="dayclose">
+        <div class="rm2-modal" data-stop-prop="1">
+          <div class="rm2-modal-head">
+            <span>日结封账前核对 · ${formatShortYmd(dm.day)} 晚</span>
+            <button type="button" class="btn-ghost-xs" data-action="rm2-close-dayclose-modal">取消</button>
+          </div>
+          <div class="meta-caption" style="padding-bottom:6px;">
+            当日还有 <strong>${unconf.length}</strong> 位已排房人员尚未确认实际入住，请逐一指定处理方式后再封账：
+          </div>
+          <div class="rm2-audit-list">
+            ${unconf.map((u) => {
+              const cur = resMap[u.stay_id] || 'checkin';
+              return `
+                <div class="rm2-audit-row">
+                  <div class="rm2-audit-info">
+                    <strong>${esc(u.name)}</strong>
+                    <span class="meta-caption">${esc(u.hotel_name)} ${esc(u.room_no)} · ${esc(u.dept)}</span>
+                  </div>
+                  <div class="rm2-audit-opts">
+                    <button type="button" class="lg-pill ${cur === 'checkin' ? 'is-active' : ''}" data-action="rm2-audit-pick" data-sid="${esc(u.stay_id)}" data-val="checkin">确认已到</button>
+                    <button type="button" class="lg-pill ${cur === 'defer_next_day' ? 'is-active' : ''}" data-action="rm2-audit-pick" data-sid="${esc(u.stay_id)}" data-val="defer_next_day">顺延明日</button>
+                    <button type="button" class="lg-pill ${cur === 'release' ? 'is-active' : ''}" data-action="rm2-audit-pick" data-sid="${esc(u.stay_id)}" data-val="release">取消释房</button>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+          <div class="rm2-modal-foot">
+            <span class="meta-caption">封账后当日将变为历史只读（可随时解锁重审）</span>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="btn-secondary btn-xs" data-action="rm2-close-dayclose-modal">返回检查</button>
+              <button type="button" class="btn-primary btn-xs" data-action="rm2-confirm-close-day" data-id="${esc(project.id)}">确认处理并封账</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  // Render View A: Daily Cards OR View B: Gantt Matrix
+  let boardBodyHtml = '';
+  if (viewMode === 'gantt') {
+    const selIdx = Math.max(0, timelineDays.indexOf(selectedDay));
+    const visibleDays = ganttZoom === 'week' && timelineDays.length > 7
+      ? timelineDays.slice(Math.max(0, selIdx - 2), Math.min(timelineDays.length, Math.max(0, selIdx - 2) + 7))
+      : timelineDays;
+    const colCount = visibleDays.length;
+    const dayIdxMap = Object.fromEntries(timelineDays.map((d, i) => [d, i]));
+    const firstVisIdx = dayIdxMap[visibleDays[0]] ?? 0;
+    const lastVisEndIdx = firstVisIdx + colCount;
+
+    boardBodyHtml = `
+      <div class="rm2-gantt-bar">
+        <span class="meta-caption">拖左侧待分房人员到任意房间行即可排入；点击入住条可调整日期或中途拆段换酒店</span>
+        ${timelineDays.length > 7 ? `
+          <div class="rm2-view-seg">
+            <button type="button" class="rm2-view-btn ${ganttZoom === 'all' ? 'is-active' : ''}" data-action="rm2-gantt-zoom" data-id="${esc(project.id)}" data-zoom="all">全周期 (${timelineDays.length}天)</button>
+            <button type="button" class="rm2-view-btn ${ganttZoom === 'week' ? 'is-active' : ''}" data-action="rm2-gantt-zoom" data-id="${esc(project.id)}" data-zoom="week">聚焦7天</button>
+          </div>
+        ` : ''}
+      </div>
+      <div class="rm2-gantt-wrap">
+        <div class="rm2-gantt-head" style="grid-template-columns:136px repeat(${colCount}, minmax(52px, 1fr));">
+          <div class="rm2-gantt-corner">房间 / 房型</div>
+          ${visibleDays.map((d) => {
+            const isC = stayConflicts.some((c) => c.day === d && (c.hotel_id === activeHotel.id || c.hotel_name === activeHotel.name));
+            return `
+              <button type="button" class="rm2-gantt-dcol ${d === selectedDay ? 'is-selected' : ''} ${closedSet.has(d) ? 'is-closed' : ''} ${isC ? 'has-conflict' : ''}" data-action="rm2-select-day" data-id="${esc(project.id)}" data-day="${esc(d)}">
+                <span class="tabular">${formatShortYmd(d)}</span>
+                <small>${closedSet.has(d) ? '已封' : `周${getWeekdayCn(d)}`}</small>
+              </button>
+            `;
+          }).join('')}
+        </div>
+        ${hotelRooms.map((rm) => {
+          const maxCap = Number(rm.capacity || 2) + Number(rm.extra_cap || 0);
+          const rmStays = (staysByRoom[rm.room_id] || []).slice().sort((a, b) => a.check_in.localeCompare(b.check_in));
+          const rmConflicts = stayConflicts.filter((c) => c.room_id === rm.room_id);
+          const laneEnds = [];
+          const placedBars = [];
+          for (const st of rmStays) {
+            const sIdx = dayIdxMap[st.check_in] ?? 0;
+            const eIdx = dayIdxMap[st.check_out] ?? timelineDays.length;
+            if (eIdx <= firstVisIdx || sIdx >= lastVisEndIdx) continue;
+            let lane = laneEnds.findIndex((endI) => endI <= sIdx);
+            if (lane === -1) {
+              lane = laneEnds.length;
+              laneEnds.push(eIdx);
+            } else {
+              laneEnds[lane] = eIdx;
+            }
+            const clipS = Math.max(sIdx, firstVisIdx);
+            const clipE = Math.min(eIdx, lastVisEndIdx);
+            placedBars.push({
+              st,
+              lane,
+              leftPct: ((clipS - firstVisIdx) / colCount) * 100,
+              widthPct: Math.max(1, ((clipE - clipS) / colCount) * 100),
+            });
+          }
+          const laneCnt = Math.max(maxCap, laneEnds.length);
+          const rowH = Math.max(48, laneCnt * 25 + 10);
+          return `
+            <div class="rm2-gantt-row" style="grid-template-columns:136px 1fr;min-height:${rowH}px;" data-rm2-room-card="${esc(rm.room_id)}" data-task-id="${esc(project.id)}">
+              <div class="rm2-gantt-rlabel">
+                <span class="tabular" style="font-weight:600;font-size:12px;">${esc(rm.room_no || rm.room_id)}</span>
+                <span class="meta-caption">${esc(rm.room_type)} · ${maxCap}床</span>
+              </div>
+              <div class="rm2-gantt-track" style="grid-template-columns:repeat(${colCount}, 1fr);min-height:${rowH}px;">
+                ${visibleDays.map((d) => {
+                  const isCf = rmConflicts.some((c) => c.day === d);
+                  return `<div class="rm2-gantt-cell ${d === selectedDay ? 'is-selected' : ''} ${closedSet.has(d) ? 'is-closed' : ''} ${isCf ? 'is-conflict' : ''}"></div>`;
+                }).join('')}
+                <div class="rm2-gantt-bars">
+                  ${placedBars.map(({ st, lane, leftPct, widthPct }) => {
+                    const g = guestMap[st.guest_id] || { name: st.guest_id, gender: '' };
+                    const isStaff = Number(g.is_staff || 0) === 1;
+                    const isOver = lane >= maxCap;
+                    const cls = isOver ? 'is-conflict' : isStaff ? 'is-staff' : (g.gender === '男' ? 'sex-male' : 'sex-female');
+                    const sw = st.switched_from ? '←换店 ' : st.switched_to ? '换店→ ' : '';
+                    return `
+                      <button type="button" class="rm2-gbar ${cls} ${matchedSeatedGuestIds.has(st.guest_id) ? 'is-search-hit' : ''}" style="left:calc(${leftPct}% + 2px);width:calc(${widthPct}% - 4px);top:${lane * 25 + 3}px;" data-action="rm2-open-stay-modal" data-id="${esc(project.id)}" data-sid="${esc(st.stay_id)}" title="${esc(g.name)} (${formatShortYmd(st.check_in)}–${formatShortYmd(st.check_out)}) 点击改日期或拆段换房">
+                        <span class="rm2-gbar-name"><i class="rm2-sex-dot ${g.gender === '男' ? 'male' : 'female'}"></i>${renderRoleBadge(g)}${esc(formatGuestDisplay(g, dupSet))}</span>
+                        ${sw ? `<span class="rm2-gbar-sub">${sw}</span>` : ''}
+                      </button>
+                    `;
+                  }).join('')}
+                  ${rmConflicts.map((c) => {
+                    const cIdx = dayIdxMap[c.day];
+                    if (cIdx === undefined || cIdx < firstVisIdx || cIdx >= lastVisEndIdx) return '';
+                    const leftPct = ((cIdx - firstVisIdx) / colCount) * 100;
+                    return `<button type="button" class="rm2-gantt-cf-pill" style="left:calc(${leftPct}% + 4px);" data-action="rm2-open-conflict" data-id="${esc(project.id)}" data-cid="${esc(c.conflict_id)}">冲突·解决</button>`;
+                  }).join('')}
+                </div>
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+  } else {
+    // View A: Daily Cards with Focus Filter Bar & Front-Desk Check-In
+    const focusBarHtml = `
+      <div class="rm2-focus-bar">
+        <div class="rm2-focus-pills">
+          <button type="button" class="lg-pill ${focusFilter === '' ? 'is-active' : ''}" data-action="rm2-focus-filter" data-id="${esc(project.id)}" data-focus="">全部 (${hotelRooms.length})</button>
+          <button type="button" class="lg-pill ${focusFilter === 'conflict' ? 'is-active' : ''} ${focusCntConflict > 0 ? 'is-warn' : ''}" data-action="rm2-focus-filter" data-id="${esc(project.id)}" data-focus="conflict">冲突 (${focusCntConflict})</button>
+          <button type="button" class="lg-pill ${focusFilter === 'unconfirmed' ? 'is-active' : ''}" data-action="rm2-focus-filter" data-id="${esc(project.id)}" data-focus="unconfirmed">未入住 (${focusCntUnconfirmed})</button>
+          <button type="button" class="lg-pill ${focusFilter === 'arriving' ? 'is-active' : ''}" data-action="rm2-focus-filter" data-id="${esc(project.id)}" data-focus="arriving">今日到 (${focusCntArriving})</button>
+          <button type="button" class="lg-pill ${focusFilter === 'departing' ? 'is-active' : ''}" data-action="rm2-focus-filter" data-id="${esc(project.id)}" data-focus="departing">明日退 (${focusCntDeparting})</button>
+          <button type="button" class="lg-pill ${focusFilter === 'empty' ? 'is-active' : ''}" data-action="rm2-focus-filter" data-id="${esc(project.id)}" data-focus="empty">有空床 (${focusCntEmpty})</button>
+        </div>
+        ${isSelectedDayClosed ? `<span class="rm2-sealed-note">${ICON_LOCK_CLOSED} ${formatShortYmd(selectedDay)} 已封账只读</span>` : ''}
+      </div>
+    `;
+
+    boardBodyHtml = `
+      ${focusBarHtml}
+      ${sortedTypes.map((rt) => {
+        const allRtRooms = hotelRooms.filter((r) => (r.room_type_id ? r.room_type_id === rt.id : r.room_type === rt.name));
+        const rtRooms = allRtRooms.filter((r) => {
+          const m = roomDayMeta[r.room_id];
+          if (!m) return true;
+          if (focusFilter === 'conflict') return m.hasConflict;
+          if (focusFilter === 'unconfirmed') return m.hasUnconfirmed;
+          if (focusFilter === 'arriving') return m.hasArriving;
+          if (focusFilter === 'departing') return m.hasDeparting;
+          if (focusFilter === 'empty') return m.hasEmpty;
+          return true;
+        });
+        if (focusFilter && rtRooms.length === 0) return '';
+        const rtCap = allRtRooms.reduce((s, r) => s + Number(r.capacity || 2) + Number(r.extra_cap || 0), 0);
+        const rtGuests = allRtRooms.reduce((s, r) => s + (roomDayMeta[r.room_id]?.activeStays.length || 0), 0);
+        const isTypeCollapsed = Boolean(collapsedTypes[rt.id || rt.name]);
+        return `
+          <div class="rm2-band">
+            <div class="rm2-band-head">
+              <button type="button" class="rm2-band-title rm2-band-toggle" data-action="rm2-toggle-type-fold" data-id="${esc(project.id)}" data-rtkey="${esc(rt.id || rt.name)}">
+                <span class="rm2-fold-caret">${isTypeCollapsed ? '▸' : '▾'}</span>
+                <span>${esc(rt.name)}</span>
+                <span class="meta-caption tabular">${rt.cap}人/间 · ${rtRooms.length}间 · ${formatShortYmd(selectedDay)}住 ${rtGuests}人/${rtCap}床${Number(rt.unit_price || 0) > 0 ? ` · ¥${rt.unit_price}/晚` : ''}</span>
+              </button>
+              <div class="rm2-band-actions">
+                ${allRtRooms.length > 0 ? (() => {
+                  const allLocked = allRtRooms.every((r) => Boolean(r.locked));
+                  const ridsStr = allRtRooms.map((r) => r.room_id).join(',');
+                  return `<button type="button" class="rm2-ico-btn ${allLocked ? 'is-locked' : ''}" data-action="rm2-batch-lock-type" data-id="${esc(project.id)}" data-rids="${esc(ridsStr)}" data-val="${allLocked ? '0' : '1'}" data-rtname="${esc(rt.name)}" data-tip="${allLocked ? `一键解锁全部${rt.name}` : `一键锁定全部${rt.name}（粗排跳过）`}">${allLocked ? ICON_LOCK_CLOSED : ICON_LOCK_OPEN}</button>`;
+                })() : ''}
+                <button type="button" class="btn-ghost-xs" data-action="rm2-add-one-room" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-hname="${esc(activeHotel.name)}" data-rtid="${esc(rt.id)}" data-rtname="${esc(rt.name)}" data-cap="${rt.cap}" data-price="${rt.unit_price || 0}">+ 新增房间</button>
+              </div>
+            </div>
+            ${isTypeCollapsed ? '' : `
+              <div class="rm2-grid">
+                ${rtRooms.map((rm) => {
+                  const meta = roomDayMeta[rm.room_id];
+                  const maxCap = meta.maxCap;
+                  const activeStays = meta.activeStays;
+                  const placeholders = meta.placeholders;
+                  const emptySlots = Math.max(0, maxCap - activeStays.length - placeholders.length);
+                  const isDense = maxCap > 2 || (activeStays.length + placeholders.length) > 2;
+                  const isSel = selectedIdSet.has(rm.room_id);
+                  const isLocked = Boolean(rm.locked);
+                  const dayCf = dayConflictByRoom[rm.room_id];
+                  const allArrived = activeStays.length > 0 && activeStays.every((st) => (st.checked_in_days || []).includes(selectedDay));
+                  const vState = dayCf ? 'conflict' : (isLocked ? 'locked' : activeStays.length === 0 ? 'empty' : activeStays.length < maxCap ? 'partial' : 'full');
+                  return `
+                    <div class="rm2-cell ${isSel ? 'is-selected' : ''} ${isLocked ? 'is-locked' : ''} ${allArrived ? 'is-checked-in' : ''}">
+                      <div class="rm2-cell-top">
+                        <input type="text" class="rm2-no-input tabular" data-rm2-room-no="${esc(rm.room_id)}" data-task-id="${esc(project.id)}" value="${esc(rm.room_no || rm.room_id)}" title="点击修改房号" />
+                        <div class="rm2-head-btns">
+                          <button type="button" class="rm2-ico-btn ${isLocked ? 'is-locked' : ''}" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="toggle_lock" data-rid="${esc(rm.room_id)}" data-tip="${isLocked ? '已锁定（粗排跳过）' : '锁定房间'}">${isLocked ? ICON_LOCK_CLOSED : ICON_LOCK_OPEN}</button>
+                          ${!isSelectedDayClosed ? `<button type="button" class="rm2-ico-btn" data-action="rm2-open-picker" data-id="${esc(project.id)}" data-rid="${esc(rm.room_id)}" data-tip="全局搜人调入本房">${ICON_PLUS_SM}</button>` : ''}
+                        </div>
+                      </div>
+                      <div
+                        class="rm2-card state-${vState} ${isSel ? 'is-selected' : ''} ${allArrived ? 'is-checked-in' : ''} ${dayCf ? 'is-conflict-room' : ''} ${matchedSeatedRoomIds.has(rm.room_id) ? 'is-search-hit-room' : ''}"
+                        data-rm2-room-card="${esc(rm.room_id)}"
+                        data-task-id="${esc(project.id)}"
+                      >
+                        <div class="rm2-slots ${isDense ? 'is-dense' : ''}">
+                          ${activeStays.map((st, idx) => {
+                            const g = guestMap[st.guest_id] || { name: st.guest_id, gender: '' };
+                            const sexCls = g.gender === '男' ? 'sex-male' : 'sex-female';
+                            const dotCls = g.gender === '男' ? 'male' : 'female';
+                            const disp = formatGuestDisplay(g, dupSet);
+                            const isCheckedToday = (st.checked_in_days || []).includes(selectedDay);
+                            const isSearchHit = matchedSeatedGuestIds.has(st.guest_id);
+                            const isOverflow = idx >= maxCap;
+                            const tagTxt = st.switched_from || st.switched_to ? '换' : (st.check_in === selectedDay ? '到' : (st.check_out === nextDayStr ? '退' : ''));
+                            return `
+                              <div class="rm2-slot-guest ${sexCls} ${isSearchHit ? 'is-search-hit' : ''} ${isOverflow ? 'is-overflow-slot' : ''}" draggable="${isSelectedDayClosed ? 'false' : 'true'}" data-rm2-drag-guest="${esc(st.guest_id)}" data-rm2-drop-guest="${esc(st.guest_id)}" data-rm2-drop-room="${esc(rm.room_id)}" data-task-id="${esc(project.id)}">
+                                <button type="button" class="rm2-ci-dot ${isCheckedToday ? 'is-done' : ''}" ${isSelectedDayClosed ? 'disabled' : ''} data-action="rm2-toggle-stay-ci" data-id="${esc(project.id)}" data-sid="${esc(st.stay_id)}" data-day="${esc(selectedDay)}" title="${isCheckedToday ? '已确认入住（点击取消）' : '点击确认当日实际入住'}">${isCheckedToday ? ICON_CHECK_SM : ''}</button>
+                                <span class="rm2-slot-txt rm2-slot-clickable" data-action="rm2-open-stay-modal" data-id="${esc(project.id)}" data-sid="${esc(st.stay_id)}" title="${esc(g.name)} (${formatShortYmd(st.check_in)}–${formatShortYmd(st.check_out)}) 点击改日期或换店"><i class="rm2-sex-dot ${dotCls}"></i>${renderRoleBadge(g)}<span class="tabular">${esc(disp)}</span>${tagTxt ? `<em class="rm2-day-micro">${tagTxt}</em>` : ''}</span>
+                                ${!isSelectedDayClosed ? `<button type="button" class="rm2-slot-x" data-action="rm2-remove-stay" data-id="${esc(project.id)}" data-sid="${esc(st.stay_id)}" title="移出房间">×</button>` : ''}
+                              </div>
+                            `;
+                          }).join('')}
+                          ${placeholders.map((sl, idx) => `
+                            <div class="rm2-slot-ph">
+                              <span class="rm2-slot-txt">${esc(sl.label || '单住占位')}</span>
+                              ${!isSelectedDayClosed ? `<button type="button" class="rm2-slot-x" data-action="rm2-rm-slot" data-id="${esc(project.id)}" data-rid="${esc(rm.room_id)}" data-idx="${idx}" title="移除占位">×</button>` : ''}
+                            </div>
+                          `).join('')}
+                          ${Array.from({ length: emptySlots }).map(() => `<div class="rm2-slot-empty" data-rm2-empty-slot="${esc(rm.room_id)}" data-task-id="${esc(project.id)}">空床</div>`).join('')}
+                          ${dayCf ? `<button type="button" class="rm2-cf-inline-btn" data-action="rm2-open-conflict" data-id="${esc(project.id)}" data-cid="${esc(dayCf.conflict_id)}">${dayCf.kind === 'mixed_gender' ? '混住' : `撞床 ${dayCf.count}/${dayCf.cap}`} · 解决</button>` : ''}
+                        </div>
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            `}
+          </div>
+        `;
+      }).join('')}
     `;
   }
 
@@ -607,12 +1131,15 @@ function renderRoomsV2(project, board, guestMap) {
       ` : `
         <aside class="rm2-pool" style="width:${state.roomPoolWidth || 216}px">
           <div class="rm2-pool-head">
-            <span>待分房 <strong class="tabular">${hasPoolFilter ? `${unassignedFiltered.length}/${unassignedAll.length}` : unassignedAll.length}</strong></span>
+            <div class="rm2-pool-scope-tabs">
+              <button type="button" class="rm2-scope-tab ${poolScope === 'day' ? 'is-active' : ''}" data-action="rm2-pool-scope" data-id="${esc(project.id)}" data-scope="day">${formatShortYmd(selectedDay)}待分 <strong class="tabular">${unassignedForDay.length}</strong></button>
+              <button type="button" class="rm2-scope-tab ${poolScope === 'all' ? 'is-active' : ''}" data-action="rm2-pool-scope" data-id="${esc(project.id)}" data-scope="all">全期 <strong class="tabular">${unassignedAllCycle.length}</strong></button>
+            </div>
             <button type="button" class="rm2-pool-collapse-btn" data-action="rm2-toggle-pool" data-id="${esc(project.id)}" data-tip="向左收起待分房列表">${ICON_POOL_COLLAPSE}</button>
           </div>
           <input type="text" class="rm2-input" data-rm2-search-id="${esc(project.id)}" value="${esc(state.roomSearchByTask?.[project.id] || '')}" placeholder="搜姓名 / 部门 / 尾号（已入房自动定位）…" />
           <select class="lg-select rm2-dept-select" data-rm2-dept-id="${esc(project.id)}">
-            <option value="">全部部门 (${unassignedAll.length})</option>
+            <option value="">全部部门 (${poolBase.length})</option>
             ${poolDepts.map((d) => `<option value="${esc(d)}" ${deptFilter === d ? 'selected' : ''}>${esc(d)}</option>`).join('')}
           </select>
           <div class="rm2-filter-single">
@@ -627,18 +1154,23 @@ function renderRoomsV2(project, board, guestMap) {
               const sexCls = g.gender === '男' ? 'sex-male' : 'sex-female';
               const dotCls = g.gender === '男' ? 'male' : 'female';
               const disp = formatGuestDisplay(g, dupSet);
+              const w = tripWindows[g.guest_id];
+              const spanTxt = w ? `${formatShortYmd(w.check_in)}–${formatShortYmd(w.check_out)} · ${w.nights}晚` : '';
               return `
-                <div class="rm2-guest-chip ${sexCls}" draggable="true" data-rm2-drag-guest="${esc(g.guest_id)}" data-task-id="${esc(project.id)}">
+                <div class="rm2-guest-chip ${sexCls}" draggable="${isSelectedDayClosed ? 'false' : 'true'}" data-rm2-drag-guest="${esc(g.guest_id)}" data-task-id="${esc(project.id)}">
                   <div class="rm2-name-row">
                     <i class="rm2-sex-dot ${dotCls}"></i>
                     ${renderRoleBadge(g)}
                     <span class="rm2-name-txt tabular">${esc(disp)}</span>
                     ${g.attendance_status === 'delayed' ? '<span class="rm2-late-tag">晚到</span>' : ''}
                   </div>
-                  <div class="rm2-guest-dept">${esc(g.dept || '')}</div>
+                  <div class="rm2-guest-dept-row">
+                    <span class="rm2-guest-dept">${esc(g.dept || '')}</span>
+                    ${spanTxt ? `<span class="rm2-stay-span tabular">${spanTxt}</span>` : ''}
+                  </div>
                 </div>
               `;
-            }).join('') : (!matchedSeatedGuests.length ? `<div class="meta-caption" style="text-align:center;padding:16px 4px;">${hasPoolFilter ? '未找到匹配人员' : '已全部入房<br/>可点左侧箭头收起'}</div>` : '')}
+            }).join('') : (!matchedSeatedGuests.length ? `<div class="meta-caption" style="text-align:center;padding:16px 4px;">${hasPoolFilter ? '未找到匹配人员' : (poolScope === 'day' ? `${formatShortYmd(selectedDay)} 待分已清零` : '全周期已全部排房')}</div>` : '')}
             ${matchedSeatedGuests.length ? `
               <div class="rm2-seated-hits">
                 <div class="rm2-seated-hits-title">已入房（点击定位）</div>
@@ -647,7 +1179,7 @@ function renderRoomsV2(project, board, guestMap) {
                   const dotCls = g.gender === '男' ? 'male' : 'female';
                   const disp = formatGuestDisplay(g, dupSet);
                   return `
-                    <button type="button" class="rm2-seated-hit-btn" data-action="rm2-locate-guest" data-id="${esc(project.id)}" data-hid="${esc(loc.hotelId)}" data-rid="${esc(loc.roomId)}">
+                    <button type="button" class="rm2-seated-hit-btn" data-action="rm2-locate-guest" data-id="${esc(project.id)}" data-hid="${esc(loc.hotelId)}" data-rid="${esc(loc.roomId)}" data-day="${esc(loc.checkIn || '')}">
                       <span class="rm2-name-row"><i class="rm2-sex-dot ${dotCls}"></i>${renderRoleBadge(g)}<span class="rm2-name-txt tabular">${esc(disp)}</span></span>
                       <span class="rm2-seated-loc tabular">${esc(loc.hotelName ? `${loc.hotelName} · ` : '')}${esc(loc.roomNo)}</span>
                     </button>
@@ -662,93 +1194,16 @@ function renderRoomsV2(project, board, guestMap) {
 
       <div class="rm2-main">
         ${hotelTabsBar}
-        <div class="rm2-canvas ${state.roomHotelSwitching ? 'is-hotel-switching' : ''}" data-rm2-canvas="${esc(project.id)}">
-        ${contextBarHtml}
-        ${sortedTypes.map((rt) => {
-          const rtRooms = hotelRooms.filter((r) => (r.room_type_id ? r.room_type_id === rt.id : r.room_type === rt.name));
-          const rtCap = rtRooms.reduce((s, r) => s + Number(r.capacity || 2) + Number(r.extra_cap || 0), 0);
-          const rtGuests = rtRooms.reduce((s, r) => s + (r.slots || []).filter((sl) => sl.type === 'guest').length, 0);
-          const rtPh = rtRooms.reduce((s, r) => s + (r.slots || []).filter((sl) => sl.type === 'placeholder').length, 0);
-          return `
-            <div class="rm2-band">
-              <div class="rm2-band-head">
-                <div class="rm2-band-title">
-                  <span>${esc(rt.name)}</span>
-                  <span class="meta-caption tabular">${rt.cap}人/间 · ${rtRooms.length}间 · 已住 ${rtGuests}人/${rtCap}床${rtPh > 0 ? ` · 占位 ${rtPh}` : ''}${Number(rt.unit_price || 0) > 0 ? ` · ¥${rt.unit_price}/晚` : ''}</span>
-                </div>
-                <div class="rm2-band-actions">
-                  ${rtRooms.length > 0 ? (() => {
-                    const allLocked = rtRooms.every((r) => Boolean(r.locked));
-                    const ridsStr = rtRooms.map((r) => r.room_id).join(',');
-                    return `<button type="button" class="rm2-ico-btn ${allLocked ? 'is-locked' : ''}" data-action="rm2-batch-lock-type" data-id="${esc(project.id)}" data-rids="${esc(ridsStr)}" data-val="${allLocked ? '0' : '1'}" data-rtname="${esc(rt.name)}" data-tip="${allLocked ? `一键解锁全部${rt.name}` : `一键锁定全部${rt.name}（粗排跳过）`}">${allLocked ? ICON_LOCK_CLOSED : ICON_LOCK_OPEN}</button>`;
-                  })() : ''}
-                  <button type="button" class="btn-ghost-xs" data-action="rm2-add-one-room" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-hname="${esc(activeHotel.name)}" data-rtid="${esc(rt.id)}" data-rtname="${esc(rt.name)}" data-cap="${rt.cap}" data-price="${rt.unit_price || 0}">+ 新增房间</button>
-                </div>
-              </div>
-              <div class="rm2-grid">
-                ${rtRooms.map((rm) => {
-                  const maxCap = Number(rm.capacity || 2) + Number(rm.extra_cap || 0);
-                  const slots = rm.slots || [];
-                  const emptySlots = Math.max(0, maxCap - slots.length);
-                  const vState = getRoomVisualState(rm, guestMap);
-                  const isDense = maxCap > 2 || slots.length > 2;
-                  const isSel = selectedIdSet.has(rm.room_id);
-                  const isCheckedIn = Boolean(rm.checked_in);
-                  const isLocked = Boolean(rm.locked);
-                  return `
-                    <div class="rm2-cell ${isSel ? 'is-selected' : ''} ${isLocked ? 'is-locked' : ''} ${isCheckedIn ? 'is-checked-in' : ''}">
-                      <div class="rm2-cell-top">
-                        <input type="text" class="rm2-no-input tabular" data-rm2-room-no="${esc(rm.room_id)}" data-task-id="${esc(project.id)}" value="${esc(rm.room_no || rm.room_id)}" title="点击修改房号" />
-                        <div class="rm2-head-btns">
-                          <button type="button" class="rm2-ico-btn ${isCheckedIn ? 'is-checkin' : ''}" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="toggle_checkin" data-rid="${esc(rm.room_id)}" data-tip="${isCheckedIn ? '已确认入住（点击取消）' : '确认实际入住'}">${ICON_CHECK_SM}</button>
-                          <button type="button" class="rm2-ico-btn ${isLocked ? 'is-locked' : ''}" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="toggle_lock" data-rid="${esc(rm.room_id)}" data-tip="${isLocked ? '已锁定（粗排跳过）' : '锁定房间'}">${isLocked ? ICON_LOCK_CLOSED : ICON_LOCK_OPEN}</button>
-                          <button type="button" class="rm2-ico-btn" data-action="rm2-open-picker" data-id="${esc(project.id)}" data-rid="${esc(rm.room_id)}" data-tip="全局搜人调入本房">${ICON_PLUS_SM}</button>
-                        </div>
-                      </div>
-                      <div
-                        class="rm2-card state-${vState} ${isSel ? 'is-selected' : ''} ${isCheckedIn ? 'is-checked-in' : ''} ${matchedSeatedRoomIds.has(rm.room_id) ? 'is-search-hit-room' : ''}"
-                        data-rm2-room-card="${esc(rm.room_id)}"
-                        data-task-id="${esc(project.id)}"
-                      >
-                        <div class="rm2-slots ${isDense ? 'is-dense' : ''}">
-                          ${slots.map((sl, idx) => {
-                            if (sl.type === 'placeholder') {
-                              return `
-                                <div class="rm2-slot-ph">
-                                  <span class="rm2-slot-txt">${esc(sl.label || '单住占位')}</span>
-                                  <button type="button" class="rm2-slot-x" data-action="rm2-rm-slot" data-id="${esc(project.id)}" data-rid="${esc(rm.room_id)}" data-idx="${idx}" title="移除占位">×</button>
-                                </div>
-                              `;
-                            }
-                            const g = guestMap[sl.guest_id] || { name: sl.guest_id, gender: '' };
-                            const sexCls = g.gender === '男' ? 'sex-male' : 'sex-female';
-                            const dotCls = g.gender === '男' ? 'male' : 'female';
-                            const disp = formatGuestDisplay(g, dupSet);
-                            const isSearchHit = matchedSeatedGuestIds.has(sl.guest_id);
-                            return `
-                              <div class="rm2-slot-guest ${sexCls} ${isSearchHit ? 'is-search-hit' : ''}" draggable="true" data-rm2-drag-guest="${esc(sl.guest_id)}" data-rm2-drop-guest="${esc(sl.guest_id)}" data-rm2-drop-room="${esc(rm.room_id)}" data-task-id="${esc(project.id)}">
-                                <span class="rm2-slot-txt"><i class="rm2-sex-dot ${dotCls}"></i>${renderRoleBadge(g)}<span class="tabular">${esc(disp)}</span></span>
-                                <button type="button" class="rm2-slot-x" data-action="rm2-rm-slot" data-id="${esc(project.id)}" data-rid="${esc(rm.room_id)}" data-idx="${idx}" title="移出房间">×</button>
-                              </div>
-                            `;
-                          }).join('')}
-                          ${Array.from({ length: emptySlots }).map(() => `<div class="rm2-slot-empty" data-rm2-empty-slot="${esc(rm.room_id)}" data-task-id="${esc(project.id)}">空床</div>`).join('')}
-                        </div>
-                      </div>
-                    </div>
-                  `;
-                }).join('')}
-              </div>
-            </div>
-          `;
-        }).join('')}
+        ${calendarRailHtml}
+        <div class="rm2-canvas ${state.roomHotelSwitching ? 'is-hotel-switching' : ''} ${isSelectedDayClosed ? 'is-day-closed' : ''}" data-rm2-canvas="${esc(project.id)}">
+          ${contextBarHtml}
+          ${boardBodyHtml}
         </div>
       </div>
     </div>
     ${modalsHtml}
   `;
 }
-
 export function renderLogisticsSubView(project, activeTab) {
   const board = state.logisticsBoards?.[project.id];
   if (!board) {

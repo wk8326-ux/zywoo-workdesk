@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import hashlib
 from itertools import product
 import json
@@ -96,6 +96,26 @@ def _col_letter_to_idx(letter: str) -> int | None:
 
 
 _YEAR_20XX_RE = re.compile(r"(?<!\d)(20[2-3]\d)(?!\d)")
+
+
+def _iter_iso_dates(start_str: str, end_str: str, *, max_days: int = 90) -> list[str]:
+    d1 = _parse_iso_ymd(start_str)
+    d2 = _parse_iso_ymd(end_str)
+    if not d1 or not d2 or d2 <= d1:
+        return []
+    out: list[str] = []
+    cur = d1
+    while cur < d2 and len(out) < max_days:
+        out.append(cur.isoformat())
+        cur = cur + timedelta(days=1)
+    return out
+
+
+def _add_days_iso(ymd: str, delta: int) -> str:
+    d = _parse_iso_ymd(ymd)
+    if not d:
+        return ymd
+    return (d + timedelta(days=delta)).isoformat()
 
 
 def _parse_iso_ymd(raw: str) -> date | None:
@@ -1406,6 +1426,24 @@ class LogisticsStore:
                 source_note TEXT DEFAULT '',
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS room_stays (
+                stay_id TEXT PRIMARY KEY,
+                guest_id TEXT NOT NULL,
+                room_id TEXT NOT NULL,
+                check_in TEXT NOT NULL,
+                check_out TEXT NOT NULL,
+                checked_in_days_json TEXT DEFAULT '[]',
+                status TEXT DEFAULT 'planned',
+                switched_from TEXT DEFAULT '',
+                switched_to TEXT DEFAULT '',
+                note TEXT DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS room_day_closes (
+                close_date TEXT PRIMARY KEY,
+                closed_at TEXT NOT NULL,
+                summary_json TEXT DEFAULT '{}'
+            );
             CREATE TABLE IF NOT EXISTS meals (
                 meal_id TEXT PRIMARY KEY,
                 meal_date TEXT DEFAULT '',
@@ -2670,10 +2708,31 @@ class LogisticsStore:
                             (json.dumps(new_slots, ensure_ascii=False), now, tf["transfer_id"]),
                         )
                         released_transfers += 1
+                closed_set = {
+                    str(r["close_date"])
+                    for r in conn.execute("SELECT close_date FROM room_day_closes").fetchall()
+                }
+                affected_rids: set[str] = set()
+                for st_row in conn.execute(
+                    "SELECT * FROM room_stays WHERE guest_id = ?",
+                    (guest_id,),
+                ).fetchall():
+                    days = _iter_iso_dates(st_row["check_in"], st_row["check_out"])
+                    kept_closed = [d for d in days if d in closed_set]
+                    affected_rids.add(st_row["room_id"])
+                    if not kept_closed:
+                        conn.execute("DELETE FROM room_stays WHERE stay_id = ?", (st_row["stay_id"],))
+                    else:
+                        new_in = kept_closed[0]
+                        new_out = _add_days_iso(kept_closed[-1], 1)
+                        conn.execute(
+                            "UPDATE room_stays SET check_in = ?, check_out = ?, updated_at = ? WHERE stay_id = ?",
+                            (new_in, new_out, now, st_row["stay_id"]),
+                        )
                 for rm in conn.execute("SELECT room_id, slots_json FROM rooms").fetchall():
                     slots = _normalize_slots(rm["slots_json"])
                     new_slots = [sl for sl in slots if not (sl["type"] == "guest" and sl["guest_id"] == guest_id)]
-                    if len(new_slots) != len(slots):
+                    if len(new_slots) != len(slots) or rm["room_id"] in affected_rids:
                         conn.execute(
                             "UPDATE rooms SET slots_json = ?, updated_at = ? WHERE room_id = ?",
                             (json.dumps(new_slots, ensure_ascii=False), now, rm["room_id"]),
@@ -2803,6 +2862,230 @@ class LogisticsStore:
 
         return {"hotels_count": len(normalized), "returned_guests": returned_guests}
 
+    # ------------------------------------------------------------------
+    # Dynamic Timeline Stays & Day-Close Helpers (v1.1.21)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _compute_guest_trip_windows(
+        guests: list[dict[str, Any]],
+        trips: list[dict[str, Any]],
+        stays: list[dict[str, Any]],
+    ) -> tuple[dict[str, dict[str, Any]], list[str]]:
+        arr_by_guest: dict[str, list[str]] = {}
+        dep_by_guest: dict[str, list[str]] = {}
+        all_dates: list[str] = []
+        for tr in trips:
+            gid = str(tr.get("guest_id") or "").strip()
+            td = str(tr.get("trip_date") or "").strip()
+            if not gid or not _parse_iso_ymd(td):
+                continue
+            all_dates.append(td)
+            if tr.get("direction") == "departure":
+                dep_by_guest.setdefault(gid, []).append(td)
+            else:
+                arr_by_guest.setdefault(gid, []).append(td)
+        for st in stays:
+            if _parse_iso_ymd(str(st.get("check_in") or "")):
+                all_dates.append(str(st["check_in"]))
+            if _parse_iso_ymd(str(st.get("check_out") or "")):
+                all_dates.append(str(st["check_out"]))
+
+        if all_dates:
+            min_d = min(all_dates)
+            max_d = max(all_dates)
+            if max_d <= min_d:
+                max_d = _add_days_iso(min_d, 2)
+        else:
+            today_s = date.today().isoformat()
+            min_d = today_s
+            max_d = _add_days_iso(today_s, 3)
+
+        windows: dict[str, dict[str, Any]] = {}
+        for g in guests:
+            gid = g["guest_id"]
+            arrs = sorted(arr_by_guest.get(gid) or [])
+            deps = sorted(dep_by_guest.get(gid) or [])
+            has_trip = bool(arrs or deps)
+            if arrs and deps:
+                ci = arrs[0]
+                co = deps[-1]
+                if co <= ci:
+                    co = _add_days_iso(ci, 1)
+            elif arrs:
+                ci = arrs[0]
+                co = max(_add_days_iso(ci, 1), max_d) if max_d > ci else _add_days_iso(ci, 1)
+            elif deps:
+                co = deps[-1]
+                ci = min(_add_days_iso(co, -1), min_d) if min_d < co else _add_days_iso(co, -1)
+            else:
+                ci = min_d
+                co = max_d if max_d > min_d else _add_days_iso(min_d, 1)
+            nights = len(_iter_iso_dates(ci, co))
+            windows[gid] = {
+                "check_in": ci,
+                "check_out": co,
+                "nights": max(1, nights),
+                "has_trip_dates": has_trip,
+            }
+
+        # Build timeline_days covering earliest check_in through latest night (check_out - 1)
+        all_ci = [w["check_in"] for w in windows.values() if _parse_iso_ymd(w["check_in"])]
+        all_co = [w["check_out"] for w in windows.values() if _parse_iso_ymd(w["check_out"])]
+        for st in stays:
+            if _parse_iso_ymd(str(st.get("check_in") or "")):
+                all_ci.append(str(st["check_in"]))
+            if _parse_iso_ymd(str(st.get("check_out") or "")):
+                all_co.append(str(st["check_out"]))
+        span_start = min(all_ci) if all_ci else min_d
+        span_end = max(all_co) if all_co else max_d
+        if span_end <= span_start:
+            span_end = _add_days_iso(span_start, 2)
+        timeline_days = _iter_iso_dates(span_start, span_end, max_days=45)
+        if not timeline_days:
+            timeline_days = [span_start]
+        return windows, timeline_days
+
+    @staticmethod
+    def _sync_room_slots_from_stays(conn: sqlite3.Connection, room_id: str, now: str) -> None:
+        rm = conn.execute("SELECT slots_json FROM rooms WHERE room_id = ?", (room_id,)).fetchone()
+        if not rm:
+            return
+        old_slots = _normalize_slots(rm["slots_json"])
+        placeholders = [sl for sl in old_slots if sl["type"] == "placeholder"]
+        stay_rows = conn.execute(
+            "SELECT DISTINCT guest_id FROM room_stays WHERE room_id = ? ORDER BY check_in, rowid",
+            (room_id,),
+        ).fetchall()
+        new_slots = [{"type": "guest", "guest_id": r["guest_id"]} for r in stay_rows] + placeholders
+        conn.execute(
+            "UPDATE rooms SET slots_json = ?, updated_at = ? WHERE room_id = ?",
+            (json.dumps(new_slots, ensure_ascii=False), now, room_id),
+        )
+
+    @classmethod
+    def _ensure_stays_hydrated(
+        cls,
+        conn: sqlite3.Connection,
+        guests: list[dict[str, Any]],
+        trips: list[dict[str, Any]],
+        rooms: list[dict[str, Any]],
+        now: str,
+    ) -> list[dict[str, Any]]:
+        stays = [dict(r) for r in conn.execute("SELECT * FROM room_stays ORDER BY check_in, rowid").fetchall()]
+        existing_pairs = {(s["room_id"], s["guest_id"]) for s in stays}
+        windows, _ = cls._compute_guest_trip_windows(guests, trips, stays)
+        valid_rids = {r["room_id"] for r in rooms}
+        # Clean orphaned stays whose room was deleted
+        orphan_ids = [s["stay_id"] for s in stays if s["room_id"] not in valid_rids]
+        if orphan_ids:
+            for sid in orphan_ids:
+                conn.execute("DELETE FROM room_stays WHERE stay_id = ?", (sid,))
+            stays = [s for s in stays if s["room_id"] in valid_rids]
+
+        inserted = False
+        for rm in rooms:
+            rid = rm["room_id"]
+            slots = _normalize_slots(rm.get("slots_json") if "slots_json" in rm else rm.get("slots", []))
+            rm_checked = bool(int(rm.get("checked_in") or 0))
+            for sl in slots:
+                if sl["type"] != "guest":
+                    continue
+                gid = sl["guest_id"]
+                if (rid, gid) in existing_pairs:
+                    continue
+                w = windows.get(gid)
+                if not w:
+                    today_s = date.today().isoformat()
+                    ci, co = today_s, _add_days_iso(today_s, 1)
+                else:
+                    ci, co = w["check_in"], w["check_out"]
+                days = _iter_iso_dates(ci, co)
+                ci_days = days if rm_checked else []
+                sid = f"stay_{rid}_{gid}_{uuid.uuid4().hex[:6]}"
+                conn.execute(
+                    """
+                    INSERT INTO room_stays(
+                        stay_id, guest_id, room_id, check_in, check_out,
+                        checked_in_days_json, status, switched_from, switched_to, note, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, '', '', '', ?)
+                    """,
+                    (
+                        sid, gid, rid, ci, co,
+                        json.dumps(ci_days, ensure_ascii=False),
+                        "checked_in" if rm_checked else "planned",
+                        now,
+                    ),
+                )
+                existing_pairs.add((rid, gid))
+                inserted = True
+        if inserted:
+            stays = [dict(r) for r in conn.execute("SELECT * FROM room_stays ORDER BY check_in, rowid").fetchall()]
+        for s in stays:
+            try:
+                parsed = json.loads(s.get("checked_in_days_json") or "[]")
+                s["checked_in_days"] = parsed if isinstance(parsed, list) else []
+            except Exception:
+                s["checked_in_days"] = []
+        return stays
+
+    @staticmethod
+    def _scan_stay_conflicts(
+        rooms: list[dict[str, Any]],
+        stays: list[dict[str, Any]],
+        guests: list[dict[str, Any]],
+        timeline_days: list[str],
+    ) -> list[dict[str, Any]]:
+        guest_map = {g["guest_id"]: g for g in guests}
+        stays_by_room: dict[str, list[dict[str, Any]]] = {}
+        for st in stays:
+            stays_by_room.setdefault(st["room_id"], []).append(st)
+        conflicts: list[dict[str, Any]] = []
+        for rm in rooms:
+            rid = rm["room_id"]
+            rm_stays = stays_by_room.get(rid) or []
+            if not rm_stays:
+                continue
+            max_cap = int(rm.get("capacity") or 2) + int(rm.get("extra_cap") or 0)
+            for day in timeline_days:
+                active = [s for s in rm_stays if s["check_in"] <= day < s["check_out"]]
+                if not active:
+                    continue
+                if len(active) > max_cap:
+                    conflicts.append({
+                        "conflict_id": f"{rid}_{day}_overcap",
+                        "kind": "overcap",
+                        "room_id": rid,
+                        "hotel_id": rm.get("hotel_id") or "",
+                        "hotel_name": rm.get("hotel_name") or "",
+                        "room_no": rm.get("room_no") or rid,
+                        "day": day,
+                        "cap": max_cap,
+                        "count": len(active),
+                        "stay_ids": [s["stay_id"] for s in active],
+                        "guest_ids": [s["guest_id"] for s in active],
+                    })
+                else:
+                    genders = {
+                        str((guest_map.get(s["guest_id"]) or {}).get("gender") or "").strip()
+                        for s in active
+                    }
+                    genders.discard("")
+                    if len(genders) > 1:
+                        conflicts.append({
+                            "conflict_id": f"{rid}_{day}_gender",
+                            "kind": "mixed_gender",
+                            "room_id": rid,
+                            "hotel_id": rm.get("hotel_id") or "",
+                            "hotel_name": rm.get("hotel_name") or "",
+                            "room_no": rm.get("room_no") or rid,
+                            "day": day,
+                            "cap": max_cap,
+                            "count": len(active),
+                            "stay_ids": [s["stay_id"] for s in active],
+                            "guest_ids": [s["guest_id"] for s in active],
+                        })
+        return conflicts
+
     def room_action(self, task_id: str, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         """Atomic interactive room actions for the v2 accommodation canvas."""
         act = str(action or "").strip().lower()
@@ -2820,7 +3103,11 @@ class LogisticsStore:
                 return []
 
         def _push_undo_snapshot(conn: sqlite3.Connection) -> None:
-            snap = [dict(r) for r in conn.execute("SELECT * FROM rooms ORDER BY rowid").fetchall()]
+            snap = {
+                "rooms": [dict(r) for r in conn.execute("SELECT * FROM rooms ORDER BY rowid").fetchall()],
+                "stays": [dict(r) for r in conn.execute("SELECT * FROM room_stays ORDER BY rowid").fetchall()],
+                "closes": [dict(r) for r in conn.execute("SELECT * FROM room_day_closes ORDER BY close_date").fetchall()],
+            }
             stack = _read_undo_stack(conn)
             stack.append(snap)
             if len(stack) > 15:
@@ -2835,8 +3122,39 @@ class LogisticsStore:
                 stack = _read_undo_stack(conn)
                 if not stack:
                     return {"status": "empty", "remaining": 0}
-                prev_rooms = stack.pop()
+                prev_snap = stack.pop()
+                prev_rooms = prev_snap["rooms"] if isinstance(prev_snap, dict) else prev_snap
+                prev_stays = prev_snap.get("stays") if isinstance(prev_snap, dict) else None
+                prev_closes = prev_snap.get("closes") if isinstance(prev_snap, dict) else None
                 conn.execute("DELETE FROM rooms")
+                if prev_stays is not None:
+                    conn.execute("DELETE FROM room_stays")
+                    for st in prev_stays:
+                        conn.execute(
+                            """
+                            INSERT INTO room_stays(
+                                stay_id, guest_id, room_id, check_in, check_out,
+                                checked_in_days_json, status, switched_from, switched_to, note, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                st.get("stay_id"), st.get("guest_id"), st.get("room_id"),
+                                st.get("check_in"), st.get("check_out"),
+                                st.get("checked_in_days_json") or "[]",
+                                st.get("status") or "planned",
+                                st.get("switched_from") or "",
+                                st.get("switched_to") or "",
+                                st.get("note") or "",
+                                st.get("updated_at") or now,
+                            ),
+                        )
+                if prev_closes is not None:
+                    conn.execute("DELETE FROM room_day_closes")
+                    for cl in prev_closes:
+                        conn.execute(
+                            "INSERT INTO room_day_closes(close_date, closed_at, summary_json) VALUES (?, ?, ?)",
+                            (cl.get("close_date"), cl.get("closed_at") or now, cl.get("summary_json") or "{}"),
+                        )
                 for rm in prev_rooms:
                     conn.execute(
                         """
@@ -2920,6 +3238,8 @@ class LogisticsStore:
                 "place_guest", "remove_slot", "remove_guest_from_all", "add_placeholder",
                 "extra_bed", "reduce_bed", "toggle_lock", "toggle_checkin",
                 "delete_room", "add_room", "clear_unlocked", "rough_assign", "batch_set_lock", "batch_checkin", "batch_delete",
+                "place_guest_stay", "update_stay_dates", "split_stay", "remove_stay",
+                "toggle_stay_day_checkin", "resolve_stay_conflict", "close_day", "reopen_day",
             ):
                 _push_undo_snapshot(conn)
 
@@ -3267,6 +3587,294 @@ class LogisticsStore:
                     )
                 return {"status": "ok", "placed": placed}
 
+            # --- v1.1.21 Timeline Stay & Day-Close Actions ---
+            if act == "place_guest_stay":
+                gid = str(data.get("guest_id") or "").strip()
+                rid = str(data.get("room_id") or "").strip()
+                if not gid or not rid:
+                    raise ValueError("缺少人员或目标房间 ID")
+                rm = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+                if not rm:
+                    raise ValueError("目标房间不存在")
+                guests_all = [dict(r) for r in conn.execute("SELECT * FROM guests WHERE status = 'active'").fetchall()]
+                trips_all = [dict(r) for r in conn.execute("SELECT * FROM trips").fetchall()]
+                rooms_all = [dict(r) for r in conn.execute("SELECT * FROM rooms").fetchall()]
+                stays_all = self._ensure_stays_hydrated(conn, guests_all, trips_all, rooms_all, now)
+                windows, _ = self._compute_guest_trip_windows(guests_all, trips_all, stays_all)
+                w = windows.get(gid) or {"check_in": date.today().isoformat(), "check_out": _add_days_iso(date.today().isoformat(), 1)}
+                ci = str(data.get("check_in") or w["check_in"]).strip()
+                co = str(data.get("check_out") or w["check_out"]).strip()
+                if not _parse_iso_ymd(ci) or not _parse_iso_ymd(co) or co <= ci:
+                    raise ValueError("入住或退房日期无效")
+                closed_set = {str(r["close_date"]) for r in conn.execute("SELECT close_date FROM room_day_closes").fetchall()}
+                stay_days = _iter_iso_dates(ci, co)
+                hit_closed = [d for d in stay_days if d in closed_set]
+                if hit_closed:
+                    raise ValueError(f"日期 {', '.join(hit_closed[:3])} 已封账锁定，如需补录请先解锁重审")
+                sid = f"stay_{rid}_{gid}_{uuid.uuid4().hex[:6]}"
+                conn.execute(
+                    """
+                    INSERT INTO room_stays(
+                        stay_id, guest_id, room_id, check_in, check_out,
+                        checked_in_days_json, status, switched_from, switched_to, note, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, '[]', 'planned', '', '', '', ?)
+                    """,
+                    (sid, gid, rid, ci, co, now),
+                )
+                self._sync_room_slots_from_stays(conn, rid, now)
+                return {"status": "ok", "stay_id": sid, "room_no": rm["room_no"] or rid, "check_in": ci, "check_out": co}
+
+            if act == "update_stay_dates":
+                sid = str(data.get("stay_id") or "").strip()
+                ci = str(data.get("check_in") or "").strip()
+                co = str(data.get("check_out") or "").strip()
+                st = conn.execute("SELECT * FROM room_stays WHERE stay_id = ?", (sid,)).fetchone()
+                if not st:
+                    raise ValueError("入住段不存在")
+                if not _parse_iso_ymd(ci) or not _parse_iso_ymd(co) or co <= ci:
+                    raise ValueError("退房日期必须晚于入住日期")
+                closed_set = {str(r["close_date"]) for r in conn.execute("SELECT close_date FROM room_day_closes").fetchall()}
+                old_days = set(_iter_iso_dates(st["check_in"], st["check_out"]))
+                new_days = set(_iter_iso_dates(ci, co))
+                changed_closed = sorted((old_days ^ new_days) & closed_set)
+                if changed_closed:
+                    raise ValueError(f"已封账日期 {', '.join(changed_closed[:3])} 不可修改，请先解锁重审")
+                conn.execute(
+                    "UPDATE room_stays SET check_in = ?, check_out = ?, updated_at = ? WHERE stay_id = ?",
+                    (ci, co, now, sid),
+                )
+                return {"status": "ok", "stay_id": sid}
+
+            if act == "split_stay":
+                sid = str(data.get("stay_id") or "").strip()
+                split_day = str(data.get("split_date") or "").strip()
+                target_rid = str(data.get("target_room_id") or "").strip()
+                st = conn.execute("SELECT * FROM room_stays WHERE stay_id = ?", (sid,)).fetchone()
+                if not st:
+                    raise ValueError("入住段不存在")
+                tgt_rm = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (target_rid,)).fetchone()
+                if not tgt_rm:
+                    raise ValueError("目标房间不存在")
+                if not (st["check_in"] < split_day < st["check_out"]):
+                    raise ValueError("拆段日期必须在入住与退房日期之间")
+                closed_set = {str(r["close_date"]) for r in conn.execute("SELECT close_date FROM room_day_closes").fetchall()}
+                second_days = _iter_iso_dates(split_day, st["check_out"])
+                hit_closed = [d for d in second_days if d in closed_set]
+                if hit_closed:
+                    raise ValueError(f"已封账日期 {', '.join(hit_closed[:3])} 不可拆段调整")
+                src_rm = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (st["room_id"],)).fetchone()
+                src_lbl = f"{(src_rm['hotel_name'] or '')[:4]} {src_rm['room_no'] or st['room_id']}".strip() if src_rm else st["room_id"]
+                tgt_lbl = f"{(tgt_rm['hotel_name'] or '')[:4]} {tgt_rm['room_no'] or target_rid}".strip()
+                orig_out = st["check_out"]
+                try:
+                    ci_days = json.loads(st["checked_in_days_json"] or "[]")
+                except Exception:
+                    ci_days = []
+                first_ci = [d for d in ci_days if d < split_day]
+                second_ci = [d for d in ci_days if d >= split_day]
+                conn.execute(
+                    "UPDATE room_stays SET check_out = ?, checked_in_days_json = ?, switched_to = ?, updated_at = ? WHERE stay_id = ?",
+                    (split_day, json.dumps(first_ci, ensure_ascii=False), tgt_lbl, now, sid),
+                )
+                new_sid = f"stay_{target_rid}_{st['guest_id']}_{uuid.uuid4().hex[:6]}"
+                conn.execute(
+                    """
+                    INSERT INTO room_stays(
+                        stay_id, guest_id, room_id, check_in, check_out,
+                        checked_in_days_json, status, switched_from, switched_to, note, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_sid, st["guest_id"], target_rid, split_day, orig_out,
+                        json.dumps(second_ci, ensure_ascii=False),
+                        st["status"] or "planned",
+                        src_lbl, st["switched_to"] or "", st["note"] or "", now,
+                    ),
+                )
+                self._sync_room_slots_from_stays(conn, st["room_id"], now)
+                self._sync_room_slots_from_stays(conn, target_rid, now)
+                return {"status": "split", "stay_id": sid, "new_stay_id": new_sid}
+
+            if act == "remove_stay":
+                sid = str(data.get("stay_id") or "").strip()
+                st = conn.execute("SELECT * FROM room_stays WHERE stay_id = ?", (sid,)).fetchone()
+                if not st:
+                    return {"status": "noop"}
+                closed_set = {str(r["close_date"]) for r in conn.execute("SELECT close_date FROM room_day_closes").fetchall()}
+                days = _iter_iso_dates(st["check_in"], st["check_out"])
+                kept_closed = [d for d in days if d in closed_set]
+                if not kept_closed:
+                    conn.execute("DELETE FROM room_stays WHERE stay_id = ?", (sid,))
+                else:
+                    conn.execute(
+                        "UPDATE room_stays SET check_in = ?, check_out = ?, updated_at = ? WHERE stay_id = ?",
+                        (kept_closed[0], _add_days_iso(kept_closed[-1], 1), now, sid),
+                    )
+                self._sync_room_slots_from_stays(conn, st["room_id"], now)
+                return {"status": "removed", "preserved_closed_nights": len(kept_closed)}
+
+            if act == "toggle_stay_day_checkin":
+                sid = str(data.get("stay_id") or "").strip()
+                day = str(data.get("day") or "").strip()
+                st = conn.execute("SELECT * FROM room_stays WHERE stay_id = ?", (sid,)).fetchone()
+                if not st:
+                    raise ValueError("入住段不存在")
+                if not (st["check_in"] <= day < st["check_out"]):
+                    raise ValueError("指定日期不在该入住段内")
+                is_closed = conn.execute("SELECT 1 FROM room_day_closes WHERE close_date = ?", (day,)).fetchone()
+                if is_closed:
+                    raise ValueError(f"{day} 已封账锁定，请先解锁重审")
+                try:
+                    ci_days = set(json.loads(st["checked_in_days_json"] or "[]"))
+                except Exception:
+                    ci_days = set()
+                if day in ci_days:
+                    ci_days.remove(day)
+                    checked = False
+                else:
+                    ci_days.add(day)
+                    checked = True
+                ci_sorted = sorted(ci_days)
+                conn.execute(
+                    "UPDATE room_stays SET checked_in_days_json = ?, status = ?, updated_at = ? WHERE stay_id = ?",
+                    (json.dumps(ci_sorted, ensure_ascii=False), "checked_in" if ci_sorted else "planned", now, sid),
+                )
+                return {"status": "ok", "checked_in": checked, "day": day}
+
+            if act == "resolve_stay_conflict":
+                mode = str(data.get("mode") or "").strip()
+                if mode == "extra_bed":
+                    rid = str(data.get("room_id") or "").strip()
+                    rm = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+                    if not rm:
+                        raise ValueError("房间不存在")
+                    conn.execute(
+                        "UPDATE rooms SET extra_cap = COALESCE(extra_cap, 0) + 1, updated_at = ? WHERE room_id = ?",
+                        (now, rid),
+                    )
+                    return {"status": "resolved", "mode": "extra_bed"}
+                if mode == "move_whole":
+                    sid = str(data.get("stay_id") or "").strip()
+                    tgt_rid = str(data.get("target_room_id") or "").strip()
+                    st = conn.execute("SELECT * FROM room_stays WHERE stay_id = ?", (sid,)).fetchone()
+                    if not st:
+                        raise ValueError("入住段不存在")
+                    old_rid = st["room_id"]
+                    conn.execute("UPDATE room_stays SET room_id = ?, updated_at = ? WHERE stay_id = ?", (tgt_rid, now, sid))
+                    self._sync_room_slots_from_stays(conn, old_rid, now)
+                    self._sync_room_slots_from_stays(conn, tgt_rid, now)
+                    return {"status": "resolved", "mode": "move_whole"}
+                if mode == "split_night":
+                    sid = str(data.get("stay_id") or "").strip()
+                    c_day = str(data.get("conflict_day") or "").strip()
+                    tgt_rid = str(data.get("target_room_id") or "").strip()
+                    st = conn.execute("SELECT * FROM room_stays WHERE stay_id = ?", (sid,)).fetchone()
+                    if not st:
+                        raise ValueError("入住段不存在")
+                    if c_day <= st["check_in"]:
+                        old_rid = st["room_id"]
+                        conn.execute("UPDATE room_stays SET room_id = ?, updated_at = ? WHERE stay_id = ?", (tgt_rid, now, sid))
+                        self._sync_room_slots_from_stays(conn, old_rid, now)
+                        self._sync_room_slots_from_stays(conn, tgt_rid, now)
+                    else:
+                        orig_out = st["check_out"]
+                        tgt_rm = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (tgt_rid,)).fetchone()
+                        src_rm = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (st["room_id"],)).fetchone()
+                        tgt_lbl = f"{(tgt_rm['room_no'] if tgt_rm else tgt_rid)}房"
+                        src_lbl = f"{(src_rm['room_no'] if src_rm else st['room_id'])}房"
+                        conn.execute(
+                            "UPDATE room_stays SET check_out = ?, switched_to = ?, updated_at = ? WHERE stay_id = ?",
+                            (c_day, tgt_lbl, now, sid),
+                        )
+                        new_sid = f"stay_{tgt_rid}_{st['guest_id']}_{uuid.uuid4().hex[:6]}"
+                        conn.execute(
+                            """
+                            INSERT INTO room_stays(
+                                stay_id, guest_id, room_id, check_in, check_out,
+                                checked_in_days_json, status, switched_from, switched_to, note, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, '[]', 'planned', ?, '', '', ?)
+                            """,
+                            (new_sid, st["guest_id"], tgt_rid, c_day, orig_out, src_lbl, now),
+                        )
+                        self._sync_room_slots_from_stays(conn, st["room_id"], now)
+                        self._sync_room_slots_from_stays(conn, tgt_rid, now)
+                    return {"status": "resolved", "mode": "split_night"}
+                raise ValueError(f"不支持的冲突解决模式：{mode}")
+
+            if act == "close_day":
+                c_day = str(data.get("day") or "").strip()
+                if not _parse_iso_ymd(c_day):
+                    raise ValueError("缺少有效的封账日期")
+                resolutions = data.get("resolutions") if isinstance(data.get("resolutions"), dict) else {}
+                force = bool(data.get("force", False))
+                guests_all = [dict(r) for r in conn.execute("SELECT * FROM guests WHERE status = 'active'").fetchall()]
+                trips_all = [dict(r) for r in conn.execute("SELECT * FROM trips").fetchall()]
+                rooms_all = [dict(r) for r in conn.execute("SELECT * FROM rooms").fetchall()]
+                stays_all = self._ensure_stays_hydrated(conn, guests_all, trips_all, rooms_all, now)
+                guest_map = {g["guest_id"]: g for g in guests_all}
+                room_map = {r["room_id"]: r for r in rooms_all}
+
+                # Apply resolutions first if provided
+                for sid, res_act in resolutions.items():
+                    st = next((x for x in stays_all if x["stay_id"] == sid), None)
+                    if not st:
+                        continue
+                    if res_act == "checkin":
+                        ci_set = set(st.get("checked_in_days") or [])
+                        ci_set.add(c_day)
+                        conn.execute(
+                            "UPDATE room_stays SET checked_in_days_json = ?, status = 'checked_in', updated_at = ? WHERE stay_id = ?",
+                            (json.dumps(sorted(ci_set), ensure_ascii=False), now, sid),
+                        )
+                    elif res_act == "defer_next_day":
+                        next_d = _add_days_iso(c_day, 1)
+                        if next_d < st["check_out"]:
+                            conn.execute(
+                                "UPDATE room_stays SET check_in = ?, updated_at = ? WHERE stay_id = ?",
+                                (next_d, now, sid),
+                            )
+                        else:
+                            conn.execute("DELETE FROM room_stays WHERE stay_id = ?", (sid,))
+                            self._sync_room_slots_from_stays(conn, st["room_id"], now)
+                    elif res_act == "release":
+                        conn.execute("DELETE FROM room_stays WHERE stay_id = ?", (sid,))
+                        self._sync_room_slots_from_stays(conn, st["room_id"], now)
+
+                # Re-read stays on c_day to see if any unconfirmed remain
+                stays_now = [dict(r) for r in conn.execute("SELECT * FROM room_stays WHERE check_in <= ? AND check_out > ?", (c_day, c_day)).fetchall()]
+                unconfirmed = []
+                for st in stays_now:
+                    try:
+                        ci_days = json.loads(st.get("checked_in_days_json") or "[]")
+                    except Exception:
+                        ci_days = []
+                    if c_day not in ci_days:
+                        g = guest_map.get(st["guest_id"]) or {}
+                        rm = room_map.get(st["room_id"]) or {}
+                        unconfirmed.append({
+                            "stay_id": st["stay_id"],
+                            "guest_id": st["guest_id"],
+                            "name": g.get("name") or st["guest_id"],
+                            "dept": g.get("dept") or "",
+                            "room_id": st["room_id"],
+                            "room_no": rm.get("room_no") or st["room_id"],
+                            "hotel_name": rm.get("hotel_name") or "",
+                        })
+                if unconfirmed and not force:
+                    return {"status": "needs_audit", "day": c_day, "unconfirmed": unconfirmed}
+
+                summary = {"checked_in_guests": len(stays_now) - len(unconfirmed), "total_guests": len(stays_now)}
+                conn.execute(
+                    "INSERT OR REPLACE INTO room_day_closes(close_date, closed_at, summary_json) VALUES (?, ?, ?)",
+                    (c_day, now, json.dumps(summary, ensure_ascii=False)),
+                )
+                return {"status": "closed", "day": c_day, "summary": summary}
+
+            if act == "reopen_day":
+                c_day = str(data.get("day") or "").strip()
+                conn.execute("DELETE FROM room_day_closes WHERE close_date = ?", (c_day,))
+                return {"status": "reopened", "day": c_day}
+
         raise ValueError(f"未知房间操作：{action}")
 
     # ------------------------------------------------------------------
@@ -3370,6 +3978,30 @@ class LogisticsStore:
         rooms_cf = sum(1 for c in conflicts if c.get("module") == "rooms")
         meals_cf = sum(1 for c in conflicts if c.get("module") == "meals")
 
+        with self._connect(task_id) as conn:
+            room_stays = self._ensure_stays_hydrated(conn, guests, trips, rooms, _now_iso())
+            closed_days = sorted(
+                str(r["close_date"])
+                for r in conn.execute("SELECT close_date FROM room_day_closes ORDER BY close_date").fetchall()
+            )
+        guest_trip_windows, timeline_days = self._compute_guest_trip_windows(guests, trips, room_stays)
+        stay_conflicts = self._scan_stay_conflicts(rooms, room_stays, guests, timeline_days)
+        closed_set = set(closed_days)
+        hotel_night_stats: dict[str, dict[str, int]] = {}
+        for rm in rooms:
+            hid = str(rm.get("hotel_id") or rm.get("hotel_name") or "主酒店")
+            st_box = hotel_night_stats.setdefault(hid, {"closed_room_nights": 0, "planned_room_nights": 0, "total_room_nights": 0})
+            rm_stays = [s for s in room_stays if s["room_id"] == rm["room_id"]]
+            if not rm_stays:
+                continue
+            for day in timeline_days:
+                if any(s["check_in"] <= day < s["check_out"] for s in rm_stays):
+                    st_box["total_room_nights"] += 1
+                    if day in closed_set:
+                        st_box["closed_room_nights"] += 1
+                    else:
+                        st_box["planned_room_nights"] += 1
+
         return {
             "view": view,
             "colors": colors,
@@ -3402,6 +4034,12 @@ class LogisticsStore:
                 "rooms_conflicts": rooms_cf,
                 "meals_conflicts": meals_cf,
             },
+            "room_stays": room_stays,
+            "closed_days": closed_days,
+            "timeline_days": timeline_days,
+            "guest_trip_windows": guest_trip_windows,
+            "stay_conflicts": stay_conflicts,
+            "hotel_night_stats": hotel_night_stats,
             "guests": guests,
             "trips": trips,
             "transfers": transfers,
