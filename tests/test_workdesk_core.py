@@ -229,5 +229,38 @@ class WorkdeskCoreTests(unittest.TestCase):
         self.assertIn("张三改签为12-25 CZ8949", prompt)
         self.assertIn("保障专属通路", prompt)
 
+    def test_v1116_prompts_optimizer_and_stdlib_imports(self) -> None:
+        from unittest.mock import patch
+
+        # 1. _resolve_chat_endpoint exercises re.search for versioned URLs
+        self.assertEqual(
+            WorkdeskStorage._resolve_chat_endpoint("https://api.example.com/v2"),
+            "https://api.example.com/v2/chat/completions",
+        )
+        self.assertEqual(
+            WorkdeskStorage._resolve_chat_endpoint("https://api.example.com"),
+            "https://api.example.com/v1/chat/completions",
+        )
+
+        # 2. _call_openai_compat_chat exercises time.monotonic() and JSON parsing
+        class _FakeResp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self):
+                return b'{"choices":[{"message":{"content":"polished text"}}]}'
+
+        with patch("urllib.request.urlopen", return_value=_FakeResp()):
+            content, latency_ms = self.storage._call_chat_completions(
+                base_url="https://api.example.com/v1",
+                api_key="sk-test",
+                model="gpt-4o-mini",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+        self.assertEqual(content, "polished text")
+        self.assertIsInstance(latency_ms, int)
+        self.assertGreaterEqual(latency_ms, 0)
+
 if __name__ == "__main__":
     unittest.main()
