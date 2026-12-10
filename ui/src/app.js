@@ -1890,6 +1890,7 @@ document.addEventListener('click', async (ev) => {
       if (!tid) return;
       state.roomSexFilterByTask[tid] = '';
       state.roomRoleFilterByTask[tid] = '';
+      state.roomDeptFilterByTask[tid] = '';
       render();
       break;
     }
@@ -2553,10 +2554,13 @@ document.addEventListener('click', async (ev) => {
             return !gStays.some((st) => st.check_in <= selDay && selDay < st.check_out);
           })
         : activeGuests.filter((g) => !(staysByGuest[g.guest_id] && staysByGuest[g.guest_id].length > 0));
+      const poolDepts = new Set(poolBase.map((g) => g.dept || '').filter(Boolean));
+      const effectiveDeptFilter = deptFilter && poolDepts.has(deptFilter) ? deptFilter : '';
+      if (deptFilter && !effectiveDeptFilter) state.roomDeptFilterByTask[tid] = '';
       const guestIds = poolBase
         .filter((g) => {
           if (sexFilter && g.gender !== sexFilter) return false;
-          if (deptFilter && (g.dept || '') !== deptFilter) return false;
+          if (effectiveDeptFilter && (g.dept || '') !== effectiveDeptFilter) return false;
           if (roleFilter === 'staff' && Number(g.is_staff || 0) !== 1) return false;
           if (roleFilter === 'client' && Number(g.is_staff || 0) === 1) return false;
           if (searchQ) {

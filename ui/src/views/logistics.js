@@ -353,10 +353,14 @@ function renderRoomsV2(project, board, guestMap) {
     });
 
   const poolDepts = Array.from(new Set(poolBase.map((g) => g.dept || '').filter(Boolean))).sort();
-  const hasPoolFilter = Boolean(sexFilter || deptFilter || roleFilter || searchQ);
+  const effectiveDeptFilter = deptFilter && poolDepts.includes(deptFilter) ? deptFilter : '';
+  if (deptFilter && !effectiveDeptFilter && state.roomDeptFilterByTask) {
+    state.roomDeptFilterByTask[project.id] = '';
+  }
+  const hasPoolFilter = Boolean(sexFilter || effectiveDeptFilter || roleFilter || searchQ);
   const unassignedFiltered = poolBase.filter((g) => {
     if (sexFilter && g.gender !== sexFilter) return false;
-    if (deptFilter && (g.dept || '') !== deptFilter) return false;
+    if (effectiveDeptFilter && (g.dept || '') !== effectiveDeptFilter) return false;
     if (roleFilter === 'staff' && Number(g.is_staff || 0) !== 1) return false;
     if (roleFilter === 'client' && Number(g.is_staff || 0) === 1) return false;
     if (searchQ) {
@@ -1185,7 +1189,7 @@ function renderRoomsV2(project, board, guestMap) {
           <input type="text" class="rm2-input" data-rm2-search-id="${esc(project.id)}" value="${esc(state.roomSearchByTask?.[project.id] || '')}" placeholder="搜姓名 / 部门 / 尾号（已入房自动定位）…" />
           <select class="lg-select rm2-dept-select" data-rm2-dept-id="${esc(project.id)}">
             <option value="">全部部门 (${poolBase.length})</option>
-            ${poolDepts.map((d) => `<option value="${esc(d)}" ${deptFilter === d ? 'selected' : ''}>${esc(d)}</option>`).join('')}
+            ${poolDepts.map((d) => `<option value="${esc(d)}" ${effectiveDeptFilter === d ? 'selected' : ''}>${esc(d)}</option>`).join('')}
           </select>
           <div class="rm2-filter-single">
             <button type="button" class="lg-pill ${!sexFilter && !roleFilter ? 'is-active' : ''}" data-action="rm2-filter-reset" data-id="${esc(project.id)}">全部</button>
