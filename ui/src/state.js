@@ -21,6 +21,15 @@ export const state = {
   quickRunnerBatch: { count: 0, max: 5, rotated_count: 0 },
   dataDir: '',
   canMessage: false,
+  isStandaloneWeb: (() => {
+    try {
+      if (typeof window !== 'undefined' && window.__ZYWOO_STANDALONE_WEB__) return true;
+      const host = typeof location !== 'undefined' ? location.hostname : '';
+      return (host === '127.0.0.1' || host === 'localhost') && window.self === window.top;
+    } catch {
+      return false;
+    }
+  })(),
   theme: (() => { try { return localStorage.getItem('zywoo_theme_preset_v1') || 'obsidian'; } catch { return 'obsidian'; } })(),
   themeMenuOpen: false,
   manualTheme: false,

@@ -21,6 +21,7 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
 from gemini_runner import GeminiCliRunner  # noqa: E402
+from web_bridge import LocalWebBridge  # noqa: E402
 from storage import (  # noqa: E402
     DEFAULT_DISCUSSION_MODEL,
     WorkdeskStorage,
@@ -55,10 +56,35 @@ def _error_result(message: str) -> types.CallToolResult:
     )
 
 
-def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskStorage]:
+def create_server(data_dir: Path, html_path: Path, web_port: int = 18765) -> tuple[FastMCP, WorkdeskStorage]:
     storage = WorkdeskStorage(data_dir)
     runner = GeminiCliRunner(storage)
     mcp = FastMCP("workdesk")
+
+    tool_registry: dict[str, Any] = {}
+    web_bridge = LocalWebBridge(
+        html_path=html_path,
+        tool_registry=tool_registry,
+        data_dir=data_dir,
+        preferred_port=web_port,
+    )
+    setattr(mcp, "_web_bridge", web_bridge)
+
+    _orig_mcp_tool = mcp.tool
+
+    def _register_tool(*d_args: Any, **d_kwargs: Any) -> Any:
+        inner = _orig_mcp_tool(*d_args, **d_kwargs)
+        explicit_name = d_kwargs.get("name")
+
+        def _wrap(fn: Any) -> Any:
+            tname = str(explicit_name or getattr(fn, "__name__", ""))
+            if tname:
+                tool_registry[tname] = fn
+            return inner(fn)
+
+        return _wrap
+
+    mcp.tool = _register_tool  # type: ignore[assignment]
 
     @mcp.resource(
         APP_URI,
@@ -1349,6 +1375,17 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
             },
         )
 
+    @mcp.tool(name="app_open_local_web", meta=APP_ONLY_META)
+    def app_open_local_web(project_id: str = "", subtab: str = "") -> types.CallToolResult:
+        url = web_bridge.open_in_browser(
+            project_id=str(project_id or "").strip(),
+            subtab=str(subtab or "").strip(),
+        )
+        return _ok_result(
+            f"已在本地浏览器打开：{url}",
+            {"ok": True, "url": url, "port": web_bridge.port},
+        )
+
     return mcp, storage
 
 
@@ -1427,10 +1464,37 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="zywoo工作节点 MCP App Server")
     parser.add_argument("--data-dir", type=Path, default=root_dir / "data")
     parser.add_argument("--html-path", type=Path, default=root_dir / "dist" / "app.html")
+    parser.add_argument("--web-port", type=int, default=18765, help="本地全屏网页工作台监听端口（仅 127.0.0.1）")
+    parser.add_argument("--web-only", action="store_true", help="仅启动本地全屏网页工作台（不启动 MCP stdio）")
+    parser.add_argument("--no-open", action="store_true", help="配合 --web-only 使用，启动时不自动打开浏览器")
     args = parser.parse_args()
 
-    mcp, storage = create_server(args.data_dir, args.html_path)
+    mcp, storage = create_server(args.data_dir, args.html_path, web_port=args.web_port)
     _start_reminder_daemon(storage)
+    web_bridge: LocalWebBridge | None = getattr(mcp, "_web_bridge", None)
+
+    if args.web_only:
+        assert web_bridge is not None
+        url = web_bridge.start()
+        print(f"[zywoo工作节点] 本地全屏工作台已启动：{url}", flush=True)
+        print(f"[zywoo工作节点] 共享本地数据目录：{args.data_dir.resolve()}", flush=True)
+        print("[zywoo工作节点] 按 Ctrl+C 停止服务（关闭窗口即退出）", flush=True)
+        if not args.no_open:
+            web_bridge.open_in_browser()
+        try:
+            while True:
+                time.sleep(1.0)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            web_bridge.stop()
+        return
+
+    if web_bridge is not None:
+        try:
+            web_bridge.start()
+        except Exception:
+            pass
     mcp.run(transport="stdio")
 
 

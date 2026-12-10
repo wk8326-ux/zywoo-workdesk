@@ -262,5 +262,64 @@ class WorkdeskCoreTests(unittest.TestCase):
         self.assertIsInstance(latency_ms, int)
         self.assertGreaterEqual(latency_ms, 0)
 
+    def test_v1137_local_web_bridge_serves_html_and_dispatches_tools(self) -> None:
+        import urllib.request
+        from web_bridge import LocalWebBridge
+
+        fake_html = self.data_dir.parent / "app.html"
+        fake_html.write_text("<!doctype html><html><head><title>t</title></head><body>ok</body></html>", encoding="utf-8")
+
+        def _fake_get_state() -> dict:
+            return {
+                "isError": False,
+                "content": [{"type": "text", "text": "ok"}],
+                "structuredContent": self.storage.get_snapshot(),
+            }
+
+        bridge = LocalWebBridge(
+            html_path=fake_html,
+            tool_registry={"app_get_state": _fake_get_state},
+            data_dir=self.data_dir,
+            preferred_port=0,
+        )
+        base_url = bridge.start()
+        try:
+            self.assertTrue(base_url.startswith("http://127.0.0.1:"))
+
+            with urllib.request.urlopen(f"{base_url}/api/health", timeout=5) as resp:
+                health = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(health["ok"])
+            self.assertEqual(health["mode"], "standalone_web")
+            self.assertEqual(health["tools"], 1)
+
+            with urllib.request.urlopen(f"{base_url}/?project=p1&tab=transfers", timeout=5) as resp:
+                html_out = resp.read().decode("utf-8")
+            self.assertIn("window.__ZYWOO_STANDALONE_WEB__=true;", html_out)
+
+            req = urllib.request.Request(
+                f"{base_url}/api/tool",
+                data=json.dumps({"name": "app_get_state", "arguments": {}}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                tool_res = json.loads(resp.read().decode("utf-8"))
+            self.assertFalse(tool_res["isError"])
+            self.assertIn("tasks", tool_res["structuredContent"])
+
+            bad_req = urllib.request.Request(
+                f"{base_url}/api/tool",
+                data=json.dumps({"name": "nonexistent_tool", "arguments": {}}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(bad_req, timeout=5) as resp:
+                bad_res = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(bad_res["isError"])
+            self.assertIn("未知工具", bad_res["content"][0]["text"])
+        finally:
+            bridge.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

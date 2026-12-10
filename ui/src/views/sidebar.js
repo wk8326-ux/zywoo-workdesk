@@ -351,6 +351,11 @@ export function renderSidebar() {
             </div>
           ` : ''}
         </div>
+        ${!state.isStandaloneWeb ? `
+          <button type="button" class="icon-btn" data-action="open-local-web" data-tip="在浏览器中全屏打开（共享本地实时数据）">
+            ${icon('external')}
+          </button>
+        ` : ''}
         <button type="button" class="icon-btn" data-action="open-modal" data-modal="settings" data-tip="工作台设置">
           ${icon('settings')}
         </button>
@@ -366,6 +371,7 @@ export function renderSidebar() {
         <button type="button" class="m-tab ${state.activeView === 'todo' ? 'active' : ''}" data-action="switch-view" data-view="todo">随笔</button>
       </div>
       <div class="mobile-actions">
+        ${!state.isStandaloneWeb ? `<button type="button" class="icon-btn" data-action="open-local-web" data-tip="在浏览器中全屏打开">${icon('external')}</button>` : ''}
         <button type="button" class="icon-btn" data-action="open-modal" data-modal="settings">${icon('settings')}</button>
       </div>
     </header>

@@ -16,7 +16,20 @@ const app = new App(
 );
 
 async function callAppTool(name, args = {}) {
-  const res = await app.callServerTool({ name, arguments: args });
+  let res;
+  if (state.isStandaloneWeb) {
+    const resp = await fetch('/api/tool', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, arguments: args || {} }),
+    });
+    if (!resp.ok) {
+      throw new Error(`本地服务响应异常（HTTP ${resp.status}）`);
+    }
+    res = await resp.json();
+  } else {
+    res = await app.callServerTool({ name, arguments: args });
+  }
   if (res?.isError) {
     const msg = res?.content?.[0]?.text || `操作失败：${name}`;
     throw new Error(msg);
@@ -148,7 +161,7 @@ async function refreshState(silent = true) {
       const curProj = getTask(activeTid);
       const finishedRun = prevStatus === 'running' && curProj?.status !== 'running';
       const summaryChanged = Boolean(curProj?.ai_summary) && String(curProj.ai_summary) !== prevSummary;
-      if (activeSub !== 'overview' && (finishedRun || summaryChanged)) {
+      if (activeSub !== 'overview' && (finishedRun || summaryChanged || (state.isStandaloneWeb && newSig !== prevSig))) {
         try {
           const bRes = await callAppTool('app_get_logistics_board', { task_id: activeTid });
           if (bRes?.structuredContent?.logistics_board) {
@@ -694,6 +707,19 @@ document.addEventListener('click', async (ev) => {
         }
       } else {
         render();
+      }
+      break;
+    }
+
+    case 'open-local-web': {
+      try {
+        const pid = state.activeView === 'project' ? String(state.activeProjectId || '') : '';
+        const sub = pid ? String(state.projectSubTab?.[pid] || '') : '';
+        const res = await callAppTool('app_open_local_web', { project_id: pid, subtab: sub });
+        const url = res?.structuredContent?.url || '';
+        showToast(url ? `已在浏览器打开：${url}` : '已在本地浏览器打开', 'ok');
+      } catch (err) {
+        showToast(err?.message || '打开本地浏览器工作台失败', 'alert');
       }
       break;
     }
@@ -4430,6 +4456,7 @@ setInterval(() => {
 
 let pollTick = 0;
 setInterval(() => {
+  if (typeof document !== 'undefined' && document.hidden) return;
   pollTick += 1;
   const hasRunning = state.tasks.some((t) => t.status === 'running');
   if (hasRunning || pollTick % 2 === 0) {
@@ -4468,6 +4495,40 @@ app.onhostcontextchanged = (ctx) => {
 async function bootstrap() {
   applyDocumentTheme(state.theme);
   render();
+  if (state.isStandaloneWeb) {
+    try {
+      document.title = 'zywoo工作节点 · 本地全屏工作台';
+      state.canMessage = false;
+      await refreshState(true);
+      const qs = new URLSearchParams(window.location.search || '');
+      const pid = qs.get('project') || '';
+      const tab = qs.get('tab') || '';
+      if (pid && getTask(pid)) {
+        state.activeView = 'project';
+        state.activeProjectId = pid;
+        state.sidebarProjectExpanded = state.sidebarProjectExpanded || {};
+        state.sidebarProjectExpanded[pid] = true;
+        if (tab) {
+          state.projectSubTab = state.projectSubTab || {};
+          state.projectSubTab[pid] = tab;
+          if (tab !== 'overview') {
+            try {
+              const bRes = await callAppTool('app_get_logistics_board', { task_id: pid, view: tab });
+              if (bRes?.structuredContent?.logistics_board) {
+                state.logisticsBoards[pid] = bRes.structuredContent.logistics_board;
+              }
+            } catch {
+              // ignore initial board load error
+            }
+          }
+        }
+        render();
+      }
+    } catch (err) {
+      showToast(err?.message || '本地工作台连接异常，请确认服务已启动', 'alert');
+    }
+    return;
+  }
   try {
     await app.connect();
     const ctx = app.getHostContext();
