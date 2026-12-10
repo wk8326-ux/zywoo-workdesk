@@ -454,7 +454,7 @@ function renderRoomsV2(project, board, guestMap) {
     const activeStays = (staysByRoom[rm.room_id] || []).filter((st) => st.check_in <= selectedDay && selectedDay < st.check_out);
     const placeholders = (rm.slots || []).filter((sl) => sl.type === 'placeholder');
     const hasConflict = Boolean(dayConflictByRoom[rm.room_id]);
-    const hasUnconfirmed = activeStays.some((st) => !(st.checked_in_days || []).includes(selectedDay));
+    const hasUnconfirmed = activeStays.some((st) => (st.check_in === selectedDay || st.check_out === nextDayStr) && !(st.checked_in_days || []).includes(selectedDay));
     const hasArriving = activeStays.some((st) => st.check_in === selectedDay);
     const hasDeparting = activeStays.some((st) => st.check_out === nextDayStr);
     const hasEmpty = activeStays.length + placeholders.length < maxCap;
@@ -1374,7 +1374,8 @@ function renderRoomsV2(project, board, guestMap) {
                   const isSel = selectedIdSet.has(rm.room_id);
                   const isLocked = Boolean(rm.locked);
                   const dayCf = dayConflictByRoom[rm.room_id];
-                  const allArrived = activeStays.length > 0 && activeStays.every((st) => (st.checked_in_days || []).includes(selectedDay));
+                  const isActionableStay = (st) => st.check_in === selectedDay || st.check_out === nextDayStr;
+                  const allArrived = activeStays.length > 0 && activeStays.some(isActionableStay) && activeStays.every((st) => !isActionableStay(st) || (st.checked_in_days || []).includes(selectedDay));
                   const vState = dayCf ? 'conflict' : (isLocked ? 'locked' : activeStays.length === 0 ? 'empty' : activeStays.length < maxCap ? 'partial' : 'full');
                   return `
                     <div class="rm2-cell ${isSel ? 'is-selected' : ''} ${isLocked ? 'is-locked' : ''} ${allArrived ? 'is-checked-in' : ''}">
@@ -1396,18 +1397,37 @@ function renderRoomsV2(project, board, guestMap) {
                         <div class="rm2-slots ${isDense ? 'is-dense' : ''}">
                           ${activeStays.map((st, idx) => {
                             const g = guestMap[st.guest_id] || { name: st.guest_id, gender: '' };
-                            const sexCls = g.gender === '男' ? 'sex-male' : 'sex-female';
-                            const dotCls = g.gender === '男' ? 'male' : 'female';
+                            const sexCls = g.gender === '男' ? 'sex-male' : (g.gender === '女' ? 'sex-female' : '');
                             const disp = formatGuestDisplay(g, dupSet);
                             const isCheckedToday = (st.checked_in_days || []).includes(selectedDay);
                             const isSearchHit = matchedSeatedGuestIds.has(st.guest_id);
                             const isOverflow = idx >= maxCap;
-                            const tagTxt = st.switched_from || st.switched_to ? '换' : (st.check_in === selectedDay ? '到' : (st.check_out === nextDayStr ? '退' : ''));
+                            const isArrDay = st.check_in === selectedDay;
+                            const isDepDay = st.check_out === nextDayStr;
+                            let ciCls = 'is-mid';
+                            let ciInner = '';
+                            let ciTitle = '续住中（无需重复确认）';
+                            let ciDisabled = true;
+                            if (isArrDay) {
+                              ciCls = `is-arrival ${isCheckedToday ? 'is-done' : ''}`;
+                              ciInner = isCheckedToday ? ICON_CHECK_SM : '到';
+                              ciTitle = isCheckedToday
+                                ? (st.switched_from ? `已确认换房入住（原 ${st.switched_from}，点击取消）` : '已确认入住（点击取消）')
+                                : (st.switched_from ? `换房入住（原 ${st.switched_from}）· 点击确认入住` : (isDepDay ? '当日入住 · 次日退房（点击确认入住）' : '今日到达 · 点击确认入住'));
+                              ciDisabled = isSelectedDayClosed;
+                            } else if (isDepDay) {
+                              ciCls = `is-checkout ${isCheckedToday ? 'is-done' : ''}`;
+                              ciInner = isCheckedToday ? ICON_CHECK_SM : '退';
+                              ciTitle = isCheckedToday
+                                ? (st.switched_to ? `已确认换房退房（次日换至 ${st.switched_to}，点击取消）` : '已确认退房（点击取消）')
+                                : (st.switched_to ? `换房退房（次日换至 ${st.switched_to}）· 点击确认退房` : '明日退房 · 点击确认退房');
+                              ciDisabled = isSelectedDayClosed;
+                            }
+                            const swNote = st.switched_from ? ` · 原${st.switched_from}换入` : (st.switched_to ? ` · 次日换至${st.switched_to}` : '');
                             return `
                               <div class="rm2-slot-guest ${sexCls} ${isSearchHit ? 'is-search-hit' : ''} ${isOverflow ? 'is-overflow-slot' : ''}" draggable="${isSelectedDayClosed ? 'false' : 'true'}" data-rm2-drag-guest="${esc(st.guest_id)}" data-rm2-drop-guest="${esc(st.guest_id)}" data-rm2-drop-room="${esc(rm.room_id)}" data-task-id="${esc(project.id)}">
-                                <button type="button" class="rm2-ci-dot ${isCheckedToday ? 'is-done' : ''}" ${isSelectedDayClosed ? 'disabled' : ''} data-action="rm2-toggle-stay-ci" data-id="${esc(project.id)}" data-sid="${esc(st.stay_id)}" data-day="${esc(selectedDay)}" title="${isCheckedToday ? '已确认入住（点击取消）' : '点击确认当日实际入住'}">${isCheckedToday ? ICON_CHECK_SM : ''}</button>
-                                <span class="rm2-slot-txt rm2-slot-clickable" data-action="rm2-open-stay-modal" data-id="${esc(project.id)}" data-sid="${esc(st.stay_id)}" title="${esc(g.name)} (${formatShortYmd(st.check_in)}–${formatShortYmd(st.check_out)}) 点击改日期或换店"><i class="rm2-sex-dot ${dotCls}"></i>${renderRoleBadge(g)}<span class="rm2-slot-name tabular">${esc(disp)}</span></span>
-                                ${tagTxt ? `<em class="rm2-day-micro">${tagTxt}</em>` : ''}
+                                <button type="button" class="rm2-ci-dot ${ciCls}" ${ciDisabled ? 'disabled' : ''} ${ciDisabled ? '' : `data-action="rm2-toggle-stay-ci" data-id="${esc(project.id)}" data-sid="${esc(st.stay_id)}" data-day="${esc(selectedDay)}"`} title="${esc(ciTitle)}">${ciInner}</button>
+                                <span class="rm2-slot-txt rm2-slot-clickable" data-action="rm2-open-stay-modal" data-id="${esc(project.id)}" data-sid="${esc(st.stay_id)}" title="${esc(g.name)} (${formatShortYmd(st.check_in)}–${formatShortYmd(st.check_out)}${swNote}) 点击改日期或换店">${renderRoleBadge(g)}<span class="rm2-slot-name tabular">${esc(disp)}</span></span>
                                 ${!isSelectedDayClosed ? `<button type="button" class="rm2-slot-x" data-action="rm2-remove-stay" data-id="${esc(project.id)}" data-sid="${esc(st.stay_id)}" title="移出房间">×</button>` : ''}
                               </div>
                             `;

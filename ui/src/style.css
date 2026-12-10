@@ -7092,12 +7092,20 @@ html.theme-animating * {
   border-color: transparent;
 }
 .rm2-slot-guest.sex-male {
-  background: rgba(56, 189, 248, 0.11);
-  border-color: transparent;
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.30);
 }
 .rm2-slot-guest.sex-female {
-  background: rgba(244, 114, 182, 0.11);
-  border-color: transparent;
+  background: rgba(244, 114, 182, 0.16);
+  border-color: rgba(244, 114, 182, 0.30);
+}
+[data-scheme="light"] .rm2-slot-guest.sex-male {
+  background: rgba(14, 165, 233, 0.13);
+  border-color: rgba(14, 165, 233, 0.28);
+}
+[data-scheme="light"] .rm2-slot-guest.sex-female {
+  background: rgba(236, 72, 153, 0.12);
+  border-color: rgba(236, 72, 153, 0.26);
 }
 .rm2-staff-ico {
   display: inline-flex;
@@ -7801,27 +7809,75 @@ html.theme-animating * {
   width: 10px;
 }
 
-/* Front-Desk Check-in Dot & Micro Tag on Daily Room Slots */
+/* Front-Desk Check-in / Check-out Circle (到=蓝 / 退=红 / 续住=灰) */
 .rm2-ci-dot {
-  width: 14px;
-  height: 14px;
+  width: 16px;
+  height: 16px;
   border-radius: 50%;
   border: 1px solid var(--border-strong);
   background: transparent;
   color: transparent;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
   cursor: pointer;
   padding: 0;
-  transition: background 120ms var(--ease), border-color 120ms var(--ease);
+  transition: background 120ms var(--ease), border-color 120ms var(--ease), color 120ms var(--ease), transform 120ms var(--ease);
 }
-.rm2-ci-dot:hover:not(:disabled) { border-color: #10b981; }
+.rm2-ci-dot.is-arrival {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: #3b82f6;
+  color: #93c5fd;
+}
+.rm2-ci-dot.is-arrival:hover:not(:disabled) {
+  background: rgba(59, 130, 246, 0.36);
+  border-color: #60a5fa;
+  color: #dbeafe;
+}
+.rm2-ci-dot.is-checkout {
+  background: rgba(239, 68, 68, 0.22);
+  border-color: #ef4444;
+  color: #fca5a5;
+}
+.rm2-ci-dot.is-checkout:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.36);
+  border-color: #f87171;
+  color: #fee2e2;
+}
+.rm2-ci-dot.is-mid {
+  background: rgba(148, 163, 184, 0.08);
+  border-color: rgba(148, 163, 184, 0.24);
+  color: transparent;
+  cursor: default;
+  opacity: 0.52;
+}
 .rm2-ci-dot.is-done {
-  background: rgba(16, 185, 129, 0.22);
+  background: rgba(16, 185, 129, 0.24);
   border-color: #10b981;
   color: #34d399;
+}
+.rm2-ci-dot.is-done:hover:not(:disabled) {
+  background: rgba(16, 185, 129, 0.36);
+  border-color: #34d399;
+}
+[data-scheme="light"] .rm2-ci-dot.is-arrival {
+  background: rgba(59, 130, 246, 0.14);
+  border-color: #2563eb;
+  color: #1d4ed8;
+}
+[data-scheme="light"] .rm2-ci-dot.is-checkout {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: #dc2626;
+  color: #b91c1c;
+}
+[data-scheme="light"] .rm2-ci-dot.is-done {
+  background: rgba(16, 185, 129, 0.16);
+  border-color: #059669;
+  color: #047857;
 }
 .rm2-ci-dot svg { width: 9px; height: 9px; }
 .rm2-slot-clickable { cursor: pointer; }
