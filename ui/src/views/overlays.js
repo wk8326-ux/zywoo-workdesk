@@ -1296,7 +1296,10 @@ function renderLanSettingsTab() {
   if (draft) {
     const seenH = new Set();
     for (const pid of (draft.allowed_projects || [])) {
-      for (const h of (projectHotels[pid] || [])) {
+      const hList = (projectHotels[pid] && projectHotels[pid].length)
+        ? projectHotels[pid]
+        : (state.logisticsBoards?.[pid]?.hotels_config || state.logisticsBoards?.[pid]?.hotels || []);
+      for (const h of hList) {
         if (h.id && !seenH.has(h.id)) {
           seenH.add(h.id);
           draftHotels.push({ id: h.id, name: h.name, proj: projectMap[pid] || '' });

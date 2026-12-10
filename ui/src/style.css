@@ -9219,8 +9219,14 @@ html.theme-animating * {
   white-space: nowrap;
 }
 .modal-card-wide {
-  max-width: 640px !important;
-  width: min(94vw, 640px) !important;
+  max-width: min(94vw, 620px) !important;
+  width: min(94vw, 620px) !important;
+  box-sizing: border-box;
+}
+.modal-card-wide .modal-body {
+  overflow-x: hidden;
+  max-height: 78vh;
+  overflow-y: auto;
 }
 .lan-settings-head {
   display: flex;
@@ -9334,7 +9340,7 @@ html.theme-animating * {
 }
 .lan-draft-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   gap: 10px;
 }
 .lan-draft-sec {
@@ -9377,7 +9383,8 @@ html.theme-animating * {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   padding: 5px 8px;
   border-radius: 7px;
   background: var(--bg-panel);

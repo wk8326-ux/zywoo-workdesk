@@ -822,14 +822,30 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
             if not tid:
                 continue
             try:
-                lg = self._load_logistics(tid)
-                hotels = lg.get("hotels") if isinstance(lg, dict) else []
-                if isinstance(hotels, list) and hotels:
-                    out[tid] = [
-                        {"id": str(h.get("id") or ""), "name": str(h.get("name") or "")}
-                        for h in hotels
-                        if isinstance(h, dict) and h.get("id")
-                    ]
+                board = self.logistics.get_board(tid, view="rooms")
+                hotels = (board.get("hotels_config") or board.get("hotels") or []) if isinstance(board, dict) else []
+                items: list[dict[str, str]] = []
+                seen: set[str] = set()
+                if isinstance(hotels, list):
+                    for h in hotels:
+                        if not isinstance(h, dict):
+                            continue
+                        hid = str(h.get("id") or "").strip()
+                        hname = str(h.get("name") or "").strip()
+                        if hid and hid not in seen:
+                            seen.add(hid)
+                            items.append({"id": hid, "name": hname or hid})
+                if not items and isinstance(board, dict):
+                    for r in (board.get("rooms") or []):
+                        if not isinstance(r, dict):
+                            continue
+                        hname = str(r.get("hotel_name") or "").strip()
+                        hid = str(r.get("hotel_id") or (f"legacy_{hname}" if hname else "")).strip()
+                        if hid and hid not in seen:
+                            seen.add(hid)
+                            items.append({"id": hid, "name": hname or hid})
+                if items:
+                    out[tid] = items
             except Exception:
                 pass
         return out

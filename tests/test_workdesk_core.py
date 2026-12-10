@@ -362,6 +362,15 @@ class WorkdeskCoreTests(unittest.TestCase):
         p2 = self.storage.create_task("其他内部项目", workspace_dir=str(ws2))
         _q = self.storage.create_task("临时快办")
 
+        # Save two hotels on p1 and verify list_project_hotels_summary discovers them
+        self.storage.logistics.save_hotels_config(p1["id"], [
+            {"id": "h1", "name": "国际大酒店", "rooms": []},
+            {"id": "h2", "name": "商贸酒店", "rooms": []},
+        ])
+        ph = self.storage.list_project_hotels_summary()
+        self.assertIn(p1["id"], ph)
+        self.assertEqual([h["name"] for h in ph[p1["id"]]], ["国际大酒店", "商贸酒店"])
+
         # Bind a fake master file to p1
         master_file = self.data_dir.parent / "黑河总表.xlsx"
         master_file.write_bytes(b"FAKE-XLSX-BYTES")

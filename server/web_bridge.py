@@ -219,7 +219,7 @@ def authorize_lan_tool_call(
                     try:
                         board = storage.get_logistics_board(task_id)
                         rooms_by_id = {r.get("room_id"): r for r in (board.get("rooms") or []) if isinstance(r, dict)}
-                        hotels_by_id = {h.get("id"): h.get("name") for h in (board.get("hotels") or []) if isinstance(h, dict)}
+                        hotels_by_id = {h.get("id"): h.get("name") for h in (board.get("hotels_config") or board.get("hotels") or []) if isinstance(h, dict)}
                         for st in (board.get("room_stays") or []):
                             if not isinstance(st, dict) or st.get("guest_id") != gid:
                                 continue
@@ -280,7 +280,7 @@ def _filter_logistics_board_for_account(board: dict[str, Any], account: dict[str
         return board
 
     out = dict(board)
-    all_hotels = [h for h in (board.get("hotels") or []) if isinstance(h, dict)]
+    all_hotels = [h for h in (board.get("hotels_config") or board.get("hotels") or []) if isinstance(h, dict)]
     all_rooms = [r for r in (board.get("rooms") or []) if isinstance(r, dict)]
     all_stays = [s for s in (board.get("room_stays") or []) if isinstance(s, dict)]
 
@@ -303,18 +303,22 @@ def _filter_logistics_board_for_account(board: dict[str, Any], account: dict[str
     visible_room_ids = {str(r.get("room_id") or "") for r in visible_rooms}
     visible_stays = [s for s in all_stays if str(s.get("room_id") or "") in visible_room_ids]
 
-    out["hotels"] = visible_hotels
+    if "hotels_config" in board:
+        out["hotels_config"] = visible_hotels
+    if "hotels" in board:
+        out["hotels"] = visible_hotels
     out["rooms"] = visible_rooms
     out["room_stays"] = visible_stays
     out["all_hotel_names"] = hotel_name_map
     out["other_hotel_locked_guests"] = other_locked
     out["restricted_hotel_ids"] = allowed_hotels
 
-    if isinstance(board.get("hotel_capacity_conflicts"), list):
-        out["hotel_capacity_conflicts"] = [
-            c for c in board["hotel_capacity_conflicts"]
-            if isinstance(c, dict) and str(c.get("hotel_id") or "") in allowed_hotels
-        ]
+    for cf_key in ("hotel_cap_conflicts", "hotel_capacity_conflicts"):
+        if isinstance(board.get(cf_key), list):
+            out[cf_key] = [
+                c for c in board[cf_key]
+                if isinstance(c, dict) and str(c.get("hotel_id") or "") in allowed_hotels
+            ]
     return out
 
 
