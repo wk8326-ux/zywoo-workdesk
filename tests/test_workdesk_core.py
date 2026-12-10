@@ -321,5 +321,32 @@ class WorkdeskCoreTests(unittest.TestCase):
             bridge.stop()
 
 
+    def test_v1138_local_web_bridge_port_collision_auto_steps(self) -> None:
+        import socket
+        from web_bridge import DEFAULT_WEB_PORT, LocalWebBridge
+
+        self.assertEqual(DEFAULT_WEB_PORT, 28765)
+        fake_html = self.data_dir.parent / "app.html"
+        fake_html.write_text("<!doctype html><html><head></head><body>ok</body></html>", encoding="utf-8")
+
+        occupier = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        occupier.bind(("127.0.0.1", 0))
+        occupier.listen(1)
+        busy_port = occupier.getsockname()[1]
+        bridge = LocalWebBridge(
+            html_path=fake_html,
+            tool_registry={},
+            data_dir=self.data_dir,
+            preferred_port=busy_port,
+        )
+        try:
+            url = bridge.start()
+            self.assertTrue(url.startswith("http://127.0.0.1:"))
+            self.assertNotEqual(bridge.port, busy_port)
+        finally:
+            bridge.stop()
+            occupier.close()
+
+
 if __name__ == "__main__":
     unittest.main()

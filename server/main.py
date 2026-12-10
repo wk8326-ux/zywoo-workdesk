@@ -21,7 +21,7 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
 from gemini_runner import GeminiCliRunner  # noqa: E402
-from web_bridge import LocalWebBridge  # noqa: E402
+from web_bridge import DEFAULT_WEB_PORT, LocalWebBridge  # noqa: E402
 from storage import (  # noqa: E402
     DEFAULT_DISCUSSION_MODEL,
     WorkdeskStorage,
@@ -56,7 +56,7 @@ def _error_result(message: str) -> types.CallToolResult:
     )
 
 
-def create_server(data_dir: Path, html_path: Path, web_port: int = 18765) -> tuple[FastMCP, WorkdeskStorage]:
+def create_server(data_dir: Path, html_path: Path, web_port: int = DEFAULT_WEB_PORT) -> tuple[FastMCP, WorkdeskStorage]:
     storage = WorkdeskStorage(data_dir)
     runner = GeminiCliRunner(storage)
     mcp = FastMCP("workdesk")
@@ -1464,7 +1464,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="zywoo工作节点 MCP App Server")
     parser.add_argument("--data-dir", type=Path, default=root_dir / "data")
     parser.add_argument("--html-path", type=Path, default=root_dir / "dist" / "app.html")
-    parser.add_argument("--web-port", type=int, default=18765, help="本地全屏网页工作台监听端口（仅 127.0.0.1）")
+    parser.add_argument("--web-port", type=int, default=int(os.environ.get("ZYWOO_WEB_PORT") or DEFAULT_WEB_PORT), help="本地全屏网页工作台监听端口（仅 127.0.0.1）")
     parser.add_argument("--web-only", action="store_true", help="仅启动本地全屏网页工作台（不启动 MCP stdio）")
     parser.add_argument("--no-open", action="store_true", help="配合 --web-only 使用，启动时不自动打开浏览器")
     args = parser.parse_args()

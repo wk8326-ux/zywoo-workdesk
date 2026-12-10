@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import socket
 import threading
 import webbrowser
 from http import HTTPStatus
@@ -76,6 +77,24 @@ def invoke_registered_tool(
         }
 
 
+DEFAULT_WEB_PORT = 28765
+
+
+class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
+    """Prevent Windows SO_REUSEADDR silent port-collision with already-bound processes."""
+
+    allow_reuse_address = False
+    daemon_threads = True
+
+    def server_bind(self) -> None:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
+
+
 class LocalWebBridge:
     """Thread-safe loopback-only HTTP server for full-screen browser access."""
 
@@ -85,7 +104,7 @@ class LocalWebBridge:
         tool_registry: dict[str, Callable[..., Any]],
         *,
         data_dir: Path | None = None,
-        preferred_port: int = 18765,
+        preferred_port: int = DEFAULT_WEB_PORT,
     ) -> None:
         self.html_path = Path(html_path)
         self.tool_registry = tool_registry
@@ -196,15 +215,18 @@ class LocalWebBridge:
                     self._send_json(result, status=200)
 
             httpd: ThreadingHTTPServer | None = None
-            for cand_port in (self.preferred_port, 0):
+            candidates: list[int] = []
+            if self.preferred_port > 0:
+                candidates.extend(range(self.preferred_port, min(self.preferred_port + 11, 65535)))
+            candidates.append(0)
+            for cand_port in candidates:
                 try:
-                    httpd = ThreadingHTTPServer(("127.0.0.1", cand_port), _Handler)
+                    httpd = _ExclusiveThreadingHTTPServer(("127.0.0.1", cand_port), _Handler)
                     break
                 except OSError:
                     if cand_port == 0:
                         raise
             assert httpd is not None
-            httpd.daemon_threads = True
             self._httpd = httpd
             self._port = int(httpd.server_address[1])
             self._thread = threading.Thread(
