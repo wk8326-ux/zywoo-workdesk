@@ -1418,5 +1418,120 @@ class LogisticsEngineTests(unittest.TestCase):
         # g1 still has a stay in hA (12/23-12/24), so hydration backfills hA; assign g3 to hB then delete to verify pure unassigned return
         self.assertIn(g1_rec4["assigned_hotel_id"], ("", "hA"))
 
+
+    def test_v1131_multileg_dedup_destination_anchor_and_rooms_window(self) -> None:
+        """v1.1.31: Multi-leg extraction, (date, code) deduplication, destination-anchored primary leg,
+        Rooms check-in/check-out window alignment, and Stage 0 self-heal."""
+        import domains.logistics as lg_mod
+
+        raw_arr = (
+            "一、12月23周三CA1643航班首度T3机场8:15出发；10:15太平T2抵达；"
+            "二、12月25日周五 成都EU2795太平T2出发7:50，9:00点抵达瑷珲机场。\n"
+            "二、12月25日周五\n"
+            "成都EU2795太平T2出发7:50，9:00点抵达瑷珲机场。"
+        )
+        raw_dep = (
+            "一、12月27日周日 成都EU2796瑷珲机场10:00出发，11:15抵达太平T2；"
+            "二、12月28日周一 CA1644太平T2 13:00出发，15:10抵达首都T3"
+        )
+
+        # 1. Direct _parse_raw_trip_cell check on user's verbatim arrival & departure multi-leg examples
+        pa = lg_mod._parse_raw_trip_cell(
+            "",
+            raw_arr,
+            direction="arrival",
+            start_at="2026-12-23",
+            due_at="2026-12-28",
+            default_year=2026,
+            task_title="2026黑河寒区试验接待",
+        )
+        self.assertEqual(pa["parse_status"], "clean")
+        self.assertEqual(pa["trip_date"], "2026-12-25")
+        self.assertEqual(pa["transport_no"], "EU2795")
+        self.assertEqual(
+            pa["legs"],
+            [
+                {"date": "2026-12-23", "code": "CA1643", "is_primary": False},
+                {"date": "2026-12-25", "code": "EU2795", "is_primary": True},
+            ],
+        )
+
+        pd = lg_mod._parse_raw_trip_cell(
+            "",
+            raw_dep,
+            direction="departure",
+            start_at="2026-12-23",
+            due_at="2026-12-28",
+            default_year=2026,
+            task_title="2026黑河寒区试验接待",
+        )
+        self.assertEqual(pd["parse_status"], "clean")
+        self.assertEqual(pd["trip_date"], "2026-12-27")
+        self.assertEqual(pd["transport_no"], "EU2796")
+        self.assertEqual(
+            pd["legs"],
+            [
+                {"date": "2026-12-27", "code": "EU2796", "is_primary": True},
+                {"date": "2026-12-28", "code": "CA1644", "is_primary": False},
+            ],
+        )
+
+        # 2. Full sync_trips_from_master + get_board + Rooms window alignment
+        master_ml = self.ws / "黑河多段中转_v1131.xlsx"
+        _write_minimal_xlsx(
+            master_ml,
+            [
+                ["姓名", "部门", "性别", "手机号", "去程时间", "去程航班号", "返程时间", "返程航班号", "备注"],
+                ["林晓", "试验一部", "男", "13800001131", "", raw_arr, "", raw_dep, ""],
+            ],
+        )
+        t_ml = self.storage.create_task(title="2026黑河寒区试验接待", workspace_dir=str(self.ws))
+        tid = t_ml["id"]
+        self.storage.update_task_meta(tid, master_file=str(master_ml), start_at="2026-12-23", due_at="2026-12-28")
+        self.storage.sync_logistics_guests(tid)
+        res = self.storage.sync_logistics_trips_from_master(
+            tid,
+            column_map={"arr_time_col": "E", "arr_no_col": "F", "dep_time_col": "G", "dep_no_col": "H", "remark_col": "I"},
+        )
+        self.assertEqual(res["cleaned"], 2)
+
+        store = self.storage.logistics
+        board = store.get_board(tid)
+        arr_tr = next(t for t in board["trips"] if t["direction"] == "arrival")
+        dep_tr = next(t for t in board["trips"] if t["direction"] == "departure")
+        self.assertEqual(arr_tr["trip_date"], "2026-12-25")
+        self.assertEqual(arr_tr["transport_no"], "EU2795")
+        self.assertEqual(len(arr_tr["legs"]), 2)
+        self.assertEqual(dep_tr["trip_date"], "2026-12-27")
+        self.assertEqual(dep_tr["transport_no"], "EU2796")
+        self.assertEqual(len(dep_tr["legs"]), 2)
+
+        # Rooms timeline window MUST be 2026-12-25 ~ 2026-12-27 (excluding 12/23-24 Harbin layover & 12/28 transit)
+        gid = board["guests"][0]["guest_id"]
+        win = board["guest_trip_windows"][gid]
+        self.assertEqual(win["check_in"], "2026-12-25")
+        self.assertEqual(win["check_out"], "2026-12-27")
+
+        # 3. Stage 0 self-heal in apply_flight_templates upgrades legacy 'CA1643 / EU2795' + empty legs_json row
+        with store._connect(tid) as conn:
+            conn.execute(
+                "UPDATE trips SET trip_date = '2026-12-23', transport_no = 'CA1643 / EU2795', legs_json = '[]' WHERE trip_id = ?",
+                (arr_tr["trip_id"],),
+            )
+        heal_res = store.apply_flight_templates(
+            tid,
+            fetch_remote=False,
+            start_at="2026-12-23",
+            due_at="2026-12-28",
+            task_title="2026黑河寒区试验接待",
+        )
+        self.assertGreaterEqual(heal_res["healed_dirty"], 1)
+        board2 = store.get_board(tid)
+        arr_tr2 = next(t for t in board2["trips"] if t["direction"] == "arrival")
+        self.assertEqual(arr_tr2["trip_date"], "2026-12-25")
+        self.assertEqual(arr_tr2["transport_no"], "EU2795")
+        self.assertEqual(len(arr_tr2["legs"]), 2)
+        self.assertEqual(board2["guest_trip_windows"][gid]["check_in"], "2026-12-25")
+
 if __name__ == "__main__":
     unittest.main()

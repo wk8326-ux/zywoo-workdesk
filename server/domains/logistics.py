@@ -402,8 +402,181 @@ def _resolve_connecting_legs(legs_info: list[dict[str, Any] | None]) -> list[dic
     return list(best_chain) if best_chain is not None else [cl[0] for cl in cand_lists]
 
 
+_CITY_AIRPORT_ALIASES: dict[str, tuple[str, ...]] = {
+    "黑河": ("黑河", "瑷珲", "HEK"),
+    "哈尔滨": ("哈尔滨", "太平", "HRB"),
+    "北京": ("北京", "首都", "大兴", "PEK", "PKX"),
+    "上海": ("上海", "虹桥", "浦东", "SHA", "PVG"),
+    "广州": ("广州", "白云", "CAN"),
+    "深圳": ("深圳", "宝安", "SZX"),
+    "成都": ("成都", "双流", "天府", "CTU", "TFU"),
+    "海拉尔": ("海拉尔", "呼伦贝尔", "东山", "HLD"),
+    "牙克石": ("牙克石", "海拉尔", "东山"),
+    "漠河": ("漠河", "古莲", "OHE"),
+    "三亚": ("三亚", "凤凰", "SYX"),
+    "海口": ("海口", "美兰", "HAK"),
+    "西安": ("西安", "咸阳", "XIY"),
+    "杭州": ("杭州", "萧山", "HGH"),
+    "重庆": ("重庆", "江北", "CKG"),
+    "昆明": ("昆明", "长水", "KMG"),
+    "乌鲁木齐": ("乌鲁木齐", "地窝堡", "天山", "URC"),
+    "长春": ("长春", "龙嘉", "CGQ"),
+    "沈阳": ("沈阳", "桃仙", "SHE"),
+    "大连": ("大连", "周水子", "DLC"),
+    "青岛": ("青岛", "胶东", "TAO"),
+    "南京": ("南京", "禄口", "NKG"),
+    "武汉": ("武汉", "天河", "WUH"),
+    "长沙": ("长沙", "黄花", "CSX"),
+    "厦门": ("厦门", "高崎", "XMN"),
+    "拉萨": ("拉萨", "贡嘎", "LXA"),
+    "桂林": ("桂林", "两江", "KWL"),
+    "丽江": ("丽江", "三义", "LJG"),
+    "西双版纳": ("西双版纳", "嘎洒", "JHG"),
+    "敦煌": ("敦煌", "莫高", "DNH"),
+}
+
+
+def _infer_dest_keywords(task_title: str) -> tuple[str, ...]:
+    """Infer project destination city & airport keywords from task_title."""
+    title = str(task_title or "").strip()
+    if not title:
+        return ()
+    kws: list[str] = []
+    for city, aliases in _CITY_AIRPORT_ALIASES.items():
+        if city in title or any(a in title for a in aliases):
+            for a in aliases:
+                if a not in kws:
+                    kws.append(a)
+    return tuple(kws)
+
+
+def _extract_trip_legs(
+    text: str,
+    *,
+    direction: str = "arrival",
+    start_at: str = "",
+    due_at: str = "",
+    default_year: int = 0,
+    task_title: str = "",
+) -> list[dict[str, Any]]:
+    """Extract ordered, deduplicated (date, code) trip legs and mark destination-anchored primary leg.
+
+    Handles messy multi-leg / cross-day layover text (e.g., Beijing->Harbin on 12/23, Harbin->Heihe
+    on 12/25 with pasted duplicate lines) by:
+      1. Matching all YYYY-MM-DD / M月D日 date tokens and flight/train codes with character spans;
+      2. Binding each code to its nearest preceding date token (or nearest following date if none precedes);
+      3. Deduplicating by (date, code) in order while merging surrounding context snippets;
+      4. Selecting the primary leg anchored to the project destination city (from task_title),
+         falling back to last leg for 'arrival' and first leg for 'departure'.
+    """
+    src = str(text or "").strip()
+    if not src:
+        return []
+
+    # 1. Collect all date spans (YMD first, then non-overlapping MD)
+    date_spans: list[tuple[int, int, str]] = []
+    for m in _DATE_YMD_RE.finditer(src):
+        y, mm, dd = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 2000 <= y <= 2099 and 1 <= mm <= 12 and 1 <= dd <= 31:
+            date_spans.append((m.start(), m.end(), f"{y:04d}-{mm:02d}-{dd:02d}"))
+    for m in _DATE_MD_RE.finditer(src):
+        ms, me = m.start(), m.end()
+        if any(not (me <= ds or ms >= de) for ds, de, _ in date_spans):
+            continue
+        mm, dd = int(m.group(1)), int(m.group(2))
+        if 1 <= mm <= 12 and 1 <= dd <= 31:
+            y = _resolve_year_for_md(mm, dd, start_at=start_at, due_at=due_at, default_year=default_year)
+            date_spans.append((ms, me, f"{y:04d}-{mm:02d}-{dd:02d}"))
+    date_spans.sort(key=lambda x: x[0])
+
+    # 2. Collect all flight/train code matches
+    code_matches = [(m.start(), m.end(), m.group(1).upper()) for m in _FLIGHT_OR_TRAIN_RE.finditer(src)]
+    if not code_matches:
+        return []
+
+    # 3. Bind each code to nearest preceding date (fallback: nearest following date) & deduplicate
+    dedup_legs: list[dict[str, Any]] = []
+    key_to_idx: dict[tuple[str, str], int] = {}
+    for i, (cs, ce, code) in enumerate(code_matches):
+        leg_date = ""
+        for ds, de, ymd in date_spans:
+            if de <= cs:
+                leg_date = ymd
+            else:
+                break
+        if not leg_date and date_spans:
+            for ds, de, ymd in date_spans:
+                if ds >= ce:
+                    leg_date = ymd
+                    break
+        ctx_start = code_matches[i - 1][1] if i > 0 else 0
+        ctx_end = code_matches[i + 1][0] if i + 1 < len(code_matches) else len(src)
+        ctx = src[ctx_start:ctx_end]
+
+        key = (leg_date, code)
+        if key in key_to_idx:
+            dedup_legs[key_to_idx[key]]["_ctx"] += " " + ctx
+            continue
+        key_to_idx[key] = len(dedup_legs)
+        dedup_legs.append({
+            "date": leg_date,
+            "code": code,
+            "is_primary": False,
+            "_ctx": ctx,
+        })
+
+    # 4. Select primary leg anchored to project destination city
+    if len(dedup_legs) == 1:
+        primary_idx = 0
+    else:
+        dest_kws = _infer_dest_keywords(task_title)
+        matched_indices = [
+            idx for idx, lg in enumerate(dedup_legs)
+            if dest_kws and any(kw in lg["_ctx"] for kw in dest_kws)
+        ]
+        if str(direction or "arrival") == "departure":
+            primary_idx = matched_indices[0] if matched_indices else 0
+        else:
+            primary_idx = matched_indices[-1] if matched_indices else (len(dedup_legs) - 1)
+
+    result: list[dict[str, Any]] = []
+    for idx, lg in enumerate(dedup_legs):
+        result.append({
+            "date": lg["date"],
+            "code": lg["code"],
+            "is_primary": idx == primary_idx,
+        })
+    return result
+
+
+def _parse_legs_json(raw: Any) -> list[dict[str, Any]]:
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            items = json.loads(raw)
+        except Exception:
+            items = []
+    else:
+        items = []
+    out: list[dict[str, Any]] = []
+    if isinstance(items, list):
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            code = str(it.get("code") or "").strip().upper()
+            dt = str(it.get("date") or "").strip()
+            if code or dt:
+                out.append({
+                    "date": dt,
+                    "code": code,
+                    "is_primary": bool(it.get("is_primary")),
+                })
+    return out
+
+
 def _hash_raw_trip(t_raw: str, n_raw: str, rk_raw: str) -> str:
-    payload = f"v3||{str(t_raw or '').strip()}||{str(n_raw or '').strip()}||{str(rk_raw or '').strip()}"
+    payload = f"v4||{str(t_raw or '').strip()}||{str(n_raw or '').strip()}||{str(rk_raw or '').strip()}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
@@ -412,14 +585,19 @@ def _parse_raw_trip_cell(
     no_raw: str,
     remark_raw: str = "",
     *,
+    direction: str = "arrival",
     start_at: str = "",
     due_at: str = "",
     default_year: int = 0,
-) -> dict[str, str]:
+    task_title: str = "",
+) -> dict[str, Any]:
     """Deterministic Python regex pre-cleaner for messy Excel flight/train cells.
 
-    Extracts ONLY standardized YYYY-MM-DD date + flight/train code(s) (never scrapes messy
-    partial times or inconsistent Chinese airport names — those are uniformly filled by Worker/12306).
+    Extracts standardized YYYY-MM-DD date(s) + flight/train code(s) with:
+      - Multi-leg (date, code) extraction and duplicate suppression;
+      - Destination-anchored primary leg selection for cross-day layovers (so Rooms & Transfers
+        align strictly with project-city arrival/departure date & code);
+      - Same-day connecting flight preservation ('CODE1 / CODE2') for Worker segment-chain matching.
 
     Returns parse_status in:
       - 'empty': no input
@@ -430,25 +608,57 @@ def _parse_raw_trip_cell(
     t_str = str(time_raw or "").strip()
     n_str = str(no_raw or "").strip()
     r_str = str(remark_raw or "").strip()
-    combined = " ".join(x for x in (t_str, n_str) if x).strip()
+    combined = "\n".join(x for x in (t_str, n_str) if x).strip()
     if not combined:
-        return {"trip_date": "", "transport_no": "", "trip_time": "", "route": "", "remark": r_str, "raw_text": "", "parse_status": "empty"}
+        return {
+            "trip_date": "",
+            "transport_no": "",
+            "trip_time": "",
+            "route": "",
+            "remark": r_str,
+            "raw_text": "",
+            "parse_status": "empty",
+            "legs": [],
+        }
 
-    # Extract all flight/train numbers in order (deduplicated, supports multi-leg like CA1643 / MU5613)
-    found_nos: list[str] = []
-    for src in (n_str, t_str):
-        for m in _FLIGHT_OR_TRAIN_RE.finditer(src):
-            code = m.group(1).upper()
-            if code not in found_nos:
-                found_nos.append(code)
-    transport_no = " / ".join(found_nos)
-
-    trip_date = _normalize_trip_date(
+    legs = _extract_trip_legs(
         combined,
+        direction=direction,
         start_at=start_at,
         due_at=due_at,
         default_year=default_year,
+        task_title=task_title,
     )
+
+    if legs:
+        primary_leg = next((lg for lg in legs if lg.get("is_primary")), legs[-1])
+        distinct_dates = {lg["date"] for lg in legs if lg.get("date")}
+        if len(distinct_dates) > 1:
+            # Cross-day layover (e.g., 12/23 Harbin + 12/25 Heihe): anchor trip_date & transport_no to primary project-city leg
+            trip_date = primary_leg.get("date") or ""
+            transport_no = primary_leg.get("code") or ""
+        else:
+            # Single-leg or same-day connecting flight (e.g., 12/24 CA1643 / MU5613): preserve connecting chain
+            trip_date = primary_leg.get("date") or _normalize_trip_date(
+                combined,
+                start_at=start_at,
+                due_at=due_at,
+                default_year=default_year,
+            )
+            ordered_codes: list[str] = []
+            for lg in legs:
+                cd = lg.get("code") or ""
+                if cd and cd not in ordered_codes:
+                    ordered_codes.append(cd)
+            transport_no = " / ".join(ordered_codes)
+    else:
+        transport_no = ""
+        trip_date = _normalize_trip_date(
+            combined,
+            start_at=start_at,
+            due_at=due_at,
+            default_year=default_year,
+        )
 
     # Strictly leave trip_time & route empty so Worker / 12306 populates uniform authoritative values
     trip_time = ""
@@ -466,15 +676,17 @@ def _parse_raw_trip_cell(
         leftover = re.sub(r"[\s\-/.:,，。、；;()（）]+", "", leftover)
         parse_status = "pending_ticket" if len(leftover) <= 4 else "dirty"
 
-    remark = r_str if r_str else (combined if parse_status != "clean" else ("" if len(combined) <= 24 else combined))
+    combined_flat = " ".join(x for x in (t_str, n_str) if x).strip()
+    remark = r_str if r_str else (combined_flat if parse_status != "clean" else ("" if len(combined_flat) <= 24 else combined_flat))
     return {
         "trip_date": trip_date,
         "transport_no": transport_no,
         "trip_time": trip_time,
         "route": route,
         "remark": remark,
-        "raw_text": combined,
+        "raw_text": combined_flat,
         "parse_status": parse_status,
+        "legs": legs,
     }
 
 
@@ -1468,6 +1680,7 @@ class LogisticsStore:
             ("raw_text", "TEXT DEFAULT ''"),
             ("parse_status", "TEXT DEFAULT 'clean'"),
             ("raw_hash", "TEXT DEFAULT ''"),
+            ("legs_json", "TEXT DEFAULT '[]'"),
         ):
             if col_name not in trip_cols:
                 conn.execute(f"ALTER TABLE trips ADD COLUMN {col_name} {col_def}")
@@ -2361,17 +2574,27 @@ class LogisticsStore:
                     if cur and cur["review_state"] == "human_edited":
                         skipped_locked += 1
                         continue
-                    parsed = _parse_raw_trip_cell(t_raw, n_raw, rk_raw, start_at=start_at, due_at=due_at, default_year=default_year)
+                    parsed = _parse_raw_trip_cell(
+                        t_raw,
+                        n_raw,
+                        rk_raw,
+                        direction=direction,
+                        start_at=start_at,
+                        due_at=due_at,
+                        default_year=default_year,
+                        task_title=task_title,
+                    )
                     if parsed["parse_status"] == "empty":
                         continue
                     eta = f"{parsed['trip_date']} {parsed['trip_time']}".strip()
+                    legs_json = json.dumps(parsed.get("legs") or [], ensure_ascii=False)
                     conn.execute(
                         """
                         INSERT INTO trips(
                             trip_id, guest_id, direction, transport_no, terminal, eta,
-                            trip_date, trip_time, route, remark, raw_text, parse_status, raw_hash,
+                            trip_date, trip_time, route, remark, raw_text, parse_status, raw_hash, legs_json,
                             status, review_state, source_note, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ontime', 'confirmed', '原表规则预清洗', ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ontime', 'confirmed', '原表规则预清洗', ?)
                         ON CONFLICT(trip_id) DO UPDATE SET
                             transport_no=excluded.transport_no,
                             terminal=excluded.terminal,
@@ -2383,12 +2606,13 @@ class LogisticsStore:
                             raw_text=excluded.raw_text,
                             parse_status=excluded.parse_status,
                             raw_hash=excluded.raw_hash,
+                            legs_json=excluded.legs_json,
                             updated_at=excluded.updated_at
                         """,
                         (
                             trp_id, gid, direction, parsed["transport_no"], parsed["route"], eta,
                             parsed["trip_date"], parsed["trip_time"], parsed["route"], parsed["remark"],
-                            parsed["raw_text"], parsed["parse_status"], new_hash, now,
+                            parsed["raw_text"], parsed["parse_status"], new_hash, legs_json, now,
                         ),
                     )
                     if parsed["parse_status"] == "clean":
@@ -2466,33 +2690,54 @@ class LogisticsStore:
                     default_year=default_year,
                 ) or cur_dt
 
-                if not cur_no and raw_src:
+                existing_legs = _parse_legs_json(tr.get("legs_json"))
+                needs_leg_heal = bool(raw_src) and (
+                    not cur_no
+                    or not existing_legs
+                    or (" / " in cur_no and len(existing_legs) == 0)
+                )
+                if needs_leg_heal:
+                    raw_has_date = bool(_DATE_YMD_RE.search(raw_src) or _DATE_MD_RE.search(raw_src))
                     parsed = _parse_raw_trip_cell(
-                        norm_dt,
+                        "" if raw_has_date else norm_dt,
                         raw_src,
                         str(tr.get("remark") or ""),
+                        direction=str(tr.get("direction") or "arrival"),
                         start_at=start_at,
                         due_at=due_at,
                         default_year=default_year,
+                        task_title=task_title,
                     )
                     if parsed["transport_no"]:
-                        new_dt = norm_dt or parsed["trip_date"]
-                        new_no = parsed["transport_no"]
-                        new_eta = new_dt
-                        conn.execute(
-                            "UPDATE trips SET trip_date = ?, transport_no = ?, trip_time = '', route = '', terminal = '', eta = ?, parse_status = 'clean', updated_at = ? WHERE trip_id = ?",
-                            (new_dt, new_no, new_eta, now, tr["trip_id"]),
-                        )
-                        tr["trip_date"] = new_dt
-                        tr["transport_no"] = new_no
-                        tr["trip_time"] = ""
-                        tr["route"] = ""
-                        tr["terminal"] = ""
-                        tr["parse_status"] = "clean"
-                        healed_dirty += 1
-                        if new_dt != cur_dt:
-                            normalized_dates += 1
-                        continue
+                        new_legs = parsed.get("legs") or []
+                        new_legs_json = json.dumps(new_legs, ensure_ascii=False)
+                        distinct_leg_dates = {lg_item["date"] for lg_item in new_legs if lg_item.get("date")}
+                        is_cross_day = len(distinct_leg_dates) > 1
+                        if not cur_no or (is_cross_day and (parsed["trip_date"] != cur_dt or parsed["transport_no"] != cur_no)):
+                            new_dt = parsed["trip_date"] or norm_dt
+                            new_no = parsed["transport_no"]
+                            new_eta = new_dt
+                            conn.execute(
+                                "UPDATE trips SET trip_date = ?, transport_no = ?, legs_json = ?, trip_time = '', route = '', terminal = '', eta = ?, parse_status = 'clean', updated_at = ? WHERE trip_id = ?",
+                                (new_dt, new_no, new_legs_json, new_eta, now, tr["trip_id"]),
+                            )
+                            tr["trip_date"] = new_dt
+                            tr["transport_no"] = new_no
+                            tr["legs_json"] = new_legs_json
+                            tr["trip_time"] = ""
+                            tr["route"] = ""
+                            tr["terminal"] = ""
+                            tr["parse_status"] = "clean"
+                            healed_dirty += 1
+                            if new_dt != cur_dt:
+                                normalized_dates += 1
+                            continue
+                        elif new_legs and not existing_legs:
+                            conn.execute(
+                                "UPDATE trips SET legs_json = ?, updated_at = ? WHERE trip_id = ?",
+                                (new_legs_json, now, tr["trip_id"]),
+                            )
+                            tr["legs_json"] = new_legs_json
 
                 dt_changed = bool(norm_dt and norm_dt != cur_dt)
                 ps_changed = bool(cur_no and cur_ps == "dirty")
@@ -5072,6 +5317,7 @@ class LogisticsStore:
                 tr["eta"] = ev
                 tr["route"] = rt
                 tr["remark"] = rk
+                tr["legs"] = _parse_legs_json(tr.get("legs_json"))
             transfers = [dict(r) for r in conn.execute("SELECT * FROM transfers ORDER BY depart_time, label").fetchall()]
             rooms = [dict(r) for r in conn.execute("SELECT * FROM rooms ORDER BY rowid").fetchall()]
             meals = [dict(r) for r in conn.execute("SELECT * FROM meals ORDER BY meal_date, meal_slot, table_no").fetchall()]

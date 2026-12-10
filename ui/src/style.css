@@ -6551,6 +6551,23 @@ html.theme-animating * {
   padding: 7px 10px;
 }
 .lg-nowrap { white-space: nowrap; }
+.lg-leg-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  line-height: 1.35;
+}
+.lg-leg-line {
+  white-space: nowrap;
+}
+.lg-leg-line.is-transit {
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+.lg-leg-line.is-primary {
+  color: var(--text-1);
+  font-weight: 600;
+}
 .lg-route-cell { max-width: 340px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .lg-remark-cell { max-width: 240px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-2); }
 .lg-th-center,

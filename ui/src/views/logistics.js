@@ -1971,6 +1971,14 @@ export function renderLogisticsSubView(project, activeTab) {
               const rw = (r.tr?.raw_text || '').trim();
               const noteTip = rk && rw && rk !== rw ? `备注：${rk} ｜ 原文：${rw}` : (rk || rw);
               const routeVal = (r.tr?.route || r.tr?.terminal || '').trim();
+              const legs = Array.isArray(r.tr?.legs) ? r.tr.legs : [];
+              const hasMultiLegs = legs.length > 1;
+              const dateCellHtml = hasMultiLegs
+                ? `<div class="lg-leg-list">${legs.map((lg) => `<div class="lg-leg-line ${lg.is_primary ? 'is-primary' : 'is-transit'}">${esc(lg.date || '—')}</div>`).join('')}</div>`
+                : esc(r.tr?.trip_date || '—');
+              const noCellHtml = hasMultiLegs
+                ? `<div class="lg-leg-list">${legs.map((lg) => `<div class="lg-leg-line ${lg.is_primary ? 'is-primary' : 'is-transit'}">${esc(lg.code || '—')}</div>`).join('')}</div>`
+                : (r.tr?.transport_no ? esc(r.tr.transport_no) : (r.isDirty ? '<span class="lg-dirty-tag">待清洗</span>' : (r.isPendingTicket ? '<span class="lg-pending-tag">待出票</span>' : '<span class="meta-caption">未填</span>')));
               return `
               <tr class="${r.att === 'cancelled' ? 'is-cancelled-row' : ''} ${r.hasConflict ? 'is-conflict-row' : ''}">
                 <td class="lg-nowrap">
@@ -1978,10 +1986,8 @@ export function renderLogisticsSubView(project, activeTab) {
                   <strong>${esc(r.g.name)}</strong>
                 </td>
                 <td class="lg-nowrap">${esc(r.g.dept || '—')}</td>
-                <td class="tabular lg-nowrap">${esc(r.tr?.trip_date || '—')}</td>
-                <td class="tabular lg-nowrap">
-                  ${r.tr?.transport_no ? esc(r.tr.transport_no) : (r.isDirty ? '<span class="lg-dirty-tag">待清洗</span>' : (r.isPendingTicket ? '<span class="lg-pending-tag">待出票</span>' : '<span class="meta-caption">未填</span>'))}
-                </td>
+                <td class="tabular lg-nowrap">${dateCellHtml}</td>
+                <td class="tabular lg-nowrap">${noCellHtml}</td>
                 <td class="tabular lg-nowrap">${esc(r.tr?.trip_time || '—')}</td>
                 <td class="lg-route-cell" ${routeVal ? `data-tip="${esc(routeVal)}"` : ''}>${esc(routeVal || '—')}</td>
                 <td class="lg-nowrap">${r.tf ? esc(r.tf.label || r.tf.transfer_id) : '<span class="meta-caption">未派车</span>'}</td>
