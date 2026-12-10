@@ -103,18 +103,8 @@ function renderLinkageBanner(project, cancelledOccupied) {
 function renderExportMenu(project, activeTab) {
   const labelMap = { trips: '导出行程表', rooms: '导出分房表', meals: '导出排桌表' };
   const curKind = activeTab === 'trips' ? 'trips' : activeTab === 'rooms' ? 'rooms' : 'meals';
-  const menuOpen = Boolean(state.logisticsExportMenuOpen);
   return `
-    <div class="lg-export-wrap">
-      <button type="button" class="btn-secondary btn-xs" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="${curKind}" data-tip="仅导出当前板块表格">${icon('external')} <span>${labelMap[activeTab] || '导出'}</span></button>
-      <button type="button" class="btn-secondary btn-xs lg-export-caret" data-action="toggle-logistics-export-menu" data-tip="更多导出选项">▾</button>
-      ${menuOpen ? `
-        <div class="lg-export-menu">
-          <button type="button" class="lg-export-opt" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="${curKind}">仅导出当前：${labelMap[activeTab]}</button>
-          <button type="button" class="lg-export-opt" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="all">导出全套保障汇总（3张表）</button>
-        </div>
-      ` : ''}
-    </div>
+    <button type="button" class="btn-secondary btn-xs" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="${curKind}" data-tip="${labelMap[activeTab] || '导出当前板块表格'}">${icon('external')} <span>${labelMap[activeTab] || '导出'}</span></button>
   `;
 }
 
@@ -518,16 +508,7 @@ function renderRoomsV2(project, board, guestMap) {
             <button type="button" class="btn-primary btn-xs" ${roughDisabled ? 'disabled' : ''} data-action="rm2-rough-assign" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-tip="${roughTip}">${roughLbl}</button>
           `;
         })() : ''}
-        <div class="lg-export-wrap">
-          <button type="button" class="lg-ico-step" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="rooms" data-tip="导出当前分房表">${icon('external')}</button>
-          <button type="button" class="lg-ico-step lg-ico-caret" data-action="toggle-logistics-export-menu" data-tip="更多导出选项">▾</button>
-          ${rmExportOpen ? `
-            <div class="lg-export-menu">
-              <button type="button" class="lg-export-opt" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="rooms">仅导出：住宿分房表</button>
-              <button type="button" class="lg-export-opt" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="all">导出全套保障汇总（3张表）</button>
-            </div>
-          ` : ''}
-        </div>
+        <button type="button" class="lg-ico-step" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="rooms" data-tip="导出分房表">${icon('external')}</button>
       </div>
     </div>
   `;
@@ -1398,7 +1379,7 @@ export function renderLogisticsSubView(project, activeTab) {
         <div class="lg-toolbar">
           <span class="meta-caption">保障台账尚未同步名单</span>
           <div class="lg-toolbar-actions">
-            <button type="button" class="btn-primary btn-xs" data-action="sync-logistics-guests" data-id="${esc(project.id)}">${icon('refresh')} <span>从主表同步名单</span></button>
+            <button type="button" class="btn-primary btn-xs" ${state.logisticsSyncingAll ? 'disabled' : ''} data-action="sync-trips-all" data-id="${esc(project.id)}">${state.logisticsSyncingAll ? icon('loader') : icon('refresh')} <span>一键同步主表</span></button>
           </div>
         </div>
         <div class="lg-empty">
@@ -1523,8 +1504,9 @@ export function renderLogisticsSubView(project, activeTab) {
       enable_12306: workerCfg.enable_12306 !== false,
       insecure_ssl: workerCfg.insecure_ssl !== false,
     };
-    const dataMenuOpen = Boolean(state.logisticsDataMenuOpen);
-    const workerTab = state.logisticsWorkerTab || (cachedFlights.length > 0 ? 'review' : 'settings');
+    const settingsOpen = Boolean(state.logisticsSettingsOpen);
+    const settingsTab = state.logisticsSettingsTab || 'colmap';
+    const isSyncing = Boolean(state.logisticsSyncingAll || state.logisticsApplyingTemplates);
     const tripsToolbarHtml = `
       <div class="lg-toolbar lg-toolbar-v2">
         <div class="lg-toolbar-left">
@@ -1536,23 +1518,17 @@ export function renderLogisticsSubView(project, activeTab) {
         </div>
         <div class="lg-toolbar-actions lg-actions-v2">
           <div class="lg-worker-wrap">
-            <button type="button" class="lg-act-btn ${multiPending > 0 ? 'is-warn-soft' : 'is-ghost'} ${state.logisticsWorkerConfigOpen ? 'is-active' : ''}" data-action="toggle-worker-config" data-id="${esc(project.id)}" data-tip="${workerCfg.configured ? `航班 Worker 已配置 · 本地库已缓存 ${workerCfg.cache_count || 0} 条${multiPending > 0 ? ` · ${multiPending} 个多航段待核对` : ''}` : `配置 Cloudflare 航班 Worker（本地库已缓存 ${workerCfg.cache_count || 0} 条）`}">
+            <button type="button" class="lg-act-btn ${multiPending > 0 ? 'is-warn-soft' : 'is-secondary'} ${state.logisticsWorkerConfigOpen ? 'is-active' : ''}" data-action="toggle-worker-config" data-id="${esc(project.id)}" data-tip="查看本地航班缓存与多航段核对（已缓存 ${workerCfg.cache_count || 0} 条${multiPending > 0 ? ` · ${multiPending} 个多航段待核对` : ''}）">
               ${ICON_CLOUD}
-              <span>${multiPending > 0 ? `航班库 · ${multiPending} 待核对` : (workerCfg.configured ? '航班库' : '配置航班库')}</span>
+              <span>${multiPending > 0 ? `航班库 · ${multiPending} 待核对` : `航班库${workerCfg.cache_count ? ` (${workerCfg.cache_count})` : ''}`}</span>
             </button>
             ${state.logisticsWorkerConfigOpen ? `
               <div class="lg-colmap-popover lg-worker-popover" data-stop-prop="1">
                 <div class="lg-wp-head">
-                  <span class="lg-colmap-title" style="margin:0;">航班 Worker 与多航段核对</span>
+                  <span class="lg-colmap-title" style="margin:0;">本地航班库与多航段核对</span>
                   <span class="meta-caption tabular">已缓存 ${workerCfg.cache_count || 0} 条</span>
                 </div>
                 ${cachedFlights.length > 0 ? `
-                  <div class="lg-wp-tabs">
-                    <button type="button" class="lg-wp-tab ${workerTab === 'review' ? 'is-active' : ''}" data-action="set-worker-popover-tab" data-tab="review">多航段核对${multiPending > 0 ? ` (${multiPending})` : ''}</button>
-                    <button type="button" class="lg-wp-tab ${workerTab === 'settings' ? 'is-active' : ''}" data-action="set-worker-popover-tab" data-tab="settings">Worker 设置</button>
-                  </div>
-                ` : ''}
-                ${(cachedFlights.length > 0 && workerTab === 'review') ? `
                   <div class="lg-cache-list">
                     ${cachedFlights.map((cf) => {
                       const cands = Array.isArray(cf.candidates) ? cf.candidates : [];
@@ -1594,6 +1570,41 @@ export function renderLogisticsSubView(project, activeTab) {
                     }).join('')}
                   </div>
                 ` : `
+                  <div class="meta-caption" style="padding:18px 8px;text-align:center;">暂无缓存航班；点击「同步」后将自动拉取并缓存航班与车次时刻</div>
+                `}
+              </div>
+            ` : ''}
+          </div>
+
+          <div class="lg-colmap-wrap">
+            <button type="button" class="lg-act-btn is-secondary ${settingsOpen ? 'is-active' : ''}" data-action="toggle-logistics-settings" data-id="${esc(project.id)}" data-tip="原表列映射与航班查询接口配置">
+              ${icon('sliders')}
+              <span>配置</span>
+            </button>
+            ${settingsOpen ? `
+              <div class="lg-colmap-popover lg-worker-popover" data-stop-prop="1">
+                <div class="lg-wp-head">
+                  <span class="lg-colmap-title" style="margin:0;">行程同步配置</span>
+                  <span class="meta-caption">${workerCfg.configured ? 'Worker 已就绪' : 'Worker 未配置'}</span>
+                </div>
+                <div class="lg-wp-tabs">
+                  <button type="button" class="lg-wp-tab ${settingsTab === 'colmap' ? 'is-active' : ''}" data-action="set-logistics-settings-tab" data-tab="colmap">原表列映射</button>
+                  <button type="button" class="lg-wp-tab ${settingsTab === 'worker' ? 'is-active' : ''}" data-action="set-logistics-settings-tab" data-tab="worker">航班接口 (Worker)</button>
+                </div>
+                ${settingsTab === 'colmap' ? `
+                  <div class="meta-caption" style="margin-bottom:8px;">绑定原表列字母（只读原表，绝不修改原表；留空则按表头自动识别）</div>
+                  <div class="lg-colmap-grid">
+                    <label><span>去程时间列</span><input type="text" maxlength="3" class="rm2-input tabular" data-colmap-key="arr_time_col" data-id="${esc(project.id)}" value="${esc(colMap.arr_time_col || '')}" placeholder="如 T" /></label>
+                    <label><span>去程航班列</span><input type="text" maxlength="3" class="rm2-input tabular" data-colmap-key="arr_no_col" data-id="${esc(project.id)}" value="${esc(colMap.arr_no_col || '')}" placeholder="如 U" /></label>
+                    <label><span>返程时间列</span><input type="text" maxlength="3" class="rm2-input tabular" data-colmap-key="dep_time_col" data-id="${esc(project.id)}" value="${esc(colMap.dep_time_col || '')}" placeholder="如 V" /></label>
+                    <label><span>返程航班列</span><input type="text" maxlength="3" class="rm2-input tabular" data-colmap-key="dep_no_col" data-id="${esc(project.id)}" value="${esc(colMap.dep_no_col || '')}" placeholder="如 W" /></label>
+                    <label><span>备注列</span><input type="text" maxlength="3" class="rm2-input tabular" data-colmap-key="remark_col" data-id="${esc(project.id)}" value="${esc(colMap.remark_col || '')}" placeholder="如 Y" /></label>
+                  </div>
+                  <div class="lg-colmap-foot">
+                    <span class="meta-caption">保存后将立即执行一次同步</span>
+                    <button type="button" class="btn-primary btn-xs" ${isSyncing ? 'disabled' : ''} data-action="sync-trips-all" data-id="${esc(project.id)}">保存并同步</button>
+                  </div>
+                ` : `
                   <div class="lg-worker-fields">
                     <label>
                       <span>Worker 地址</span>
@@ -1628,11 +1639,6 @@ export function renderLogisticsSubView(project, activeTab) {
             ` : ''}
           </div>
 
-          <button type="button" class="lg-act-btn ${dirtyCnt > 0 ? 'is-warn-soft' : 'is-secondary'}" data-action="clean-dirty-trips-agy" data-id="${esc(project.id)}" data-tip="${dirtyCnt > 0 ? `将规则未识别的 ${dirtyCnt} 条（去程 ${dirtyArr} · 返程 ${dirtyDep}）发给 AGY 语义拆解` : 'AGY 语义清洗：当前无待清洗项'}">
-            ${icon('zap')}
-            <span>AGY 清洗${dirtyCnt > 0 ? ` (${dirtyCnt})` : ''}</span>
-          </button>
-
           ${tripsBlue > 0 ? `
             <button type="button" class="lg-act-btn is-ok-soft" data-action="approve-logistics-blue" data-id="${esc(project.id)}" data-kinds="trips,transfers" data-tip="确认 ${tripsBlue} 条 AGY 行程更新">
               ${ICON_CHECK_SM}
@@ -1640,49 +1646,14 @@ export function renderLogisticsSubView(project, activeTab) {
             </button>
           ` : ''}
 
-          <div class="lg-colmap-wrap">
-            <button type="button" class="lg-act-btn is-secondary ${(dataMenuOpen || state.logisticsColMapOpen) ? 'is-active' : ''}" data-action="toggle-logistics-data-menu" data-id="${esc(project.id)}">
-              <span>数据操作</span>
-              <span class="lg-caret">▾</span>
-            </button>
-            ${dataMenuOpen ? `
-              <div class="lg-data-menu" data-stop-prop="1">
-                <button type="button" class="lg-data-opt" data-action="sync-logistics-guests" data-id="${esc(project.id)}">
-                  <span>同步主表名单</span><span class="lg-data-sub">身份证关联</span>
-                </button>
-                <button type="button" class="lg-data-opt" data-action="toggle-colmap-popover" data-id="${esc(project.id)}">
-                  <span>原表列映射与预清洗</span><span class="lg-data-sub">只读原表</span>
-                </button>
-                <div class="lg-data-div"></div>
-                <button type="button" class="lg-data-opt" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="trips">
-                  <span>导出行程与接送汇总表</span><span class="lg-data-sub">.xlsx</span>
-                </button>
-                <button type="button" class="lg-data-opt" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="all">
-                  <span>导出全套保障实体表</span><span class="lg-data-sub">3 张表</span>
-                </button>
-              </div>
-            ` : ''}
-            ${state.logisticsColMapOpen ? `
-              <div class="lg-colmap-popover" data-stop-prop="1">
-                <div class="lg-colmap-title">绑定原表列字母（只读原表，绝不修改原表）</div>
-                <div class="lg-colmap-grid">
-                  <label><span>去程时间列</span><input type="text" maxlength="3" class="rm2-input tabular" data-colmap-key="arr_time_col" data-id="${esc(project.id)}" value="${esc(colMap.arr_time_col || '')}" placeholder="如 T" /></label>
-                  <label><span>去程航班列</span><input type="text" maxlength="3" class="rm2-input tabular" data-colmap-key="arr_no_col" data-id="${esc(project.id)}" value="${esc(colMap.arr_no_col || '')}" placeholder="如 U" /></label>
-                  <label><span>返程时间列</span><input type="text" maxlength="3" class="rm2-input tabular" data-colmap-key="dep_time_col" data-id="${esc(project.id)}" value="${esc(colMap.dep_time_col || '')}" placeholder="如 V" /></label>
-                  <label><span>返程航班列</span><input type="text" maxlength="3" class="rm2-input tabular" data-colmap-key="dep_no_col" data-id="${esc(project.id)}" value="${esc(colMap.dep_no_col || '')}" placeholder="如 W" /></label>
-                  <label><span>备注列</span><input type="text" maxlength="3" class="rm2-input tabular" data-colmap-key="remark_col" data-id="${esc(project.id)}" value="${esc(colMap.remark_col || '')}" placeholder="如 Y" /></label>
-                </div>
-                <div class="lg-colmap-foot">
-                  <span class="meta-caption">留空则按表头自动识别</span>
-                  <button type="button" class="btn-primary btn-xs" data-action="sync-trips-from-master" data-id="${esc(project.id)}">读取原表并预清洗</button>
-                </div>
-              </div>
-            ` : ''}
-          </div>
+          <button type="button" class="lg-act-btn is-primary" ${isSyncing ? 'disabled' : ''} data-action="sync-trips-all" data-id="${esc(project.id)}" data-tip="一键同步：同步主表名单 → 按列映射预清洗 → 缓存/Worker/12306 自动补齐时刻">
+            ${isSyncing ? icon('loader') : icon('refresh')}
+            <span>${isSyncing ? '同步中…' : '同步'}</span>
+          </button>
 
-          <button type="button" class="lg-act-btn is-primary" ${state.logisticsApplyingTemplates ? 'disabled' : ''} data-action="apply-flight-templates" data-id="${esc(project.id)}" data-tip="一键补齐：表内自愈 → 本地库 → Worker 航班 + 12306 高铁">
-            ${state.logisticsApplyingTemplates ? icon('loader') : icon('layers')}
-            <span>一键补齐</span>
+          <button type="button" class="lg-act-btn is-secondary" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="trips" data-tip="导出行程与接送汇总表 (.xlsx)">
+            ${icon('external')}
+            <span>导出</span>
           </button>
         </div>
       </div>

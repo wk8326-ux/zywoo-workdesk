@@ -1659,11 +1659,21 @@ document.addEventListener('click', async (ev) => {
     }
 
     case 'toggle-worker-config': {
-      const tid = target.getAttribute('data-id');
       state.logisticsColMapOpen = false;
       state.logisticsDataMenuOpen = false;
+      state.logisticsSettingsOpen = false;
       state.logisticsWorkerConfigOpen = !state.logisticsWorkerConfigOpen;
-      if (state.logisticsWorkerConfigOpen) {
+      render();
+      break;
+    }
+
+    case 'toggle-logistics-settings': {
+      const tid = target.getAttribute('data-id');
+      state.logisticsWorkerConfigOpen = false;
+      state.logisticsDataMenuOpen = false;
+      state.logisticsColMapOpen = false;
+      state.logisticsSettingsOpen = !state.logisticsSettingsOpen;
+      if (state.logisticsSettingsOpen) {
         const cfg = state.logisticsBoards?.[tid]?.worker_config || {};
         state.logisticsWorkerDraft = {
           worker_url: cfg.worker_url || '',
@@ -1674,6 +1684,62 @@ document.addEventListener('click', async (ev) => {
         };
       }
       render();
+      break;
+    }
+
+    case 'set-logistics-settings-tab': {
+      state.logisticsSettingsTab = target.getAttribute('data-tab') || 'colmap';
+      render();
+      break;
+    }
+
+    case 'sync-trips-all': {
+      const tid = target.getAttribute('data-id');
+      if (!tid || state.logisticsSyncingAll) return;
+      state.logisticsSettingsOpen = false;
+      state.logisticsWorkerConfigOpen = false;
+      state.logisticsDataMenuOpen = false;
+      state.logisticsColMapOpen = false;
+      state.logisticsSyncingAll = true;
+      render();
+      showToast('正在同步主表名单、预清洗行程并补齐航班时刻…', 'bell');
+      try {
+        // Step 1: Sync guests from master
+        const resG = await callAppTool('app_sync_logistics_guests', { task_id: tid });
+        const scG = resG?.structuredContent;
+        if (scG?.logistics_board) state.logisticsBoards[tid] = scG.logistics_board;
+        const sr = scG?.sync_result || {};
+
+        // Step 2: Read master with saved column map & pre-clean
+        const draftMap = state.logisticsColMapDraft?.[tid] || state.logisticsBoards?.[tid]?.trip_column_map || {};
+        const resT = await callAppTool('app_sync_trips_from_master', { task_id: tid, column_map: draftMap });
+        const scT = resT?.structuredContent;
+        if (scT?.logistics_board) state.logisticsBoards[tid] = scT.logistics_board;
+        const tr = scT?.sync_trips_result || {};
+
+        // Step 3: Fill missing flight/train times (table -> cache -> Worker -> 12306)
+        const resF = await callAppTool('app_apply_flight_templates', { task_id: tid, fetch_remote: true });
+        const scF = resF?.structuredContent;
+        if (scF?.logistics_board) state.logisticsBoards[tid] = scF.logistics_board;
+        const fr = scF?.template_result || {};
+
+        const summaryParts = [
+          `名单 ${sr.total_guests || 0} 人${sr.added ? `(+${sr.added})` : ''}`,
+          `识别 ${tr.cleaned || 0} 条`,
+          fr.updated_count ? `补齐时刻 ${fr.updated_count} 条` : '',
+          tr.dirty ? `待清洗 ${tr.dirty}` : '',
+        ].filter(Boolean);
+        if (fr.worker_error) {
+          showToast(`同步完成（${summaryParts.join(' · ')}），Worker 异常：${fr.worker_error}`, 'alert');
+        } else {
+          showToast(`同步完成：${summaryParts.join(' · ')}`, 'check');
+        }
+      } catch (err) {
+        showToast(err?.message || '一键同步失败', 'alert');
+      } finally {
+        state.logisticsSyncingAll = false;
+        render();
+      }
       break;
     }
 
@@ -1692,12 +1758,12 @@ document.addEventListener('click', async (ev) => {
         });
         const sc = res?.structuredContent;
         if (sc?.logistics_board && tid) state.logisticsBoards[tid] = sc.logistics_board;
-        state.logisticsWorkerConfigOpen = false;
+        state.logisticsSettingsOpen = false;
         state.logisticsWorkerDraft = null;
-        showToast('航班 Worker 配置已保存到本机', 'check');
+        showToast('航班接口配置已保存到本机', 'check');
         render();
       } catch (err) {
-        showToast(err?.message || '保存 Worker 配置失败', 'alert');
+        showToast(err?.message || '保存航班接口配置失败', 'alert');
       }
       break;
     }
