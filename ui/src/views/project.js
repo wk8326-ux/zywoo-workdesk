@@ -1,4 +1,4 @@
-import { renderFieldReportsModal, renderLogisticsSubView } from './logistics.js';
+import { renderFieldReportsModal, renderLogisticsSubView, renderReconcileModal } from './logistics.js';
 
 const STAGE_INFO = {
   L1: { label: 'L1 汇总', desc: '前期 · 汇总查重与公共字段补齐' },
@@ -471,6 +471,24 @@ export function renderProjectView() {
                   <span>${lanGuest ? '下载最新总表 · ' : ''}${esc(primaryMaster.name || baseName(primaryMaster.path))}</span>
                   <span class="chip-ext">${icon('external')}</span>
                 </button>
+                ${(() => {
+                  const lb = state.logisticsBoards?.[project.id];
+                  const rec = lb?.master_reconcile;
+                  const liveMasterCnt = rec?.has_baseline ? Number(rec.master_count || 0) : Number(primaryMaster.row_count || 0);
+                  const liveActiveCnt = lb ? Number(lb.counts?.active_guests ?? 0) : null;
+                  const liveCancelledCnt = lb ? Math.max(0, Number(lb.counts?.total_guests ?? 0) - Number(lb.counts?.active_guests ?? 0)) : 0;
+                  return `
+                    <span class="hero-live-sync tabular">
+                      ${liveMasterCnt > 0 ? `总表实时 <strong>${liveMasterCnt}</strong> 人` : '总表待同步'}
+                      ${liveActiveCnt !== null ? ` · 有效 <strong>${liveActiveCnt}</strong> 人${liveCancelledCnt > 0 ? `（未成行 ${liveCancelledCnt}）` : ''}` : ''}
+                    </span>
+                    ${!lanGuest ? `
+                      <button type="button" class="btn-secondary btn-xs" data-action="sync-master-live" data-id="${esc(project.id)}" data-tip="立即读取本地总表并同步到总览与行程表">
+                        ${icon('refresh')} <span>刷新同步</span>
+                      </button>
+                    ` : ''}
+                  `;
+                })()}
                 ${!lanGuest ? `
                   <button type="button" class="hero-corner-ico" data-action="open-project-drawer" data-id="${esc(project.id)}" data-tab="report" data-tip="查看轮次变更总账">
                     ${icon('history')}
@@ -590,7 +608,8 @@ export function renderProjectView() {
         ` : `<div class="tl-empty">拖入分表后，系统会按投递批次归类展示。</div>`}
       </section>
       `}
-      ${activeSubTab === 'overview' ? renderFieldReportsModal(project, state.logisticsBoards?.[project.id]) : ''}
+      ${renderFieldReportsModal(project, state.logisticsBoards?.[project.id])}
+      ${renderReconcileModal(project, state.logisticsBoards?.[project.id])}
     </div>
   `;
 }

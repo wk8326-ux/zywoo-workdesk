@@ -3154,7 +3154,6 @@ document.addEventListener('click', async (ev) => {
 
     case 'close-trip-edit-modal': {
       state.tripEditModal = null;
-      if (k === 'reconcile') state.reconcileModal = null;
       render();
       break;
     }
@@ -3295,6 +3294,35 @@ document.addEventListener('click', async (ev) => {
       if (!tid) return;
       state.fieldReportModal = { taskId: tid, sourceTab: tab, guestId: '', category: 'cancelled', note: '' };
       render();
+      if (!state.logisticsBoards?.[tid]) {
+        callAppTool('app_get_logistics_board', { task_id: tid }).then((res) => {
+          if (res?.structuredContent?.logistics_board) {
+            state.logisticsBoards[tid] = res.structuredContent.logistics_board;
+            render();
+          }
+        }).catch(() => {});
+      }
+      break;
+    }
+
+    case 'sync-master-live': {
+      const tid = target.getAttribute('data-id');
+      if (!tid) return;
+      try {
+        showToast('正在读取本地总表并同步…', 'bell');
+        const res = await callAppTool('app_sync_master_live', { task_id: tid, force: true });
+        const sc = res?.structuredContent;
+        if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
+        if (sc?.task && Array.isArray(state.tasks)) {
+          const idx = state.tasks.findIndex((x) => x.id === tid);
+          if (idx >= 0) state.tasks[idx] = sc.task;
+        }
+        const mCnt = sc?.sync_info?.master_count ?? sc?.logistics_board?.master_reconcile?.master_count;
+        showToast(mCnt != null ? `总表已实时同步（共 ${mCnt} 人）` : '总表已实时同步', 'check');
+        render();
+      } catch (err) {
+        showToast(err?.message || '同步总表失败', 'alert');
+      }
       break;
     }
 
@@ -5591,6 +5619,11 @@ window.addEventListener('focus', () => {
       render();
       return;
     }
+    if (k === 'reconcile') {
+      state.reconcileModal = null;
+      render();
+      return;
+    }
   }
     if (state.transferPaletteMenuOpen && !e.target.closest?.('.tf-pal-wrap')) {
     state.transferPaletteMenuOpen = false;
@@ -6364,3 +6397,42 @@ document.addEventListener('keydown', (ev) => {
   setInterval(quietRefreshBoard, 25000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) quietRefreshBoard(); });
 })();
+
+
+// v1.1.47 Live Master Excel watcher (on window focus + 15s foreground poll)
+let _masterWatchBusy = false;
+async function pollActiveMasterFileLive() {
+  if (_masterWatchBusy) return;
+  if (document.visibilityState !== 'visible') return;
+  if (state.view !== 'project' || !state.activeProjectId) return;
+  const tid = state.activeProjectId;
+  const proj = (state.tasks || []).find((x) => x.id === tid);
+  if (!proj || proj.running_state === 'running') return;
+  _masterWatchBusy = true;
+  try {
+    const res = await callAppTool('app_sync_master_live', { task_id: tid, force: false });
+    const sc = res?.structuredContent;
+    if (sc?.sync_info?.changed) {
+      if (sc.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
+      if (sc.task && Array.isArray(state.tasks)) {
+        const idx = state.tasks.findIndex((x) => x.id === tid);
+        if (idx >= 0) state.tasks[idx] = sc.task;
+      }
+      const mCnt = sc.sync_info.master_count;
+      showToast(`检测到总表已更新，已自动同步（${mCnt} 人）`, 'check');
+      render();
+    } else if (!state.logisticsBoards?.[tid]) {
+      const bRes = await callAppTool('app_get_logistics_board', { task_id: tid });
+      if (bRes?.structuredContent?.logistics_board) {
+        state.logisticsBoards[tid] = bRes.structuredContent.logistics_board;
+        render();
+      }
+    }
+  } catch (_) {
+    // ignore transient poll errors (e.g. Excel momentarily locking file)
+  } finally {
+    _masterWatchBusy = false;
+  }
+}
+window.addEventListener('focus', () => { pollActiveMasterFileLive(); });
+setInterval(() => { pollActiveMasterFileLive(); }, 15000);

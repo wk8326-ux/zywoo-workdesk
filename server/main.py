@@ -971,6 +971,21 @@ def create_server(data_dir: Path, html_path: Path, web_port: int = DEFAULT_WEB_P
         except Exception as exc:
             return _error_result(str(exc))
 
+    @mcp.tool(name="app_sync_master_live", meta=APP_ONLY_META)
+    def app_sync_master_live(
+        task_id: str,
+        force: bool = False,
+    ) -> types.CallToolResult:
+        try:
+            sync_info = storage.check_and_sync_master(task_id, force=bool(force))
+            payload: dict[str, Any] = {"sync_info": sync_info}
+            if sync_info.get("changed") or force:
+                payload["logistics_board"] = storage.get_logistics_board(task_id)
+                payload["task"] = storage.get_task(task_id)
+            return _ok_result("master_live_checked", payload)
+        except Exception as exc:
+            return _error_result(str(exc))
+
     @mcp.tool(name="app_resolve_sync_alert", meta=APP_ONLY_META)
     def app_resolve_sync_alert(
         task_id: str,

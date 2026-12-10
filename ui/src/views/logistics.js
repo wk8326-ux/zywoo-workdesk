@@ -2015,8 +2015,6 @@ export function renderLogisticsSubView(project, activeTab) {
         ${renderFieldReportsStrip(project, board, 'rooms')}
         ${renderRoomsV2(project, board, guestMap)}
         ${renderDomainInputBar(project, 'rooms')}
-        ${renderFieldReportsModal(project, board)}
-        ${renderReconcileModal(project, board)}
       </section>
     `;
   }
@@ -2094,6 +2092,7 @@ export function renderLogisticsSubView(project, activeTab) {
       if (flightFilter === 'empty' && (r.tr?.transport_no || r.isDirty || r.isPendingTicket)) return false;
       if (tfFilter === 'assigned' && !r.tf) return false;
       if (tfFilter === 'unassigned' && r.tf) return false;
+      if (filterKey === 'all' && r.att === 'cancelled') return false;
       if (filterKey === 'missing_trip' && !r.missingTrip) return false;
       if (filterKey === 'missing_transfer' && !r.missingTransfer) return false;
       if (filterKey === 'dirty' && !r.isDirty) return false;
@@ -2139,7 +2138,7 @@ export function renderLogisticsSubView(project, activeTab) {
             <button type="button" class="lg-dir-btn ${dir === 'arrival' ? 'is-active' : ''}" data-action="set-logistics-dir" data-id="${esc(project.id)}" data-dir="arrival">去程</button>
             <button type="button" class="lg-dir-btn ${dir === 'departure' ? 'is-active' : ''}" data-action="set-logistics-dir" data-id="${esc(project.id)}" data-dir="departure">返程</button>
           </div>
-          <span class="meta-caption tabular">共 ${guests.length} 人 · 缺${dirLabel} ${rows.filter((x) => x.missingTrip).length}${counts.trips_conflicts > 0 ? ` · 异常 ${counts.trips_conflicts}` : ''}</span>
+          <span class="meta-caption tabular">有效 ${rows.filter((x) => x.att !== 'cancelled').length} 人${rows.some((x) => x.att === 'cancelled') ? `（未成行 ${rows.filter((x) => x.att === 'cancelled').length}）` : ''} · 缺${dirLabel} ${rows.filter((x) => x.missingTrip).length}${counts.trips_conflicts > 0 ? ` · 异常 ${counts.trips_conflicts}` : ''}</span>
         </div>
         <div class="lg-toolbar-actions lg-actions-v2">
           ${!canEditTrips ? `<span class="lan-ro-pill">只读模式</span><button type="button" class="lg-act-btn is-secondary" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="trips" data-tip="导出航班汇总表">${icon('external')}<span>导出</span></button>` : `
@@ -2292,7 +2291,7 @@ export function renderLogisticsSubView(project, activeTab) {
       <div class="lg-filter-bar">
         <div class="lg-filter-left">
           <div class="lg-filter-pills">
-            <button type="button" class="lg-pill ${filterKey === 'all' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="all">全部 ${rows.length}</button>
+            <button type="button" class="lg-pill ${filterKey === 'all' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="all">有效 ${rows.filter((x) => x.att !== 'cancelled').length}</button>
             <button type="button" class="lg-pill ${filterKey === 'missing_trip' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="missing_trip">缺${dirLabel} ${rows.filter((x) => x.missingTrip).length}</button>
             <button type="button" class="lg-pill ${filterKey === 'missing_transfer' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="missing_transfer">未派${tfLabel} ${rows.filter((x) => x.missingTransfer).length}</button>
             ${rows.some((x) => x.isDirty) ? `<button type="button" class="lg-pill ${filterKey === 'dirty' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="dirty">待清洗 ${rows.filter((x) => x.isDirty).length}</button>` : ''}
@@ -2458,9 +2457,7 @@ export function renderLogisticsSubView(project, activeTab) {
       ${renderFieldReportsStrip(project, board, activeTab)}
       ${bodyHtml}
       ${renderDomainInputBar(project, activeTab)}
-      ${renderFieldReportsModal(project, board)}
       ${renderTripEditModal(project, board)}
-      ${renderReconcileModal(project, board)}
     </section>
   `;
 }
@@ -2511,7 +2508,7 @@ function renderTripEditModal(project, board) {
 }
 
 
-function renderReconcileModal(project, board) {
+export function renderReconcileModal(project, board) {
   const rm = state.reconcileModal;
   if (!rm || rm.taskId !== project.id) return '';
   const rec = board?.master_reconcile || {};

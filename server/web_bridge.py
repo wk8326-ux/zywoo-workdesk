@@ -261,6 +261,14 @@ def authorize_lan_tool_call(
                     pass
         return None
 
+    if name == "app_sync_master_live":
+        err = _check_project_access(account, task_id)
+        if err:
+            return err
+        if args.get("force") and _perm_level(account, "trips") != "edit":
+            return "权限不足：当前为只读状态，无法强制同步总表"
+        return None
+
     if name == "app_resolve_backfill":
         err = _check_project_access(account, task_id)
         if err:

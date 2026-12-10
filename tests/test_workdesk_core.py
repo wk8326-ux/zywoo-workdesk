@@ -835,3 +835,57 @@ def test_v1145_v1146_ssot_master_sync_reconcile_and_backfill(tmp_path: Path) -> 
     assert authorize_lan_tool_call("app_resolve_sync_alert", {"task_id": tid, "alert_id": "x"}, acct_full) is None
     filtered = _filter_logistics_board_for_account(b2, acct_hotel)
     assert filtered["master_reconcile"]["orphan_guests"] == []
+
+
+def test_v1147_live_master_watch_updates_overview_row_count(tmp_path: Path) -> None:
+    import os
+    import openpyxl
+
+    st = WorkdeskStorage(tmp_path / "data")
+    task = st.create_task(title="2026黑河实时监听测试", start_at="2026-07-01", due_at="2026-07-05")
+    tid = task["id"]
+
+    wb_path = tmp_path / "master_live.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["姓名", "部门", "去程时间", "去程航班"])
+    ws.append(["甲", "一部", "2026-07-01 10:00", "CA101"])
+    ws.append(["乙", "二部", "2026-07-01 11:00", "CA102"])
+    ws.append(["丙", "三部", "2026-07-01 12:00", "CA103"])
+    wb.save(wb_path)
+
+    # Bind master_tables[0]
+    with st._tasks_lock():
+        tasks = st._load_tasks()
+        for t in tasks:
+            if t["id"] == tid:
+                t["master_tables"] = [{"name": "master_live.xlsx", "path": str(wb_path), "row_count": 99}]
+                t["master_file"] = str(wb_path)
+                t["linked_tables"] = [{"role": "master", "name": "master_live.xlsx", "path": str(wb_path), "row_count": 99}]
+        st._save_tasks(tasks)
+
+    res1 = st.check_and_sync_master(tid, force=True)
+    assert res1["changed"] is True
+    assert res1["master_count"] == 3
+    assert st.get_logistics_board(tid)["master_reconcile"]["master_count"] == 3
+
+    # Unchanged mtime -> fast no-op
+    res2 = st.check_and_sync_master(tid, force=False)
+    assert res2["changed"] is False
+
+    # Manually delete 1 person from Excel & bump mtime
+    wb2 = openpyxl.Workbook()
+    ws2 = wb2.active
+    ws2.append(["姓名", "部门", "去程时间", "去程航班"])
+    ws2.append(["甲", "一部", "2026-07-01 10:00", "CA101"])
+    ws2.append(["乙", "二部", "2026-07-01 11:00", "CA102"])
+    wb2.save(wb_path)
+    st_stat = wb_path.stat()
+    os.utime(wb_path, ns=(st_stat.st_atime_ns, st_stat.st_mtime_ns + 5_000_000_000))
+
+    res3 = st.check_and_sync_master(tid, force=False)
+    assert res3["changed"] is True
+    assert res3["master_count"] == 2
+    assert st.get_logistics_board(tid)["master_reconcile"]["master_count"] == 2
+    b = st.get_logistics_board(tid)
+    assert b["counts"]["active_guests"] == 2

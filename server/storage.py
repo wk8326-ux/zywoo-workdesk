@@ -2930,7 +2930,8 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
             )
         raise ValueError("自动粗排仅支持 rooms 或 meals")
 
-    def get_logistics_board(self, task_id: str, view: str = "overview") -> dict[str, Any]:
+    def check_and_sync_master(self, task_id: str, *, force: bool = False) -> dict[str, Any]:
+        """Check bound master Excel mtime; if changed (or force=True), SSOT-sync guests & trips and refresh master row_count."""
         with self._tasks_lock():
             task = self.get_task(task_id)
             if task is None:
@@ -2941,21 +2942,54 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
             start_at = str(task.get("start_at") or "")
             due_at = str(task.get("due_at") or "")
             task_title = str(task.get("title") or "")
-        if master_path:
-            try:
-                mp_obj = Path(master_path)
-                if mp_obj.exists():
-                    cur_mtime = int(mp_obj.stat().st_mtime_ns)
-                    with self.logistics._connect(task_id) as conn:
-                        last_mtime = int(self.logistics._load_meta_json(conn, "last_master_mtime_ns", 0) or 0)
-                        has_baseline = self.logistics._load_meta_json(conn, "master_sync_baseline", None) is not None
-                    if has_baseline and last_mtime > 0 and cur_mtime != last_mtime:
-                        self.logistics.sync_guests_from_master(task_id, mp_obj, master_version=latest_v)
-                        self.logistics.sync_trips_from_master(
-                            task_id, mp_obj, start_at=start_at, due_at=due_at, task_title=task_title
-                        )
-            except Exception:
-                pass
+        if not master_path:
+            return {"changed": False, "reason": "no_master"}
+        mp_obj = Path(master_path)
+        if not mp_obj.exists():
+            return {"changed": False, "reason": "missing_file"}
+        cur_mtime = int(mp_obj.stat().st_mtime_ns)
+        with self.logistics._connect(task_id) as conn:
+            last_mtime = int(self.logistics._load_meta_json(conn, "last_master_mtime_ns", 0) or 0)
+            has_baseline = self.logistics._load_meta_json(conn, "master_sync_baseline", None) is not None
+        if not force and has_baseline and last_mtime > 0 and cur_mtime == last_mtime:
+            return {"changed": False, "mtime_ns": cur_mtime}
+        sync_g = self.logistics.sync_guests_from_master(task_id, mp_obj, master_version=latest_v)
+        sync_t = self.logistics.sync_trips_from_master(
+            task_id, mp_obj, start_at=start_at, due_at=due_at, task_title=task_title
+        )
+        # Keep task.master_tables[0].row_count in sync with live Excel master_count
+        m_cnt = int(sync_g.get("master_count") or 0)
+        try:
+            with self._tasks_lock():
+                tasks = self._load_tasks()
+                for t in tasks:
+                    if t.get("id") == task_id:
+                        for key_tbl in ("master_tables", "linked_tables"):
+                            mts = t.get(key_tbl)
+                            if isinstance(mts, list):
+                                for item in mts:
+                                    if isinstance(item, dict) and (key_tbl == "master_tables" or item.get("role") == "master"):
+                                        item["row_count"] = m_cnt
+                        self._save_tasks(tasks)
+                        break
+        except Exception:
+            pass
+        return {
+            "changed": True,
+            "mtime_ns": cur_mtime,
+            "master_count": m_cnt,
+            "sync_guests": sync_g,
+            "sync_trips": sync_t,
+        }
+
+    def get_logistics_board(self, task_id: str, view: str = "overview") -> dict[str, Any]:
+        with self._tasks_lock():
+            if self.get_task(task_id) is None:
+                raise KeyError(f"Task not found: {task_id}")
+        try:
+            self.check_and_sync_master(task_id, force=False)
+        except Exception:
+            pass
         return self.logistics.get_board(task_id, view=view)
 
     def set_logistics_colors(self, task_id: str, colors: dict[str, str]) -> dict[str, str]:
