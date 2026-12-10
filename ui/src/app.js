@@ -1866,6 +1866,26 @@ document.addEventListener('click', async (ev) => {
       if (!tid || !hid || state.roomActiveHotelByTask[tid] === hid) return;
       state.roomActiveHotelByTask[tid] = hid;
       state.roomSelectedByTask[tid] = '';
+      state.roomSelectedIdsByTask[tid] = [];
+      const board = state.logisticsBoards?.[tid];
+      if (board) {
+        const h = getEffectiveHotels(board).find((x) => x.id === hid);
+        const tlDays = Array.isArray(board.timeline_days) ? board.timeline_days : [];
+        const closedSet = new Set(Array.isArray(board.closed_days) ? board.closed_days : []);
+        const curDay = state.roomSelectedDayByTask?.[tid] || '';
+        const af = String(h?.active_from || '').trim();
+        const at = String(h?.active_to || '').trim();
+        const isActiveDay = (d) => (!af || d >= af) && (!at || d <= at);
+        if (h && (af || at) && curDay && !isActiveDay(curDay)) {
+          const hRids = new Set((board.rooms || []).filter((r) => (r.hotel_id ? r.hotel_id === hid : (r.hotel_name || '主酒店') === h.name)).map((r) => r.room_id));
+          const hasStay = (board.room_stays || []).some((st) => hRids.has(st.room_id) && st.check_in <= curDay && curDay < st.check_out);
+          if (!hasStay) {
+            const actDays = tlDays.filter(isActiveDay);
+            const nextDay = actDays.find((d) => !closedSet.has(d)) || actDays[0];
+            if (nextDay) state.roomSelectedDayByTask[tid] = nextDay;
+          }
+        }
+      }
       state.roomHotelSwitching = true;
       render();
       clearTimeout(state._hotelSwitchTimer);
@@ -1949,7 +1969,48 @@ document.addEventListener('click', async (ev) => {
       const mode = target.getAttribute('data-mode') || 'cards';
       if (!tid) return;
       state.roomViewModeByTask[tid] = mode;
+      if (mode !== 'gantt') state.roomGanttFullscreen = false;
       render();
+      break;
+    }
+
+    case 'rm2-toggle-gantt-fs': {
+      state.roomGanttFullscreen = !state.roomGanttFullscreen;
+      render();
+      break;
+    }
+
+    case 'rm2-repack-type': {
+      const tid = target.getAttribute('data-id');
+      const hid = target.getAttribute('data-hid') || '';
+      const rtid = target.getAttribute('data-rtid') || '';
+      const rtname = target.getAttribute('data-rtname') || '';
+      if (!tid) return;
+      try {
+        const res = await callAppTool('app_logistics_room_action', {
+          task_id: tid,
+          action: 'repack_room_type',
+          payload: { hotel_id: hid, room_type_id: rtid, room_type: rtname },
+        });
+        const sc = res?.structuredContent;
+        if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
+        const ar = sc?.action_result || {};
+        const moved = Number(ar.repacked_stays || 0);
+        const freed = Number(ar.freed_rooms || 0);
+        if (moved > 0) {
+          showToast(
+            freed > 0
+              ? `「${rtname}」重排拼房完成：调整 ${moved} 段入住，腾出 ${freed} 间整房`
+              : `「${rtname}」重排拼房完成：已优化 ${moved} 段入住搭配`,
+            'check',
+          );
+        } else {
+          showToast(`「${rtname}」当前排房已足够紧凑（或受性别/锁定房限制），无需重排`, 'check');
+        }
+        render();
+      } catch (err) {
+        showToast(err?.message || '房型内重排失败', 'alert');
+      }
       break;
     }
 
@@ -2444,8 +2505,16 @@ document.addEventListener('click', async (ev) => {
           action: op,
           payload: opPayload,
         });
-        if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
-        if (op === 'delete_room') state.roomSelectedByTask[tid] = '';
+        const sc = res?.structuredContent;
+        if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
+        if (op === 'delete_room') {
+          state.roomSelectedByTask[tid] = '';
+          state.roomSelectedIdsByTask[tid] = [];
+        }
+        if (op === 'reduce_bed' && sc?.action_result?.status === 'ok') {
+          const ar = sc.action_result;
+          showToast(`已减少 ${ar.room_no || ''} 房 1 张加床（当前 ${ar.max_cap} 床），房内入住人未受影响`, 'check');
+        }
         render();
       } catch (err) {
         showToast(err?.message || '房间操作失败', 'alert');
@@ -2583,8 +2652,23 @@ document.addEventListener('click', async (ev) => {
         });
         const sc = res?.structuredContent;
         if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
-        const placedCnt = sc?.action_result?.placed || 0;
-        showToast(placedCnt > 0 ? `已按「男女分开 · 部门/身份优先」粗排 ${placedCnt} 人入当前酒店` : '当前酒店已无可用空床（已锁定房已跳过）', placedCnt > 0 ? 'check' : 'alert');
+        const ar = sc?.action_result || {};
+        const placedCnt = Number(ar.placed || 0);
+        const remCnt = Number(ar.remaining || 0);
+        const genderBlocked = Number(ar.gender_blocked || 0);
+        const lockedSkipped = Number(ar.locked_skipped || 0);
+        if (placedCnt > 0 && remCnt === 0) {
+          showToast(`已按「男女分开 · 部门/身份优先」粗排 ${placedCnt} 人入当前酒店`, 'check');
+        } else if (placedCnt > 0 && remCnt > 0) {
+          const reason = genderBlocked > 0
+            ? `其中 ${genderBlocked} 人因当前仅剩异性空床未排入（严禁异性混住）`
+            : (lockedSkipped > 0 ? `已跳过 ${lockedSkipped} 间锁定房` : '空床已满');
+          showToast(`已粗排 ${placedCnt} 人，剩余 ${remCnt} 人未排入（${reason}）`, 'check');
+        } else if (genderBlocked > 0) {
+          showToast(`当前酒店仅剩异性空床，${genderBlocked} 人未排入（严禁异性混住，可改排其他酒店或手动调房）`, 'alert');
+        } else {
+          showToast(lockedSkipped > 0 ? `当前酒店已无可用空床（已跳过 ${lockedSkipped} 间锁定房）` : '当前酒店已无可用空床', 'alert');
+        }
         render();
       } catch (err) {
         showToast(err?.message || '自动粗排失败', 'alert');
@@ -2605,7 +2689,8 @@ document.addEventListener('click', async (ev) => {
           hotelId: '',
           confirmDelete: false,
           name: '',
-          nights: 1,
+          active_from: '',
+          active_to: '',
           types: [
             { id: '', name: '套房', cap: 1, count: 1, unit_price: 880 },
             { id: '', name: '大床房', cap: 1, count: 10, unit_price: 420 },
@@ -2622,7 +2707,8 @@ document.addEventListener('click', async (ev) => {
           hotelId: hid,
           confirmDelete: false,
           name: h?.name || '主酒店',
-          nights: Math.max(1, Number(h?.nights || 1)),
+          active_from: h?.active_from || '',
+          active_to: h?.active_to || '',
           types: (h?.roomTypes || []).map((t) => ({
             id: t.id,
             name: t.name,
@@ -2694,16 +2780,20 @@ document.addEventListener('click', async (ev) => {
       const hName = (hm.name || '').trim();
       if (!hName) { showToast('请输入酒店名称', 'alert'); return; }
       const existingCfg = JSON.parse(JSON.stringify(getEffectiveHotels(board)));
-      const nightsVal = Math.max(1, Number(hm.nights || 1));
+      let afVal = String(hm.active_from || '').trim();
+      let atVal = String(hm.active_to || '').trim();
+      if (afVal && atVal && afVal > atVal) [afVal, atVal] = [atVal, afVal];
       let nextHotelId = hm.hotelId;
       if (hm.mode === 'add') {
         nextHotelId = `h_${Date.now()}`;
         existingCfg.push({
           id: nextHotelId,
           name: hName,
-          billing_mode: 'checked_in',
-          nights: nightsVal,
+          billing_mode: 'room_nights',
+          nights: 1,
           discount: 1.0,
+          active_from: afVal,
+          active_to: atVal,
           roomTypes: hm.types.map((t, i) => ({
             id: `${nextHotelId}_rt_${i + 1}`,
             name: (t.name || '标间').trim(),
@@ -2717,7 +2807,8 @@ document.addEventListener('click', async (ev) => {
         const tgt = existingCfg.find((h) => h.id === hm.hotelId);
         if (tgt) {
           tgt.name = hName;
-          tgt.nights = nightsVal;
+          tgt.active_from = afVal;
+          tgt.active_to = atVal;
           tgt.roomTypes = hm.types.map((t, i) => ({
             id: t.id || `${tgt.id}_rt_${Date.now()}_${i}`,
             name: (t.name || '标间').trim(),
@@ -2750,8 +2841,7 @@ document.addEventListener('click', async (ev) => {
       state.roomFeeModal = {
         taskId: tid,
         hotelId: hid,
-        billing_mode: h?.billing_mode || 'checked_in',
-        nights: h?.nights || 1,
+        billing_mode: (!h?.billing_mode || h.billing_mode === 'checked_in') ? 'room_nights' : h.billing_mode,
         discount: h?.discount || 1.0,
       };
       render();
@@ -2772,8 +2862,7 @@ document.addEventListener('click', async (ev) => {
       const cfg = JSON.parse(JSON.stringify(getEffectiveHotels(board)));
       const h = cfg.find((x) => x.id === fm.hotelId);
       if (h) {
-        h.billing_mode = fm.billing_mode || 'checked_in';
-        h.nights = Math.max(1, Number(fm.nights || 1));
+        h.billing_mode = fm.billing_mode || 'room_nights';
         h.discount = Math.max(0.1, Math.min(1, Number(fm.discount || 1)));
       }
       try {
@@ -4430,6 +4519,13 @@ window.addEventListener('focus', () => {
       }
       return;
     }
+    if (el.matches('select[data-hm-field]') && state.hotelConfigModal) {
+      const fld = el.getAttribute('data-hm-field');
+      if (fld === 'active_from' || fld === 'active_to') {
+        state.hotelConfigModal[fld] = el.value || '';
+      }
+      return;
+    }
     if (el.matches('select[data-fee-field]') && state.roomFeeModal) {
       state.roomFeeModal.billing_mode = el.value;
       render();
@@ -4752,8 +4848,23 @@ window.addEventListener('focus', () => {
 })();
 
 
-/* Rooms Ctrl+Z Undo Shortcut (v1.1.7) */
+/* Rooms Hotel Tabs horizontal wheel scroll (v1.1.25) */
+document.addEventListener('wheel', (e) => {
+  const tabs = e.target?.closest?.('.rm2-hotel-tabs');
+  if (!tabs || tabs.scrollWidth <= tabs.clientWidth) return;
+  if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+    tabs.scrollLeft += e.deltaY;
+    e.preventDefault();
+  }
+}, { passive: false });
+
+/* Rooms Shortcuts: Esc exits Gantt Fullscreen + Ctrl+Z Undo (v1.1.25) */
 document.addEventListener('keydown', async (e) => {
+  if (e.key === 'Escape' && state.roomGanttFullscreen) {
+    state.roomGanttFullscreen = false;
+    render();
+    return;
+  }
   if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.key.toLowerCase() !== 'z') return;
   const tag = (e.target?.tagName || '').toLowerCase();
   if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) return;

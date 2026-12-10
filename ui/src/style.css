@@ -8097,3 +8097,202 @@ html.theme-animating * {
   background: rgba(239, 68, 68, 0.14);
   border-color: rgba(239, 68, 68, 0.36);
 }
+
+/* === v1.1.25 Hotel Tabs Overflow, Floating Context Bar, Micro-Tag, Extra-Bed Badge, Gantt Fullscreen & Hotel Date Window === */
+.rm2-main {
+  position: relative;
+}
+.rm2-topbar.rm2-topbar-v2 {
+  flex-wrap: nowrap;
+  gap: 10px;
+}
+.rm2-hotel-cluster {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.rm2-hotel-tabs {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+  padding-bottom: 2px;
+}
+.rm2-hotel-tabs::-webkit-scrollbar {
+  height: 4px;
+}
+.rm2-hotel-tabs::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+}
+.rm2-hotel-tab.rm2-hotel-card {
+  flex: 0 0 auto;
+}
+.rm2-hotel-tools,
+.rm2-room-tools {
+  flex-shrink: 0;
+}
+
+/* Floating bottom selection action bar (zero vertical layout jump on Cards & Gantt) */
+.rm2-canvas.has-float-bar {
+  padding-bottom: 64px;
+}
+.rm2-main > .rm2-context-bar.is-selected {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  z-index: 35;
+  width: auto;
+  max-width: calc(100% - 28px);
+  padding: 6px 12px;
+  gap: 14px;
+  border-radius: 10px;
+  background: rgba(22, 24, 30, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(8px);
+}
+[data-scheme="light"] .rm2-main > .rm2-context-bar.is-selected {
+  background: rgba(255, 255, 255, 0.96);
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.16);
+}
+
+/* Unclipped micro-tag (到/退/换) & tighter guest slot */
+.rm2-slot-guest {
+  gap: 4px;
+  padding: 3px 5px;
+}
+.rm2-slot-guest .rm2-slot-txt {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  overflow: hidden;
+}
+.rm2-slot-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rm2-slot-guest .rm2-day-micro {
+  flex-shrink: 0;
+  margin-left: 0;
+  padding: 0 4px;
+  font-size: 10px;
+  line-height: 15px;
+}
+.rm2-slot-guest .rm2-slot-x {
+  flex-shrink: 0;
+}
+
+/* Extra bed +1 badge next to room number */
+.rm2-cell-no-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.rm2-extra-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 4px;
+  height: 15px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.3);
+  flex-shrink: 0;
+}
+
+/* Repack button & Fullscreen toggle */
+.rm2-repack-btn,
+.rm2-fs-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.rm2-fs-btn.is-active {
+  color: #a5b4fc;
+  background: rgba(94, 106, 210, 0.18);
+  border-color: rgba(94, 106, 210, 0.42);
+}
+
+/* Focus filter empty state */
+.rm2-focus-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 42px 16px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.015);
+}
+
+/* Hotel inactive date window dimming on Calendar Rail & Gantt */
+.rm2-cal-day.is-hotel-inactive {
+  opacity: 0.34;
+  background: rgba(255, 255, 255, 0.015);
+  border-color: transparent;
+}
+.rm2-cal-day.is-hotel-inactive:disabled {
+  cursor: not-allowed;
+}
+.rm2-cal-day.is-hotel-inactive:not(:disabled):hover {
+  opacity: 0.62;
+}
+.rm2-gantt-dcol.is-hotel-inactive {
+  opacity: 0.36;
+}
+.rm2-gantt-dcol.is-hotel-inactive:disabled {
+  cursor: not-allowed;
+}
+.rm2-gantt-cell.is-hotel-inactive {
+  background: repeating-linear-gradient(
+    -45deg,
+    rgba(255, 255, 255, 0.018),
+    rgba(255, 255, 255, 0.018) 5px,
+    transparent 5px,
+    transparent 10px
+  );
+}
+
+/* Gantt Immersive Fullscreen Mode */
+.rm2-split.is-gantt-fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  width: 100vw;
+  height: 100vh;
+  max-height: 100vh;
+  margin: 0;
+  padding: 12px 16px;
+  background: var(--bg-app, #0d0f14);
+  box-sizing: border-box;
+}
+.rm2-split.is-gantt-fullscreen .rm2-main {
+  height: 100%;
+  max-height: 100%;
+}
+.rm2-split.is-gantt-fullscreen .rm2-pool {
+  height: 100%;
+  max-height: 100%;
+}
+.rm2-split.is-gantt-fullscreen .rm2-canvas {
+  flex: 1 1 auto;
+  min-height: 0;
+}

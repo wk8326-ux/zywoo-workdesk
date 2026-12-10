@@ -1202,5 +1202,111 @@ class LogisticsEngineTests(unittest.TestCase):
         self.assertEqual((g1_after_rel[0]["check_in"], g1_after_rel[0]["check_out"]), ("2026-12-21", "2026-12-22"))
 
 
+
+
+    def test_v1125_repack_automerge_no_dup_and_hotel_window(self) -> None:
+        store = self.storage.logistics
+        tid = "task_v1125_rooms"
+        store.upsert_items(
+            tid,
+            "guests",
+            [
+                {"guest_id": "m1", "name": "张宏伟", "gender": "男", "dept": "一部", "is_staff": 0},
+                {"guest_id": "m2", "name": "常爱民", "gender": "男", "dept": "一部", "is_staff": 0},
+                {"guest_id": "f1", "name": "卓钰涵", "gender": "女", "dept": "二部", "is_staff": 1},
+                {"guest_id": "f2", "name": "赵淑华", "gender": "女", "dept": "二部", "is_staff": 0},
+                {"guest_id": "f3", "name": "袁春容", "gender": "女", "dept": "三部", "is_staff": 0},
+            ],
+        )
+        store.upsert_items(
+            tid,
+            "trips",
+            [
+                {"trip_id": "t_m1_a", "guest_id": "m1", "direction": "arrival", "trip_date": "2026-12-23", "transport_no": "CA101"},
+                {"trip_id": "t_m1_d", "guest_id": "m1", "direction": "departure", "trip_date": "2026-12-27", "transport_no": "CA102"},
+                {"trip_id": "t_m2_a", "guest_id": "m2", "direction": "arrival", "trip_date": "2026-12-23", "transport_no": "CA101"},
+                {"trip_id": "t_m2_d", "guest_id": "m2", "direction": "departure", "trip_date": "2026-12-27", "transport_no": "CA102"},
+                {"trip_id": "t_f1_a", "guest_id": "f1", "direction": "arrival", "trip_date": "2026-12-21", "transport_no": "CA201"},
+                {"trip_id": "t_f1_d", "guest_id": "f1", "direction": "departure", "trip_date": "2026-12-27", "transport_no": "CA202"},
+                {"trip_id": "t_f2_a", "guest_id": "f2", "direction": "arrival", "trip_date": "2026-12-23", "transport_no": "CA203"},
+                {"trip_id": "t_f2_d", "guest_id": "f2", "direction": "departure", "trip_date": "2026-12-27", "transport_no": "CA204"},
+                {"trip_id": "t_f3_a", "guest_id": "f3", "direction": "arrival", "trip_date": "2026-12-24", "transport_no": "CA205"},
+                {"trip_id": "t_f3_d", "guest_id": "f3", "direction": "departure", "trip_date": "2026-12-27", "transport_no": "CA206"},
+            ],
+        )
+        store.save_hotels_config(
+            tid,
+            [
+                {
+                    "id": "h_staff",
+                    "name": "员工酒店",
+                    "roomTypes": [{"id": "rt_tw", "name": "标间", "cap": 2, "count": 4, "unit_price": 380, "order": 1}],
+                },
+                {
+                    "id": "h_vip",
+                    "name": "客户酒店",
+                    "active_from": "2026-12-24",
+                    "active_to": "2026-12-26",
+                    "roomTypes": [{"id": "rt_vip_tw", "name": "双床大房", "cap": 2, "count": 1, "unit_price": 600, "order": 1}],
+                },
+            ],
+            sync_rooms=True,
+        )
+        b0 = store.get_board(tid)
+        h_vip_cfg = next(h for h in b0["hotels_config"] if h["id"] == "h_vip")
+        self.assertEqual(h_vip_cfg["active_from"], "2026-12-24")
+        self.assertEqual(h_vip_cfg["active_to"], "2026-12-26")
+
+        staff_rooms = [r for r in b0["rooms"] if r["hotel_id"] == "h_staff"]
+        r1, r2, r3, r4 = [r["room_id"] for r in staff_rooms]
+        vip_r1 = next(r["room_id"] for r in b0["rooms"] if r["hotel_id"] == "h_vip")
+
+        # 1. Remove on later day (12/24) then re-add into same room on 12/24 -> NO duplicate on 12/23 + auto-merged!
+        store.room_action(tid, "place_guest_stay", {"guest_id": "m1", "room_id": r1, "from_day": "2026-12-23"})
+        store.room_action(tid, "remove_guest_from_all", {"guest_id": "m1", "day": "2026-12-24"})
+        store.room_action(tid, "place_guest_stay", {"guest_id": "m1", "room_id": r1, "from_day": "2026-12-24"})
+        b1 = store.get_board(tid)
+        m1_stays = [s for s in b1["room_stays"] if s["guest_id"] == "m1"]
+        self.assertEqual(len(m1_stays), 1)
+        self.assertEqual(m1_stays[0]["check_in"], "2026-12-23")
+        self.assertEqual(m1_stays[0]["check_out"], "2026-12-27")
+
+        # 2. Move f1 to r2 on 12/22, then move back to r3 on 12/22 -> auto-merges into 1 stay with empty switched_to
+        store.room_action(tid, "place_guest_stay", {"guest_id": "f1", "room_id": r3, "from_day": "2026-12-21"})
+        store.room_action(tid, "place_guest_stay", {"guest_id": "f1", "room_id": r2, "from_day": "2026-12-22"})
+        store.room_action(tid, "place_guest_stay", {"guest_id": "f1", "room_id": r3, "from_day": "2026-12-22"})
+        b2 = store.get_board(tid)
+        f1_stays = [s for s in b2["room_stays"] if s["guest_id"] == "f1"]
+        self.assertEqual(len(f1_stays), 1)
+        self.assertEqual(f1_stays[0]["check_in"], "2026-12-21")
+        self.assertEqual(f1_stays[0]["check_out"], "2026-12-27")
+        self.assertEqual(f1_stays[0]["switched_to"], "")
+
+        # 3. Repack room type: put m1 in r1, m2 in r2, f1 in r3, f2 in r4 -> compacts 4 rooms into 2 rooms (freed_rooms == 2)
+        store.room_action(tid, "place_guest_stay", {"guest_id": "m2", "room_id": r2, "from_day": "2026-12-23"})
+        store.room_action(tid, "place_guest_stay", {"guest_id": "f2", "room_id": r4, "from_day": "2026-12-23"})
+        rp = store.room_action(tid, "repack_room_type", {"hotel_id": "h_staff", "room_type_id": "rt_tw", "room_type": "标间"})
+        self.assertEqual(rp["freed_rooms"], 2)
+        self.assertEqual(rp["used_after"], 2)
+
+        # 4. Hotel active window blocks rough_assign on inactive day 2026-12-23
+        with self.assertRaises(ValueError):
+            store.room_action(tid, "rough_assign", {"hotel_id": "h_vip", "day": "2026-12-23", "guest_ids": ["f3"]})
+
+        # 5. Gender-blocked rough_assign diagnostics: put male m1 into vip_r1 on 12/24, then rough_assign female f3 -> gender_blocked == 1
+        store.room_action(tid, "place_guest_stay", {"guest_id": "m1", "room_id": vip_r1, "from_day": "2026-12-24"})
+        ra = store.room_action(tid, "rough_assign", {"hotel_id": "h_vip", "day": "2026-12-24", "guest_ids": ["f3"]})
+        self.assertEqual(ra["placed"], 0)
+        self.assertEqual(ra["remaining"], 1)
+        self.assertEqual(ra["gender_blocked"], 1)
+
+        # 6. extra_bed + reduce_bed returns room_no and max_cap
+        store.room_action(tid, "extra_bed", {"room_id": vip_r1})
+        rb = store.room_action(tid, "reduce_bed", {"room_id": vip_r1})
+        self.assertEqual(rb["status"], "ok")
+        self.assertEqual(rb["max_cap"], 2)
+        self.assertTrue(bool(rb["room_no"]))
+
+
 if __name__ == "__main__":
     unittest.main()

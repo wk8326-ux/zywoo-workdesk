@@ -107,6 +107,7 @@ export const state = {
   roomFocusFilterByTask: {},
   roomCollapsedTypesByTask: {},
   roomGanttZoomByTask: {},
+  roomGanttFullscreen: false,
   roomPickerModal: null,
   hotelConfigModal: null,
   roomFeeModal: null,
