@@ -2288,7 +2288,7 @@ export function renderLogisticsSubView(project, activeTab) {
                 </td>
                 ${canEditTrips ? `
                   <td class="lg-nowrap" style="text-align:center;">
-                    <button type="button" class="btn-ghost-xs" data-action="open-trip-edit-modal" data-id="${esc(project.id)}" data-gid="${esc(r.g.guest_id)}" data-dir="${esc(tripDir)}" data-tip="手动修正该人员的${esc(dirLabel)}信息">${icon('edit')}</button>
+                    <button type="button" class="btn-ghost-xs" data-action="open-trip-edit-modal" data-id="${esc(project.id)}" data-gid="${esc(r.g.guest_id)}" data-dir="${esc(dir)}" data-tip="手动修正该人员的${esc(dirLabel)}信息">${icon('edit')}</button>
                   </td>
                 ` : ''}
               </tr>
