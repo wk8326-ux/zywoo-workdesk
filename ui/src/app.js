@@ -2046,6 +2046,15 @@ document.addEventListener('click', async (ev) => {
       break;
     }
 
+    case 'rm2-toggle-tl-group': {
+      const gKey = target.getAttribute('data-gkey');
+      if (!gKey) return;
+      state.roomExpandedTimelineGroups ||= {};
+      state.roomExpandedTimelineGroups[gKey] = !state.roomExpandedTimelineGroups[gKey];
+      render();
+      break;
+    }
+
     case 'rm2-repack-type': {
       const tid = target.getAttribute('data-id');
       const hid = target.getAttribute('data-hid') || '';

@@ -8296,3 +8296,84 @@ html.theme-animating * {
   flex: 1 1 auto;
   min-height: 0;
 }
+
+/* === v1.1.27 Smart Collapse Timeline Capsules (Calendar Rail & Gantt) === */
+.rm2-cal-capsule {
+  flex: 0 0 auto;
+  display: inline-flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px dashed rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--text-2);
+  cursor: pointer;
+  text-align: left;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+  white-space: nowrap;
+}
+.rm2-cal-capsule:hover {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.32);
+  color: var(--text-1);
+}
+.rm2-cal-capsule.is-sparse {
+  border-color: rgba(245, 158, 11, 0.36);
+  background: rgba(245, 158, 11, 0.06);
+}
+.rm2-cal-capsule.is-sparse:hover {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.56);
+}
+.rm2-cal-capsule.is-anomaly {
+  border-color: rgba(239, 68, 68, 0.42);
+  background: rgba(239, 68, 68, 0.08);
+  color: #fca5a5;
+}
+.rm2-cap-top {
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+.rm2-cap-sub {
+  font-size: 10px;
+  color: var(--text-3);
+  line-height: 1.2;
+}
+.rm2-cal-capsule.is-anomaly .rm2-cap-sub {
+  color: rgba(252, 165, 165, 0.78);
+}
+.rm2-cal-fold-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-2);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease;
+}
+.rm2-cal-fold-btn:hover {
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--text-1);
+}
+.rm2-gantt-dcol.rm2-gantt-cap-col {
+  cursor: pointer;
+}
+.rm2-gantt-dcol.rm2-gantt-cap-col.is-sparse {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.07);
+}
+.rm2-gantt-dcol.rm2-gantt-cap-col.is-anomaly {
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.08);
+}
+.rm2-gantt-cell.rm2-gantt-cap-cell.is-sparse {
+  background: rgba(245, 158, 11, 0.03);
+}

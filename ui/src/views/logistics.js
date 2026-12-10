@@ -513,45 +513,159 @@ function renderRoomsV2(project, board, guestMap) {
     </div>
   `;
 
+  // Precompute per-day stats & Smart Collapse Segments (v1.1.27: core ~7-day window + hotel window collapse)
+  const activeGuestIdSet = new Set(activeGuests.map((g) => g.guest_id));
+  const dayStatsMap = {};
+  for (const d of timelineDays) {
+    const expectedOnDay = activeGuests.filter((g) => {
+      const w = tripWindows[g.guest_id];
+      return !w || (w.check_in <= d && d < w.check_out);
+    }).length;
+    const assignedOnDay = new Set(
+      stays
+        .filter((st) => activeGuestIdSet.has(st.guest_id) && st.check_in <= d && d < st.check_out)
+        .map((st) => st.guest_id)
+    ).size;
+    dayStatsMap[d] = { expectedOnDay, assignedOnDay };
+  }
+
+  const expandedTlGroups = state.roomExpandedTimelineGroups || {};
+  const buildTimelineSegments = () => {
+    if (!activeHotel || timelineDays.length <= 2) {
+      return timelineDays.map((d) => ({ type: 'day', day: d }));
+    }
+    const hasWindow = Boolean(String(activeHotel.active_from || '').trim() || String(activeHotel.active_to || '').trim());
+    const segs = [];
+    if (hasWindow) {
+      let buf = [];
+      const flushBuf = () => {
+        if (!buf.length) return;
+        const containsSel = buf.includes(selectedDay);
+        if (buf.length >= 2 && !containsSel) {
+          const gKey = `${project.id}_${activeHotel.id}_inact_${buf[0]}`;
+          if (expandedTlGroups[gKey]) {
+            segs.push({ type: 'fold_btn', gKey, label: `收起非周期 (${buf.length}天)` });
+            for (const bd of buf) segs.push({ type: 'day', day: bd });
+          } else {
+            segs.push({ type: 'capsule', kind: 'inactive', gKey, days: [...buf] });
+          }
+        } else {
+          for (const bd of buf) segs.push({ type: 'day', day: bd });
+        }
+        buf = [];
+      };
+      for (const d of timelineDays) {
+        if (!isDayActiveForHotel(d, activeHotel)) buf.push(d);
+        else { flushBuf(); segs.push({ type: 'day', day: d }); }
+      }
+      flushBuf();
+      return segs;
+    }
+
+    // Full-cycle hotel: when > 7 days, focus core ~7-day peak window and collapse leading/trailing sparse runs
+    if (timelineDays.length <= 7) {
+      return timelineDays.map((d) => ({ type: 'day', day: d }));
+    }
+    const peakExp = Math.max(...timelineDays.map((d) => dayStatsMap[d]?.expectedOnDay || 0), 1);
+    const sparseThresh = Math.max(5, Math.floor(peakExp * 0.15));
+    const coreIdxs = [];
+    timelineDays.forEach((d, idx) => {
+      if ((dayStatsMap[d]?.expectedOnDay || 0) >= sparseThresh) coreIdxs.push(idx);
+    });
+    if (!coreIdxs.length) {
+      return timelineDays.map((d) => ({ type: 'day', day: d }));
+    }
+    // Keep up to ~7 days centered on core peak (departures wrap up in 1-2 days, so include short tail)
+    const lastCore = coreIdxs[coreIdxs.length - 1];
+    const coreEnd = (timelineDays.length - 1 - lastCore) <= 3 ? (timelineDays.length - 1) : Math.min(timelineDays.length - 1, lastCore + 1);
+    const coreStart = Math.max(0, Math.min(coreIdxs[0], coreEnd - 6));
+
+    const leadDays = timelineDays.slice(0, coreStart);
+    const midDays = timelineDays.slice(coreStart, coreEnd + 1);
+    const tailDays = timelineDays.slice(coreEnd + 1);
+
+    if (leadDays.length >= 3 && !leadDays.includes(selectedDay)) {
+      const gKey = `${project.id}_${activeHotel.id}_lead`;
+      if (expandedTlGroups[gKey]) {
+        segs.push({ type: 'fold_btn', gKey, label: `◂ 收起先遣 (${leadDays.length}天)` });
+        for (const d of leadDays) segs.push({ type: 'day', day: d });
+      } else {
+        const maxLead = Math.max(...leadDays.map((d) => dayStatsMap[d]?.expectedOnDay || 0));
+        const kind = (maxLead <= 2 && leadDays.length >= 7) ? 'anomaly' : 'sparse';
+        segs.push({ type: 'capsule', kind, gKey, days: leadDays, maxExpected: maxLead });
+      }
+    } else {
+      for (const d of leadDays) segs.push({ type: 'day', day: d });
+    }
+
+    for (const d of midDays) segs.push({ type: 'day', day: d });
+
+    if (tailDays.length >= 3 && !tailDays.includes(selectedDay)) {
+      const gKey = `${project.id}_${activeHotel.id}_tail`;
+      if (expandedTlGroups[gKey]) {
+        for (const d of tailDays) segs.push({ type: 'day', day: d });
+        segs.push({ type: 'fold_btn', gKey, label: `收起尾期 (${tailDays.length}天) ▸` });
+      } else {
+        const maxTail = Math.max(...tailDays.map((d) => dayStatsMap[d]?.expectedOnDay || 0));
+        segs.push({ type: 'capsule', kind: 'sparse', gKey, days: tailDays, maxExpected: maxTail });
+      }
+    } else {
+      for (const d of tailDays) segs.push({ type: 'day', day: d });
+    }
+    return segs;
+  };
+  const timelineSegments = buildTimelineSegments();
+
   // Lightweight precision Calendar Timeline Strip + View Switcher + Day Close
   const calendarRailHtml = activeHotel ? `
     <div class="rm2-cal-rail">
       <div class="rm2-cal-days">
-        ${(() => {
-          const activeGuestIdSet = new Set(activeGuests.map((g) => g.guest_id));
-          return timelineDays.map((d) => {
-            const isClosed = closedSet.has(d);
-            const isActive = d === selectedDay;
-            const isHotelDay = isDayActiveForHotel(d, activeHotel);
-            const hasHotelStays = hotelHasStayOnDay(d);
-            const isDisabledDay = !isHotelDay && !hasHotelStays;
-            const expectedOnDay = activeGuests.filter((g) => {
-              const w = tripWindows[g.guest_id];
-              return !w || (w.check_in <= d && d < w.check_out);
-            }).length;
-            const assignedSet = new Set(
-              stays
-                .filter((st) => activeGuestIdSet.has(st.guest_id) && st.check_in <= d && d < st.check_out)
-                .map((st) => st.guest_id)
-            );
-            const assignedOnDay = assignedSet.size;
-            const pct = expectedOnDay > 0 ? Math.min(100, Math.round((assignedOnDay / expectedOnDay) * 100)) : 0;
-            const isDoneDay = expectedOnDay > 0 && assignedOnDay >= expectedOnDay;
-            const hasUnassigned = expectedOnDay > 0 && assignedOnDay < expectedOnDay;
-            const hasC = stayConflicts.some((c) => c.day === d);
-            const inactiveTip = !isHotelDay
-              ? (hasHotelStays ? ` · 非「${activeHotel?.name || '本酒店'}」周期（已有排房可查看）` : ` · 非「${activeHotel?.name || '本酒店'}」入住周期`)
-              : '';
+        ${timelineSegments.map((seg) => {
+          if (seg.type === 'fold_btn') {
+            return `<button type="button" class="rm2-cal-fold-btn" data-action="rm2-toggle-tl-group" data-gkey="${esc(seg.gKey)}">${esc(seg.label)}</button>`;
+          }
+          if (seg.type === 'capsule') {
+            const rangeTxt = `${formatShortYmd(seg.days[0])}–${formatShortYmd(seg.days[seg.days.length - 1])}`;
+            if (seg.kind === 'inactive') {
+              return `
+                <button type="button" class="rm2-cal-capsule" data-action="rm2-toggle-tl-group" data-gkey="${esc(seg.gKey)}" title="点击展开这 ${seg.days.length} 天非「${esc(activeHotel.name)}」周期日期">
+                  <span class="rm2-cap-top tabular">${rangeTxt} ▸</span>
+                  <span class="rm2-cap-sub">${seg.days.length}天 · 非本酒店周期</span>
+                </button>
+              `;
+            }
+            const isAnom = seg.kind === 'anomaly';
             return `
-              <button type="button" class="rm2-cal-day ${isActive ? 'is-active' : ''} ${isClosed ? 'is-closed' : ''} ${!isHotelDay ? 'is-hotel-inactive' : ''} ${isDoneDay ? 'is-done' : ''} ${hasUnassigned ? 'has-pending' : ''} ${hasC ? 'has-conflict' : ''}" ${isDisabledDay ? 'disabled' : ''} data-action="rm2-select-day" data-id="${esc(project.id)}" data-day="${esc(d)}" title="${esc(d)}（周${getWeekdayCn(d)}）· 已分房 ${assignedOnDay} / 应住 ${expectedOnDay} 人${isClosed ? ' · 已封账锁定' : ''}${hasC ? ' · 有撞床/混住冲突' : ''}${inactiveTip}">
-                ${hasC ? '<span class="rm2-cal-cf-dot"></span>' : ''}
-                <span class="rm2-cal-md tabular">${formatShortYmd(d)}<small>周${getWeekdayCn(d)}</small></span>
-                <span class="rm2-cal-sub tabular">${isClosed ? `${ICON_LOCK_CLOSED} ` : ''}${assignedOnDay}/${expectedOnDay}</span>
-                <span class="rm2-cal-bar"><i style="width:${pct}%"></i></span>
+              <button type="button" class="rm2-cal-capsule ${isAnom ? 'is-anomaly' : 'is-sparse'}" data-action="rm2-toggle-tl-group" data-gkey="${esc(seg.gKey)}" title="点击展开这 ${seg.days.length} 天查看或排房">
+                <span class="rm2-cap-top tabular">${isAnom ? '疑似错填/先遣' : '先遣稀疏期'} ${rangeTxt} ▸</span>
+                <span class="rm2-cap-sub tabular">${seg.days.length}天 · 仅 ${seg.maxExpected} 人</span>
               </button>
             `;
-          }).join('');
-        })()}
+          }
+          const d = seg.day;
+          const isClosed = closedSet.has(d);
+          const isActive = d === selectedDay;
+          const isHotelDay = isDayActiveForHotel(d, activeHotel);
+          const hasHotelStays = hotelHasStayOnDay(d);
+          const isDisabledDay = !isHotelDay && !hasHotelStays;
+          const expectedOnDay = dayStatsMap[d]?.expectedOnDay || 0;
+          const assignedOnDay = dayStatsMap[d]?.assignedOnDay || 0;
+          const pct = expectedOnDay > 0 ? Math.min(100, Math.round((assignedOnDay / expectedOnDay) * 100)) : 0;
+          const isDoneDay = expectedOnDay > 0 && assignedOnDay >= expectedOnDay;
+          const hasUnassigned = expectedOnDay > 0 && assignedOnDay < expectedOnDay;
+          const hasC = stayConflicts.some((c) => c.day === d);
+          const inactiveTip = !isHotelDay
+            ? (hasHotelStays ? ` · 非「${activeHotel?.name || '本酒店'}」周期（已有排房可查看）` : ` · 非「${activeHotel?.name || '本酒店'}」入住周期`)
+            : '';
+          return `
+            <button type="button" class="rm2-cal-day ${isActive ? 'is-active' : ''} ${isClosed ? 'is-closed' : ''} ${!isHotelDay ? 'is-hotel-inactive' : ''} ${isDoneDay ? 'is-done' : ''} ${hasUnassigned ? 'has-pending' : ''} ${hasC ? 'has-conflict' : ''}" ${isDisabledDay ? 'disabled' : ''} data-action="rm2-select-day" data-id="${esc(project.id)}" data-day="${esc(d)}" title="${esc(d)}（周${getWeekdayCn(d)}）· 已分房 ${assignedOnDay} / 应住 ${expectedOnDay} 人${isClosed ? ' · 已封账锁定' : ''}${hasC ? ' · 有撞床/混住冲突' : ''}${inactiveTip}">
+              ${hasC ? '<span class="rm2-cal-cf-dot"></span>' : ''}
+              <span class="rm2-cal-md tabular">${formatShortYmd(d)}<small>周${getWeekdayCn(d)}</small></span>
+              <span class="rm2-cal-sub tabular">${isClosed ? `${ICON_LOCK_CLOSED} ` : ''}${assignedOnDay}/${expectedOnDay}</span>
+              <span class="rm2-cal-bar"><i style="width:${pct}%"></i></span>
+            </button>
+          `;
+        }).join('')}
       </div>
       <div class="rm2-cal-actions">
         ${stayConflicts.length > 0 ? `
@@ -1022,13 +1136,17 @@ function renderRoomsV2(project, board, guestMap) {
   let boardBodyHtml = '';
   if (viewMode === 'gantt') {
     const selIdx = Math.max(0, timelineDays.indexOf(selectedDay));
-    const visibleDays = ganttZoom === 'week' && timelineDays.length > 7
-      ? timelineDays.slice(Math.max(0, selIdx - 2), Math.min(timelineDays.length, Math.max(0, selIdx - 2) + 7))
-      : timelineDays;
-    const colCount = visibleDays.length;
-    const dayIdxMap = Object.fromEntries(timelineDays.map((d, i) => [d, i]));
-    const firstVisIdx = dayIdxMap[visibleDays[0]] ?? 0;
-    const lastVisEndIdx = firstVisIdx + colCount;
+    const ganttCols = (ganttZoom === 'week' && timelineDays.length > 7)
+      ? timelineDays.slice(Math.max(0, selIdx - 2), Math.min(timelineDays.length, Math.max(0, selIdx - 2) + 7)).map((d) => ({ type: 'day', day: d }))
+      : timelineSegments.filter((s) => s.type === 'day' || s.type === 'capsule');
+    const colCount = ganttCols.length;
+    const dayToColIdx = {};
+    ganttCols.forEach((col, cIdx) => {
+      if (col.type === 'day') dayToColIdx[col.day] = cIdx;
+      else if (col.type === 'capsule') {
+        for (const cd of col.days) dayToColIdx[cd] = cIdx;
+      }
+    });
 
     boardBodyHtml = `
       <div class="rm2-gantt-bar">
@@ -1036,7 +1154,7 @@ function renderRoomsV2(project, board, guestMap) {
         <div style="display:flex;align-items:center;gap:6px;">
           ${timelineDays.length > 7 ? `
             <div class="rm2-view-seg">
-              <button type="button" class="rm2-view-btn ${ganttZoom === 'all' ? 'is-active' : ''}" data-action="rm2-gantt-zoom" data-id="${esc(project.id)}" data-zoom="all">全周期 (${timelineDays.length}天)</button>
+              <button type="button" class="rm2-view-btn ${ganttZoom === 'all' ? 'is-active' : ''}" data-action="rm2-gantt-zoom" data-id="${esc(project.id)}" data-zoom="all">智能视图 (${timelineDays.length}天)</button>
               <button type="button" class="rm2-view-btn ${ganttZoom === 'week' ? 'is-active' : ''}" data-action="rm2-gantt-zoom" data-id="${esc(project.id)}" data-zoom="week">聚焦7天</button>
             </div>
           ` : ''}
@@ -1044,9 +1162,20 @@ function renderRoomsV2(project, board, guestMap) {
         </div>
       </div>
       <div class="rm2-gantt-wrap">
-        <div class="rm2-gantt-head" style="grid-template-columns:136px repeat(${colCount}, minmax(52px, 1fr));">
+        <div class="rm2-gantt-head" style="grid-template-columns:136px repeat(${colCount}, minmax(56px, 1fr));">
           <div class="rm2-gantt-corner">房间 / 房型</div>
-          ${visibleDays.map((d) => {
+          ${ganttCols.map((col) => {
+            if (col.type === 'capsule') {
+              const isInact = col.kind === 'inactive';
+              const isAnom = col.kind === 'anomaly';
+              return `
+                <button type="button" class="rm2-gantt-dcol rm2-gantt-cap-col ${isInact ? 'is-hotel-inactive' : (isAnom ? 'is-anomaly' : 'is-sparse')}" data-action="rm2-toggle-tl-group" data-gkey="${esc(col.gKey)}" title="点击展开这 ${col.days.length} 天">
+                  <span class="tabular">${isInact ? '非周期' : (isAnom ? '疑似错填' : '先遣期')} ▸</span>
+                  <small class="tabular">${col.days.length}天</small>
+                </button>
+              `;
+            }
+            const d = col.day;
             const isC = stayConflicts.some((c) => c.day === d && (c.hotel_id === activeHotel.id || c.hotel_name === activeHotel.name));
             const isHDay = isDayActiveForHotel(d, activeHotel);
             const isDisG = !isHDay && !hotelHasStayOnDay(d);
@@ -1065,23 +1194,30 @@ function renderRoomsV2(project, board, guestMap) {
           const laneEnds = [];
           const placedBars = [];
           for (const st of rmStays) {
-            const sIdx = dayIdxMap[st.check_in] ?? 0;
-            const eIdx = dayIdxMap[st.check_out] ?? timelineDays.length;
-            if (eIdx <= firstVisIdx || sIdx >= lastVisEndIdx) continue;
-            let lane = laneEnds.findIndex((endI) => endI <= sIdx);
+            let minCol = null;
+            let maxCol = null;
+            for (const td of timelineDays) {
+              if (st.check_in <= td && td < st.check_out && dayToColIdx[td] !== undefined) {
+                const ci = dayToColIdx[td];
+                if (minCol === null || ci < minCol) minCol = ci;
+                if (maxCol === null || ci > maxCol) maxCol = ci;
+              }
+            }
+            if (minCol === null || maxCol === null) continue;
+            const sCol = minCol;
+            const eCol = maxCol + 1;
+            let lane = laneEnds.findIndex((endC) => endC <= sCol);
             if (lane === -1) {
               lane = laneEnds.length;
-              laneEnds.push(eIdx);
+              laneEnds.push(eCol);
             } else {
-              laneEnds[lane] = eIdx;
+              laneEnds[lane] = eCol;
             }
-            const clipS = Math.max(sIdx, firstVisIdx);
-            const clipE = Math.min(eIdx, lastVisEndIdx);
             placedBars.push({
               st,
               lane,
-              leftPct: ((clipS - firstVisIdx) / colCount) * 100,
-              widthPct: Math.max(1, ((clipE - clipS) / colCount) * 100),
+              leftPct: (sCol / colCount) * 100,
+              widthPct: Math.max(1, ((eCol - sCol) / colCount) * 100),
             });
           }
           const laneCnt = Math.max(maxCap, laneEnds.length);
@@ -1093,7 +1229,12 @@ function renderRoomsV2(project, board, guestMap) {
                 <span class="meta-caption">${esc(rm.room_type)} · ${maxCap}床</span>
               </div>
               <div class="rm2-gantt-track" style="grid-template-columns:repeat(${colCount}, 1fr);min-height:${rowH}px;">
-                ${visibleDays.map((d) => {
+                ${ganttCols.map((col) => {
+                  if (col.type === 'capsule') {
+                    const isInact = col.kind === 'inactive';
+                    return `<div class="rm2-gantt-cell rm2-gantt-cap-cell ${isInact ? 'is-hotel-inactive' : 'is-sparse'}"></div>`;
+                  }
+                  const d = col.day;
                   const isCf = rmConflicts.some((c) => c.day === d);
                   const isHCell = isDayActiveForHotel(d, activeHotel);
                   return `<div class="rm2-gantt-cell ${d === selectedDay ? 'is-selected' : ''} ${closedSet.has(d) ? 'is-closed' : ''} ${!isHCell ? 'is-hotel-inactive' : ''} ${isCf ? 'is-conflict' : ''}"></div>`;
@@ -1113,9 +1254,9 @@ function renderRoomsV2(project, board, guestMap) {
                     `;
                   }).join('')}
                   ${rmConflicts.map((c) => {
-                    const cIdx = dayIdxMap[c.day];
-                    if (cIdx === undefined || cIdx < firstVisIdx || cIdx >= lastVisEndIdx) return '';
-                    const leftPct = ((cIdx - firstVisIdx) / colCount) * 100;
+                    const cCol = dayToColIdx[c.day];
+                    if (cCol === undefined) return '';
+                    const leftPct = (cCol / colCount) * 100;
                     return `<button type="button" class="rm2-gantt-cf-pill" style="left:calc(${leftPct}% + 4px);" data-action="rm2-open-conflict" data-id="${esc(project.id)}" data-cid="${esc(c.conflict_id)}">冲突·解决</button>`;
                   }).join('')}
                 </div>
