@@ -448,11 +448,50 @@ function renderRoomsV2(project, board, guestMap) {
         </div>
       </div>
       <div class="lg-toolbar-actions rm2-room-tools">
-        ${activeHotel ? `
-          <button type="button" class="lg-ico-step" ${undoDepth === 0 ? 'disabled' : ''} data-action="rm2-undo" data-id="${esc(project.id)}" data-tip="${undoDepth > 0 ? `撤销上一步排房操作（可撤 ${undoDepth} 步 · Ctrl+Z）` : '暂无可撤销的排房操作'}">${ICON_UNDO}</button>
-          <button type="button" class="lg-ico-step" ${isSelectedDayClosed ? 'disabled' : ''} data-action="rm2-clear-unlocked" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-day="${esc(selectedDay)}" data-tip="${isSelectedDayClosed ? `${formatShortYmd(selectedDay)} 已封账，不可清空` : `清空「${esc(activeHotel.name)}」${formatShortYmd(selectedDay)} 当日未锁定房间`}">${ICON_CLEAR}</button>
-          <button type="button" class="btn-primary btn-xs" data-action="rm2-rough-assign" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-tip="${hasPoolFilter ? `仅将左侧已筛选的 ${unassignedFiltered.length} 人粗排进「${esc(activeHotel.name)}」` : `按男女→部门→客户/工作人员优先将待分房人员粗排进「${esc(activeHotel.name)}」`}">${hasPoolFilter ? `粗排筛选 (${unassignedFiltered.length}人)` : '自动粗排'}</button>
-        ` : ''}
+        ${activeHotel ? (() => {
+          const allHotelLocked = hotelRooms.length > 0 && hotelRooms.every((r) => Boolean(r.locked));
+          const clearMenuOpen = Boolean(state.roomClearMenuOpen);
+          const confirmAll = Boolean(state.roomClearConfirmAll);
+          const roughCnt = unassignedFiltered.length;
+          const roughDisabled = roughCnt === 0 || (poolScope === 'day' && isSelectedDayClosed);
+          const roughLbl = hasPoolFilter
+            ? `粗排筛选 (${roughCnt}人)`
+            : poolScope === 'day'
+              ? `粗排当日 (${roughCnt}人)`
+              : `粗排全期 (${roughCnt}人)`;
+          const roughTip = roughDisabled
+            ? (isSelectedDayClosed && poolScope === 'day' ? `${formatShortYmd(selectedDay)} 已封账，不可粗排` : '当前待分列表暂无可排人员')
+            : `将左侧可见的 ${roughCnt} 人按「男女分开 · 部门/身份优先 · 区间复住」粗排进「${esc(activeHotel.name)}」`;
+          return `
+            <button type="button" class="lg-ico-step ${allHotelLocked ? 'is-active' : ''}" ${hotelRooms.length === 0 ? 'disabled' : ''} data-action="rm2-hotel-lock-all" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-val="${allHotelLocked ? '0' : '1'}" data-tip="${allHotelLocked ? `一键解锁「${esc(activeHotel.name)}」全部 ${hotelRooms.length} 间房` : `一键锁定「${esc(activeHotel.name)}」全部 ${hotelRooms.length} 间房（粗排与清空跳过）`}">${allHotelLocked ? ICON_LOCK_CLOSED : ICON_LOCK_OPEN}</button>
+            <button type="button" class="lg-ico-step" ${undoDepth === 0 ? 'disabled' : ''} data-action="rm2-undo" data-id="${esc(project.id)}" data-tip="${undoDepth > 0 ? `撤销上一步排房操作（可撤 ${undoDepth} 步 · Ctrl+Z）` : '暂无可撤销的排房操作'}">${ICON_UNDO}</button>
+            <div class="rm2-clear-wrap">
+              <button type="button" class="lg-ico-step ${clearMenuOpen ? 'is-active' : ''}" data-action="rm2-toggle-clear-menu" data-tip="清空未锁定房间（可选日期/酒店范围）">${ICON_CLEAR}</button>
+              ${clearMenuOpen ? `
+                <div class="rm2-clear-menu" data-stop-prop="1">
+                  <div class="rm2-clear-menu-head">清空未锁定房间（已封账日与锁定房受保护）</div>
+                  <button type="button" class="rm2-clear-opt" ${isSelectedDayClosed ? 'disabled' : ''} data-action="rm2-clear-exec" data-id="${esc(project.id)}" data-scope="day_hotel" data-hid="${esc(activeHotel.id)}" data-day="${esc(selectedDay)}">
+                    <span>1. 清空当前</span>
+                    <small>${formatShortYmd(selectedDay)} · ${esc(activeHotel.name)}</small>
+                  </button>
+                  <button type="button" class="rm2-clear-opt" ${isSelectedDayClosed ? 'disabled' : ''} data-action="rm2-clear-exec" data-id="${esc(project.id)}" data-scope="day_all" data-day="${esc(selectedDay)}">
+                    <span>2. 清空当日入住</span>
+                    <small>${formatShortYmd(selectedDay)} · 全部酒店</small>
+                  </button>
+                  <button type="button" class="rm2-clear-opt" data-action="rm2-clear-exec" data-id="${esc(project.id)}" data-scope="all_hotel" data-hid="${esc(activeHotel.id)}">
+                    <span>3. 清空当前酒店全期</span>
+                    <small>全部未封账日 · ${esc(activeHotel.name)}</small>
+                  </button>
+                  <button type="button" class="rm2-clear-opt is-danger ${confirmAll ? 'is-armed' : ''}" data-action="rm2-clear-exec" data-id="${esc(project.id)}" data-scope="all_all">
+                    <span>${confirmAll ? '确认：全部清空？' : '4. 全部清空'}</span>
+                    <small>${confirmAll ? '再次点击立即清空所有酒店未封账日' : '全部酒店 · 全部未封账日'}</small>
+                  </button>
+                </div>
+              ` : ''}
+            </div>
+            <button type="button" class="btn-primary btn-xs" ${roughDisabled ? 'disabled' : ''} data-action="rm2-rough-assign" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-tip="${roughTip}">${roughLbl}</button>
+          `;
+        })() : ''}
         <div class="lg-export-wrap">
           <button type="button" class="lg-ico-step" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="rooms" data-tip="导出当前分房表">${icon('external')}</button>
           <button type="button" class="lg-ico-step lg-ico-caret" data-action="toggle-logistics-export-menu" data-tip="更多导出选项">▾</button>
@@ -593,8 +632,8 @@ function renderRoomsV2(project, board, guestMap) {
       <div class="rm2-sel-actions">
         <button type="button" class="lg-ico-step" data-action="rm2-batch-op" data-id="${esc(project.id)}" data-op="batch_set_lock" data-val="1" data-tip="批量锁定选中房间（粗排跳过）">${ICON_LOCK_CLOSED}</button>
         <button type="button" class="lg-ico-step" data-action="rm2-batch-op" data-id="${esc(project.id)}" data-op="batch_set_lock" data-val="0" data-tip="批量解锁选中房间">${ICON_LOCK_OPEN}</button>
-        <button type="button" class="lg-ico-step" data-action="rm2-batch-op" data-id="${esc(project.id)}" data-op="batch_checkin" data-val="1" data-tip="批量确认实际入住">${ICON_CHECK_SM}</button>
-        <button type="button" class="lg-ico-step is-danger" data-action="rm2-batch-op" data-id="${esc(project.id)}" data-op="batch_delete" data-tip="批量删除选中的 ${selectedIds.length} 间房">${ICON_CLEAR}</button>
+        <button type="button" class="lg-ico-step" ${isSelectedDayClosed ? 'disabled' : ''} data-action="rm2-batch-op" data-id="${esc(project.id)}" data-op="batch_checkin" data-val="1" data-day="${esc(selectedDay)}" data-tip="${isSelectedDayClosed ? '已封账日期不可修改入住状态' : `批量确认 ${formatShortYmd(selectedDay)} 实际入住`}">${ICON_CHECK_SM}</button>
+        <button type="button" class="lg-ico-step is-danger" ${isSelectedDayClosed ? 'disabled' : ''} data-action="rm2-batch-op" data-id="${esc(project.id)}" data-op="batch_delete" data-tip="${isSelectedDayClosed ? '已封账日期不可删房' : `批量删除选中的 ${selectedIds.length} 间房`}">${ICON_CLEAR}</button>
         <button type="button" class="lg-ico-step" data-action="rm2-clear-sel" data-id="${esc(project.id)}" data-tip="取消选中">${ICON_CLOSE_SM}</button>
       </div>
     </div>
@@ -605,12 +644,12 @@ function renderRoomsV2(project, board, guestMap) {
         <span>${esc(selectedRoom.room_type)} · 核定 ${selectedRoom.capacity}人${Number(selectedRoom.extra_cap || 0) > 0 ? `（+${selectedRoom.extra_cap}）` : ''}</span>
       </div>
       <div class="rm2-sel-actions">
-        <button type="button" class="lg-ico-step" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="add_placeholder" data-rid="${esc(selectedRoom.room_id)}" data-tip="设为单住占位">${ICON_PH}</button>
-        <button type="button" class="lg-ico-step" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="extra_bed" data-rid="${esc(selectedRoom.room_id)}" data-tip="增加床位 (+1)">${ICON_BED_PLUS}</button>
-        ${Number(selectedRoom.extra_cap || 0) > 0 ? `<button type="button" class="lg-ico-step" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="reduce_bed" data-rid="${esc(selectedRoom.room_id)}" data-tip="减少床位 (-1)">${ICON_BED_MINUS}</button>` : ''}
-        <button type="button" class="lg-ico-step ${selectedRoom.checked_in ? 'is-ok' : ''}" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="toggle_checkin" data-rid="${esc(selectedRoom.room_id)}" data-tip="${selectedRoom.checked_in ? '取消入住确认' : '确认实际入住'}">${ICON_CHECK_SM}</button>
+        <button type="button" class="lg-ico-step" ${isSelectedDayClosed ? 'disabled' : ''} data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="add_placeholder" data-rid="${esc(selectedRoom.room_id)}" data-tip="设为单住占位">${ICON_PH}</button>
+        <button type="button" class="lg-ico-step" ${isSelectedDayClosed ? 'disabled' : ''} data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="extra_bed" data-rid="${esc(selectedRoom.room_id)}" data-tip="增加床位 (+1)">${ICON_BED_PLUS}</button>
+        ${Number(selectedRoom.extra_cap || 0) > 0 ? `<button type="button" class="lg-ico-step" ${isSelectedDayClosed ? 'disabled' : ''} data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="reduce_bed" data-rid="${esc(selectedRoom.room_id)}" data-tip="减少床位 (-1)">${ICON_BED_MINUS}</button>` : ''}
+        <button type="button" class="lg-ico-step ${(roomDayMeta[selectedRoom.room_id]?.activeStays?.length > 0 && roomDayMeta[selectedRoom.room_id].activeStays.every((s) => (s.checked_in_days || []).includes(selectedDay))) ? 'is-ok' : ''}" ${isSelectedDayClosed ? 'disabled' : ''} data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="toggle_checkin" data-rid="${esc(selectedRoom.room_id)}" data-day="${esc(selectedDay)}" data-tip="${isSelectedDayClosed ? '已封账日期不可修改入住状态' : `切换本房 ${formatShortYmd(selectedDay)} 全员入住确认`}">${ICON_CHECK_SM}</button>
         <button type="button" class="lg-ico-step ${selectedRoom.locked ? 'is-active' : ''}" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="toggle_lock" data-rid="${esc(selectedRoom.room_id)}" data-tip="${selectedRoom.locked ? '解锁房间' : '锁定房间（粗排跳过）'}">${selectedRoom.locked ? ICON_LOCK_CLOSED : ICON_LOCK_OPEN}</button>
-        <button type="button" class="lg-ico-step is-danger" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="delete_room" data-rid="${esc(selectedRoom.room_id)}" data-tip="删除此房间">${ICON_CLEAR}</button>
+        <button type="button" class="lg-ico-step is-danger" ${isSelectedDayClosed ? 'disabled' : ''} data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="delete_room" data-rid="${esc(selectedRoom.room_id)}" data-tip="删除此房间">${ICON_CLEAR}</button>
         <button type="button" class="lg-ico-step" data-action="rm2-clear-sel" data-id="${esc(project.id)}" data-tip="取消选中">${ICON_CLOSE_SM}</button>
       </div>
     </div>
@@ -1109,7 +1148,7 @@ function renderRoomsV2(project, board, guestMap) {
                           ${placeholders.map((sl, idx) => `
                             <div class="rm2-slot-ph">
                               <span class="rm2-slot-txt">${esc(sl.label || '单住占位')}</span>
-                              ${!isSelectedDayClosed ? `<button type="button" class="rm2-slot-x" data-action="rm2-rm-slot" data-id="${esc(project.id)}" data-rid="${esc(rm.room_id)}" data-idx="${idx}" title="移除占位">×</button>` : ''}
+                              ${!isSelectedDayClosed ? `<button type="button" class="rm2-slot-x" data-action="rm2-rm-slot" data-id="${esc(project.id)}" data-rid="${esc(rm.room_id)}" data-pidx="${idx}" title="移除占位">×</button>` : ''}
                             </div>
                           `).join('')}
                           ${Array.from({ length: emptySlots }).map(() => `<div class="rm2-slot-empty" data-rm2-empty-slot="${esc(rm.room_id)}" data-task-id="${esc(project.id)}">空床</div>`).join('')}

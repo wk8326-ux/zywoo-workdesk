@@ -8038,3 +8038,62 @@ html.theme-animating * {
   background: rgba(16, 185, 129, 0.12);
   border-color: rgba(16, 185, 129, 0.42);
 }
+
+/* v1.1.23 Clear 4-Option Popover Menu */
+.rm2-clear-wrap { position: relative; display: inline-flex; }
+.rm2-clear-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: 224px;
+  padding: 6px;
+  border-radius: 8px;
+  background: var(--bg-panel, #181a20);
+  border: 1px solid var(--border-subtle, rgba(255,255,255,0.12));
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.rm2-clear-menu-head {
+  font-size: 10.5px;
+  color: var(--text-3, #8b90a0);
+  padding: 4px 8px 6px;
+  border-bottom: 1px solid rgba(255,255,255,0.06);
+  margin-bottom: 2px;
+}
+.rm2-clear-opt {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 6px 8px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--text-1, #e8eaf0);
+  font-size: 12px;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.rm2-clear-opt small {
+  font-size: 10.5px;
+  color: var(--text-3, #8b90a0);
+}
+.rm2-clear-opt:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.06);
+}
+.rm2-clear-opt:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+.rm2-clear-opt.is-danger {
+  color: #fca5a5;
+}
+.rm2-clear-opt.is-danger:hover:not(:disabled),
+.rm2-clear-opt.is-danger.is-armed {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.36);
+}

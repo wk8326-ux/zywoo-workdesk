@@ -1103,5 +1103,104 @@ class LogisticsEngineTests(unittest.TestCase):
             store.room_action(tid, "clear_unlocked", {"hotel_id": "h1", "day": "2026-12-08"})
 
 
+
+    def test_v1123_midstay_swap_move_timeline_rough_assign_and_guards(self) -> None:
+        tid = "t_v1123_closed_loop"
+        store = self.storage.logistics
+        store.upsert_items(
+            tid,
+            "guests",
+            [
+                {"guest_id": "g1", "name": "张男", "dept": "一部", "gender": "男", "is_staff": 0},
+                {"guest_id": "g2", "name": "王男", "dept": "一部", "gender": "男", "is_staff": 0},
+                {"guest_id": "g3", "name": "李女", "dept": "二部", "gender": "女", "is_staff": 0},
+                {"guest_id": "g4", "name": "赵女", "dept": "二部", "gender": "女", "is_staff": 0},
+            ],
+        )
+        store.upsert_items(
+            tid,
+            "trips",
+            [
+                {"trip_id": "t1a", "guest_id": "g1", "direction": "arrival", "trip_date": "2026-12-21"},
+                {"trip_id": "t1d", "guest_id": "g1", "direction": "departure", "trip_date": "2026-12-24"},
+                {"trip_id": "t2a", "guest_id": "g2", "direction": "arrival", "trip_date": "2026-12-21"},
+                {"trip_id": "t2d", "guest_id": "g2", "direction": "departure", "trip_date": "2026-12-26"},
+                {"trip_id": "t3a", "guest_id": "g3", "direction": "arrival", "trip_date": "2026-12-24"},
+                {"trip_id": "t3d", "guest_id": "g3", "direction": "departure", "trip_date": "2026-12-26"},
+                {"trip_id": "t4a", "guest_id": "g4", "direction": "arrival", "trip_date": "2026-12-24"},
+                {"trip_id": "t4d", "guest_id": "g4", "direction": "departure", "trip_date": "2026-12-26"},
+            ],
+        )
+        store.save_hotels_config(
+            tid,
+            [
+                {
+                    "id": "h1",
+                    "name": "测试酒店1",
+                    "nights": 5,
+                    "roomTypes": [{"id": "rt1", "name": "标间", "cap": 2, "count": 2, "unit_price": 500, "order": 1}],
+                }
+            ],
+            sync_rooms=True,
+        )
+        rms = store.get_board(tid)["rooms"]
+        r1, r2 = rms[0]["room_id"], rms[1]["room_id"]
+
+        # 1. WYSIWYG rough_assign for 12/21 only -> only places g1, g2 (not g3, g4 who arrive 12/24)
+        ra1 = store.room_action(tid, "rough_assign", {"hotel_id": "h1", "day": "2026-12-21", "guest_ids": ["g1", "g2"]})
+        self.assertEqual(ra1["placed"], 2)
+        b1 = store.get_board(tid)
+        self.assertEqual({s["guest_id"] for s in b1["room_stays"]}, {"g1", "g2"})
+
+        # 2. Cross-room move from selected day 12/22: move g2 to r2 -> 12/21 stays in r1, 12/22-12/26 moves to r2
+        mv = store.room_action(tid, "place_guest_stay", {"guest_id": "g2", "room_id": r2, "from_day": "2026-12-22"})
+        self.assertTrue(mv["moved_from_other"])
+        b2 = store.get_board(tid)
+        g2_stays = sorted([s for s in b2["room_stays"] if s["guest_id"] == "g2"], key=lambda x: x["check_in"])
+        self.assertEqual([(s["room_id"], s["check_in"], s["check_out"]) for s in g2_stays], [(r1, "2026-12-21", "2026-12-22"), (r2, "2026-12-22", "2026-12-26")])
+        self.assertEqual(len(b2["stay_conflicts"]), 0)
+
+        # 3. Mid-stay swap between g1 (r1) and g2 (r2) from 2026-12-23 onward -> history untouched, 12/23+ swapped
+        sw = store.room_action(tid, "swap_guests", {"source_guest_id": "g1", "target_guest_id": "g2", "target_room_id": r2, "day": "2026-12-23"})
+        self.assertEqual(sw["mode"], "room_to_room")
+        b3 = store.get_board(tid)
+        g1_stays = sorted([s for s in b3["room_stays"] if s["guest_id"] == "g1"], key=lambda x: x["check_in"])
+        self.assertEqual([(s["room_id"], s["check_in"], s["check_out"]) for s in g1_stays], [(r1, "2026-12-21", "2026-12-23"), (r2, "2026-12-23", "2026-12-24")])
+        self.assertEqual(len(b3["stay_conflicts"]), 0)
+
+        # 4. Rough assign 12/24 female guests g3 & g4 -> can safely reuse r1 (now free on 12/24-12/26) with ZERO mixed_gender false positives!
+        ra2 = store.room_action(tid, "rough_assign", {"hotel_id": "h1", "day": "2026-12-24", "guest_ids": ["g3", "g4"]})
+        self.assertEqual(ra2["placed"], 2)
+        b4 = store.get_board(tid)
+        self.assertEqual(len(b4["stay_conflicts"]), 0)
+        room_alerts = [c for c in b4["conflicts"] if c["module"] == "rooms" and ("超员" in c["desc"] or "异性" in c["desc"])]
+        self.assertEqual(len(room_alerts), 0)
+
+        # 5. Per-day batch_checkin & placeholder_index removal without deleting guest
+        store.room_action(tid, "batch_checkin", {"room_ids": [r1], "checked_in": True, "day": "2026-12-21"})
+        b5 = store.get_board(tid)
+        r1_d1 = [s for s in b5["room_stays"] if s["room_id"] == r1 and s["check_in"] <= "2026-12-21" < s["check_out"]]
+        self.assertTrue(all("2026-12-21" in s["checked_in_days"] for s in r1_d1))
+
+        # Add extra bed + placeholder on r2, then remove placeholder by placeholder_index=0 -> guest stays intact
+        store.room_action(tid, "extra_bed", {"room_id": r2})
+        store.room_action(tid, "add_placeholder", {"room_id": r2, "label": "单住占位"})
+        store.room_action(tid, "remove_slot", {"room_id": r2, "placeholder_index": 0})
+        b6 = store.get_board(tid)
+        r2_obj = next(r for r in b6["rooms"] if r["room_id"] == r2)
+        self.assertFalse(any(sl["type"] == "placeholder" for sl in r2_obj["slots"]))
+        self.assertTrue(any(sl["type"] == "guest" for sl in r2_obj["slots"]))
+
+        # 6. Seal 2026-12-21 -> deleting r1 must be blocked; defer_next_day on 2026-12-22 must preserve sealed 12-21 night!
+        store.room_action(tid, "close_day", {"day": "2026-12-21", "force": True})
+        with self.assertRaises(ValueError):
+            store.room_action(tid, "delete_room", {"room_id": r1})
+        g1_r1_stay = next(s for s in store.get_board(tid)["room_stays"] if s["guest_id"] == "g1" and s["room_id"] == r1)
+        store.room_action(tid, "close_day", {"day": "2026-12-22", "resolutions": {g1_r1_stay["stay_id"]: "release"}, "force": True})
+        g1_after_rel = [s for s in store.get_board(tid)["room_stays"] if s["guest_id"] == "g1" and s["room_id"] == r1]
+        self.assertEqual(len(g1_after_rel), 1)
+        self.assertEqual((g1_after_rel[0]["check_in"], g1_after_rel[0]["check_out"]), ("2026-12-21", "2026-12-22"))
+
+
 if __name__ == "__main__":
     unittest.main()

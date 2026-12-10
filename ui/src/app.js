@@ -2227,6 +2227,83 @@ document.addEventListener('click', async (ev) => {
       break;
     }
 
+    case 'rm2-toggle-clear-menu': {
+      state.roomClearMenuOpen = !state.roomClearMenuOpen;
+      if (!state.roomClearMenuOpen) state.roomClearConfirmAll = false;
+      render();
+      break;
+    }
+
+    case 'rm2-clear-exec': {
+      const tid = target.getAttribute('data-id');
+      const scope = target.getAttribute('data-scope') || 'day_hotel';
+      const hid = target.getAttribute('data-hid') || '';
+      const day = target.getAttribute('data-day') || '';
+      if (!tid) return;
+      if (scope === 'all_all' && !state.roomClearConfirmAll) {
+        state.roomClearConfirmAll = true;
+        render();
+        return;
+      }
+      state.roomClearMenuOpen = false;
+      state.roomClearConfirmAll = false;
+      const payload = {};
+      if (scope === 'day_hotel') { payload.hotel_id = hid; payload.day = day; }
+      else if (scope === 'day_all') { payload.day = day; }
+      else if (scope === 'all_hotel') { payload.hotel_id = hid; }
+      try {
+        const res = await callAppTool('app_logistics_room_action', {
+          task_id: tid,
+          action: 'clear_unlocked',
+          payload,
+        });
+        const sc = res?.structuredContent;
+        if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
+        const cnt = sc?.action_result?.cleared || 0;
+        const lblMap = {
+          day_hotel: `已清空当前酒店 ${day ? day.slice(5) : ''} 当日 ${cnt} 间未锁房`,
+          day_all: `已清空全部酒店 ${day ? day.slice(5) : ''} 当日 ${cnt} 间未锁房`,
+          all_hotel: `已清空当前酒店全期未封账 ${cnt} 间未锁房`,
+          all_all: `已清空全部酒店全期未封账 ${cnt} 间未锁房`,
+        };
+        showToast(`${lblMap[scope] || `已清空 ${cnt} 间未锁房`}（锁定房与已封账日已保留）`, 'check');
+        render();
+      } catch (err) {
+        showToast(err?.message || '清空失败', 'alert');
+        render();
+      }
+      break;
+    }
+
+    case 'rm2-hotel-lock-all': {
+      const tid = target.getAttribute('data-id');
+      const hid = target.getAttribute('data-hid') || '';
+      const lockNext = target.getAttribute('data-val') === '1';
+      const board = state.logisticsBoards?.[tid];
+      if (!tid || !hid || !board) return;
+      const hotels = getEffectiveHotels(board);
+      const hObj = hotels.find((h) => h.id === hid);
+      const rids = (board.rooms || [])
+        .filter((r) => (r.hotel_id ? r.hotel_id === hid : (hObj && (r.hotel_name || '主酒店') === hObj.name)))
+        .map((r) => r.room_id);
+      if (!rids.length) return;
+      try {
+        const res = await callAppTool('app_logistics_room_action', {
+          task_id: tid,
+          action: 'batch_set_lock',
+          payload: { room_ids: rids, locked: lockNext },
+        });
+        const sc = res?.structuredContent;
+        if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
+        const hName = hObj?.name || '当前酒店';
+        showToast(lockNext ? `已一键锁定「${hName}」全部 ${rids.length} 间房` : `已一键解锁「${hName}」全部 ${rids.length} 间房`, 'check');
+        render();
+      } catch (err) {
+        showToast(err?.message || '酒店批量加锁失败', 'alert');
+      }
+      break;
+    }
+
     case 'rm2-batch-op': {
       const tid = target.getAttribute('data-id');
       const op = target.getAttribute('data-op');
@@ -2235,7 +2312,11 @@ document.addEventListener('click', async (ev) => {
       if (!tid || !op || !rids.length) return;
       const payload = { room_ids: rids };
       if (op === 'batch_set_lock') payload.locked = val === '1';
-      if (op === 'batch_checkin') payload.checked_in = val === '1';
+      if (op === 'batch_checkin') {
+        payload.checked_in = val === '1';
+        const dAttr = target.getAttribute('data-day') || state.roomSelectedDayByTask?.[tid] || '';
+        if (dAttr) payload.day = dAttr;
+      }
       try {
         const res = await callAppTool('app_logistics_room_action', { task_id: tid, action: op, payload });
         const sc = res?.structuredContent;
@@ -2304,14 +2385,18 @@ document.addEventListener('click', async (ev) => {
       const gid = target.getAttribute('data-gid');
       if (!tid || !rid || !gid) return;
       state.roomPickerModal = null;
+      const pBoard = state.logisticsBoards?.[tid];
+      const pTl = Array.isArray(pBoard?.timeline_days) ? pBoard.timeline_days : [];
+      const pClosed = new Set(Array.isArray(pBoard?.closed_days) ? pBoard.closed_days : []);
+      const pSelDay = state.roomSelectedDayByTask?.[tid] || pTl.find((d) => !pClosed.has(d)) || pTl[0] || '';
       try {
         const res = await callAppTool('app_logistics_room_action', {
           task_id: tid,
-          action: 'place_guest',
-          payload: { room_id: rid, guest_id: gid },
+          action: 'place_guest_stay',
+          payload: { room_id: rid, guest_id: gid, from_day: pSelDay, check_cap: true },
         });
         if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
-        showToast('已调入房间（若原在其他房间已自动空出）', 'check');
+        showToast(pSelDay ? `已自 ${pSelDay.slice(5)} 起调入本房（此前历史不动）` : '已调入房间', 'check');
         render();
       } catch (err) {
         showToast(err?.message || '调入失败', 'alert');
@@ -2323,6 +2408,7 @@ document.addEventListener('click', async (ev) => {
     case 'rm2-rm-slot': {
       const tid = target.getAttribute('data-id');
       const rid = target.getAttribute('data-rid');
+      const pidxAttr = target.getAttribute('data-pidx');
       const idx = Number(target.getAttribute('data-idx'));
       if (!tid || !rid) return;
       const slotRow = target.closest('.rm2-slot-guest, .rm2-slot-ph');
@@ -2331,7 +2417,7 @@ document.addEventListener('click', async (ev) => {
         const res = await callAppTool('app_logistics_room_action', {
           task_id: tid,
           action: 'remove_slot',
-          payload: { room_id: rid, slot_index: idx },
+          payload: pidxAttr !== null ? { room_id: rid, placeholder_index: Number(pidxAttr) } : { room_id: rid, slot_index: idx },
         });
         if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
         render();
@@ -2346,11 +2432,16 @@ document.addEventListener('click', async (ev) => {
       const op = target.getAttribute('data-op');
       const rid = target.getAttribute('data-rid');
       if (!tid || !op || !rid) return;
+      const opPayload = { room_id: rid };
+      if (op === 'toggle_checkin') {
+        const dAttr = target.getAttribute('data-day') || state.roomSelectedDayByTask?.[tid] || '';
+        if (dAttr) opPayload.day = dAttr;
+      }
       try {
         const res = await callAppTool('app_logistics_room_action', {
           task_id: tid,
           action: op,
-          payload: { room_id: rid },
+          payload: opPayload,
         });
         if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
         if (op === 'delete_room') state.roomSelectedByTask[tid] = '';
@@ -2437,42 +2528,59 @@ document.addEventListener('click', async (ev) => {
       const sexFilter = state.roomSexFilterByTask?.[tid] || '';
       const deptFilter = state.roomDeptFilterByTask?.[tid] || '';
       const roleFilter = state.roomRoleFilterByTask?.[tid] || '';
-      const hasFilter = Boolean(searchQ || sexFilter || deptFilter || roleFilter);
-      const assigned = new Set();
-      for (const rm of (board.rooms || [])) {
-        for (const sl of (rm.slots || [])) if (sl.type === 'guest') assigned.add(sl.guest_id);
+      const poolScope = state.roomPoolScopeByTask?.[tid] || 'day';
+      const tlDays = Array.isArray(board.timeline_days) && board.timeline_days.length ? board.timeline_days : [];
+      const closedSet = new Set(Array.isArray(board.closed_days) ? board.closed_days : []);
+      const defaultDay = tlDays.find((d) => !closedSet.has(d)) || tlDays[0] || '';
+      const selDay = state.roomSelectedDayByTask?.[tid] && tlDays.includes(state.roomSelectedDayByTask[tid])
+        ? state.roomSelectedDayByTask[tid]
+        : defaultDay;
+      if (poolScope === 'day' && selDay && closedSet.has(selDay)) {
+        showToast(`${selDay.slice(5)} 已封账锁定，不可粗排`, 'alert');
+        return;
       }
-      let guestIds = [];
-      if (hasFilter) {
-        guestIds = (board.guests || [])
-          .filter((g) => g.attendance_status !== 'cancelled' && !assigned.has(g.guest_id))
-          .filter((g) => {
-            if (sexFilter && g.gender !== sexFilter) return false;
-            if (deptFilter && (g.dept || '') !== deptFilter) return false;
-            if (roleFilter === 'staff' && Number(g.is_staff || 0) !== 1) return false;
-            if (roleFilter === 'client' && Number(g.is_staff || 0) === 1) return false;
-            if (searchQ) {
-              const tail = String(g.id_card || '').trim().slice(-4);
-              const hay = `${g.name}${tail} ${g.dept || ''}`.toLowerCase();
-              if (!hay.includes(searchQ)) return false;
-            }
-            return true;
+      const stays = Array.isArray(board.room_stays) ? board.room_stays : [];
+      const tripWindows = board.guest_trip_windows || {};
+      const staysByGuest = {};
+      for (const st of stays) (staysByGuest[st.guest_id] ||= []).push(st);
+      const activeGuests = (board.guests || []).filter((g) => g.attendance_status !== 'cancelled');
+      const poolBase = poolScope === 'day'
+        ? activeGuests.filter((g) => {
+            const w = tripWindows[g.guest_id];
+            const needsDay = !w || !selDay || (w.check_in <= selDay && selDay < w.check_out);
+            if (!needsDay) return false;
+            const gStays = staysByGuest[g.guest_id] || [];
+            return !gStays.some((st) => st.check_in <= selDay && selDay < st.check_out);
           })
-          .map((g) => g.guest_id);
-        if (guestIds.length === 0) {
-          showToast('当前筛选范围内暂无待分房人员', 'alert');
-          return;
-        }
+        : activeGuests.filter((g) => !(staysByGuest[g.guest_id] && staysByGuest[g.guest_id].length > 0));
+      const guestIds = poolBase
+        .filter((g) => {
+          if (sexFilter && g.gender !== sexFilter) return false;
+          if (deptFilter && (g.dept || '') !== deptFilter) return false;
+          if (roleFilter === 'staff' && Number(g.is_staff || 0) !== 1) return false;
+          if (roleFilter === 'client' && Number(g.is_staff || 0) === 1) return false;
+          if (searchQ) {
+            const tail = String(g.id_card || '').trim().slice(-4);
+            const hay = `${g.name}${tail} ${g.dept || ''}`.toLowerCase();
+            if (!hay.includes(searchQ)) return false;
+          }
+          return true;
+        })
+        .map((g) => g.guest_id);
+      if (guestIds.length === 0) {
+        showToast('当前左侧待分列表中暂无可排人员', 'alert');
+        return;
       }
       try {
         const res = await callAppTool('app_logistics_room_action', {
           task_id: tid,
           action: 'rough_assign',
-          payload: { hotel_id: hid, ...(hasFilter ? { guest_ids: guestIds } : {}) },
+          payload: { hotel_id: hid, guest_ids: guestIds, ...(poolScope === 'day' && selDay ? { day: selDay } : {}) },
         });
         const sc = res?.structuredContent;
         if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
-        showToast(`已按「男女分开 · 部门/身份优先」粗排 ${sc?.action_result?.placed || 0} 人入当前酒店`, 'check');
+        const placedCnt = sc?.action_result?.placed || 0;
+        showToast(placedCnt > 0 ? `已按「男女分开 · 部门/身份优先」粗排 ${placedCnt} 人入当前酒店` : '当前酒店已无可用空床（已锁定房已跳过）', placedCnt > 0 ? 'check' : 'alert');
         render();
       } catch (err) {
         showToast(err?.message || '自动粗排失败', 'alert');
@@ -4010,6 +4118,14 @@ window.addEventListener('focus', () => {
       const tid = emptySlot.getAttribute('data-task-id');
       const rid = emptySlot.getAttribute('data-rm2-empty-slot');
       if (tid && rid) {
+        const b = state.logisticsBoards?.[tid];
+        const tl = Array.isArray(b?.timeline_days) ? b.timeline_days : [];
+        const cSet = new Set(Array.isArray(b?.closed_days) ? b.closed_days : []);
+        const dSel = state.roomSelectedDayByTask?.[tid] || tl.find((d) => !cSet.has(d)) || tl[0] || '';
+        if (dSel && cSet.has(dSel)) {
+          showToast(`${dSel.slice(5)} 已封账锁定，不可调入人员`, 'alert');
+          return;
+        }
         state.roomPickerModal = { taskId: tid, roomId: rid, query: '' };
         render();
         const inp = document.getElementById('rm2PickerInput');
@@ -4024,12 +4140,20 @@ window.addEventListener('focus', () => {
       const selIds = Array.isArray(state.roomSelectedIdsByTask[tid]) ? state.roomSelectedIdsByTask[tid] : [];
       const targetRid = selIds.length === 1 ? selIds[0] : (state.roomSelectedByTask[tid] || '');
       if (tid && gid && targetRid) {
+        const b = state.logisticsBoards?.[tid];
+        const tl = Array.isArray(b?.timeline_days) ? b.timeline_days : [];
+        const cSet = new Set(Array.isArray(b?.closed_days) ? b.closed_days : []);
+        const dSel = state.roomSelectedDayByTask?.[tid] || tl.find((d) => !cSet.has(d)) || tl[0] || '';
+        if (dSel && cSet.has(dSel)) {
+          showToast(`${dSel.slice(5)} 已封账锁定，不可排入`, 'alert');
+          return;
+        }
         poolChip.classList.add('is-dragging');
         try {
           const res = await callAppTool('app_logistics_room_action', {
             task_id: tid,
-            action: 'place_guest',
-            payload: { room_id: targetRid, guest_id: gid },
+            action: 'place_guest_stay',
+            payload: { room_id: targetRid, guest_id: gid, from_day: dSel, check_cap: true },
           });
           if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
           render();
@@ -4044,6 +4168,11 @@ window.addEventListener('focus', () => {
   document.addEventListener('click', (e) => {
     const t = e.target;
     if (!t || !t.closest) return;
+    if (state.roomClearMenuOpen && !t.closest('.rm2-clear-wrap')) {
+      state.roomClearMenuOpen = false;
+      state.roomClearConfirmAll = false;
+      render();
+    }
     if (t.hasAttribute && t.hasAttribute('data-rm2-backdrop-close')) {
       const kind = t.getAttribute('data-rm2-backdrop-close');
       if (kind === 'hotel') state.hotelConfigModal = null;
@@ -4132,11 +4261,25 @@ window.addEventListener('focus', () => {
             const guests = Array.isArray(board.guests) ? board.guests : [];
             const rooms = Array.isArray(board.rooms) ? board.rooms : [];
             const hotels = getEffectiveHotels(board);
+            const stays = Array.isArray(board.room_stays) ? board.room_stays : [];
+            const tlDays = Array.isArray(board.timeline_days) ? board.timeline_days : [];
+            const curDay = state.roomSelectedDayByTask?.[tid] || tlDays[0] || '';
+            const roomById = {};
+            for (const rm of rooms) roomById[rm.room_id] = rm;
             const locMap = {};
-            for (const rm of rooms) {
+            for (const st of stays) {
+              const rm = roomById[st.room_id];
+              if (!rm) continue;
               const rmHid = rm.hotel_id || (hotels.find((h) => h.name === (rm.hotel_name || '主酒店'))?.id || '');
-              for (const sl of (rm.slots || [])) {
-                if (sl.type === 'guest') locMap[sl.guest_id] = { roomId: rm.room_id, hotelId: rmHid };
+              const coversCur = Boolean(curDay && st.check_in <= curDay && curDay < st.check_out);
+              if (!locMap[st.guest_id] || coversCur) {
+                locMap[st.guest_id] = {
+                  roomId: rm.room_id,
+                  hotelId: rmHid,
+                  rtKey: rm.room_type_id || rm.room_type || '',
+                  checkIn: st.check_in || '',
+                  coversCur,
+                };
               }
             }
             const activeG = guests.filter((g) => g.attendance_status !== 'cancelled');
@@ -4151,6 +4294,12 @@ window.addEventListener('focus', () => {
                 const loc = locMap[seatedHit.guest_id];
                 if (loc.hotelId && state.roomActiveHotelByTask[tid] !== loc.hotelId) {
                   state.roomActiveHotelByTask[tid] = loc.hotelId;
+                }
+                if (!loc.coversCur && loc.checkIn) {
+                  state.roomSelectedDayByTask[tid] = loc.checkIn;
+                }
+                if (loc.rtKey && state.roomCollapsedTypesByTask?.[tid]?.[loc.rtKey]) {
+                  state.roomCollapsedTypesByTask[tid][loc.rtKey] = false;
                 }
                 autoLocateRid = loc.roomId;
               }
@@ -4443,6 +4592,11 @@ window.addEventListener('focus', () => {
     rm2DragGuest = null;
     clearRm2DragVisuals();
 
+    const dropBoard = state.logisticsBoards?.[taskId];
+    const dropTl = Array.isArray(dropBoard?.timeline_days) ? dropBoard.timeline_days : [];
+    const dropClosed = new Set(Array.isArray(dropBoard?.closed_days) ? dropBoard.closed_days : []);
+    const dropSelDay = state.roomSelectedDayByTask?.[taskId] || dropTl.find((d) => !dropClosed.has(d)) || dropTl[0] || '';
+
     if (targetSlot && taskId && guestId) {
       const tgtGid = targetSlot.getAttribute('data-rm2-drop-guest');
       const tgtRid = targetSlot.getAttribute('data-rm2-drop-room');
@@ -4452,11 +4606,12 @@ window.addEventListener('focus', () => {
           const res = await callAppTool('app_logistics_room_action', {
             task_id: taskId,
             action: 'swap_guests',
-            payload: { source_guest_id: guestId, target_guest_id: tgtGid, target_room_id: tgtRid },
+            payload: { source_guest_id: guestId, target_guest_id: tgtGid, target_room_id: tgtRid, day: dropSelDay },
           });
           const sc = res?.structuredContent;
           if (sc?.logistics_board) state.logisticsBoards[taskId] = sc.logistics_board;
-          showToast(sc?.action_result?.mode === 'room_to_room' ? '已自动互换两人房间' : '已替换入房（原住人员退回待分房）', 'check');
+          const dLbl = dropSelDay ? `自 ${dropSelDay.slice(5)} 起` : '';
+          showToast(sc?.action_result?.mode === 'room_to_room' ? `已${dLbl}互换两人房间（此前历史不动）` : `已${dLbl}替换入房（原住人员自当日起退回待分）`, 'check');
           render();
         } catch (err) {
           showToast(err?.message || '互换房间失败', 'alert');
@@ -4472,9 +4627,12 @@ window.addEventListener('focus', () => {
         const res = await callAppTool('app_logistics_room_action', {
           task_id: taskId,
           action: 'place_guest_stay',
-          payload: { room_id: rid, guest_id: guestId },
+          payload: { room_id: rid, guest_id: guestId, from_day: dropSelDay },
         });
         if (res?.structuredContent?.logistics_board) state.logisticsBoards[taskId] = res.structuredContent.logistics_board;
+        if (res?.structuredContent?.action_result?.moved_from_other && dropSelDay) {
+          showToast(`已自 ${dropSelDay.slice(5)} 起换房（此前历史不动）`, 'check');
+        }
         render();
       } catch (err) {
         showToast(err?.message || '分房失败', 'alert');
