@@ -2553,16 +2553,20 @@ document.addEventListener('click', async (ev) => {
       const trid = target.getAttribute('data-trid');
       const rid = target.getAttribute('data-rid');
       const cday = target.getAttribute('data-cday');
+      const rawGids = target.getAttribute('data-gids') || '';
+      const guestIds = rawGids ? rawGids.split(',').map((x) => x.trim()).filter(Boolean) : [];
+      const noteEl = mode === 'approve_mixed_gender' ? document.getElementById('rm2-mixed-approve-note') : null;
+      const note = noteEl ? String(noteEl.value || '').trim() : '';
       if (!tid || !mode) return;
       try {
         const res = await callAppTool('app_logistics_room_action', {
           task_id: tid,
           action: 'resolve_stay_conflict',
-          payload: { mode, stay_id: sid, target_room_id: trid, room_id: rid, conflict_day: cday },
+          payload: { mode, stay_id: sid, target_room_id: trid, room_id: rid, conflict_day: cday, guest_ids: guestIds, note },
         });
         if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
         state.roomConflictModal = null;
-        showToast('冲突已解决，视图已同步更新', 'check');
+        showToast(mode === 'approve_mixed_gender' ? '已确认合规同住并留存记录' : '冲突已解决，视图已同步更新', 'check');
         render();
       } catch (err) {
         showToast(err?.message || '解决冲突失败', 'alert');
@@ -2995,8 +2999,13 @@ document.addEventListener('click', async (ev) => {
         });
         const sc = res?.structuredContent;
         if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
-        state.roomPoolScopeByTask[tid] = 'hotel';
-        showToast(`已将 ${visibleIds.length} 人归入当前酒店池`, 'check');
+        state.roomPoolScopeByTask[tid] = 'unassigned';
+        const hCf = (sc?.logistics_board?.hotel_cap_conflicts || []).find((c) => c.hotel_id === hid);
+        if (hCf) {
+          showToast(`已归入 ${visibleIds.length} 人（提示：${hCf.hotel_name}当前超床缺 ${hCf.shortage} 床，请加订房间）`, 'alert');
+        } else {
+          showToast(`已将 ${visibleIds.length} 人归入当前酒店，可继续分配剩余未分店人员`, 'check');
+        }
         render();
       } catch (err) {
         showToast(err?.message || '归入酒店失败', 'alert');

@@ -279,6 +279,9 @@ function renderRoomsV2(project, board, guestMap) {
     : [new Date().toISOString().slice(0, 10)];
   const tripWindows = board.guest_trip_windows || {};
   const stayConflicts = Array.isArray(board.stay_conflicts) ? board.stay_conflicts : [];
+  const mixedApprovals = (board.mixed_gender_approvals && typeof board.mixed_gender_approvals === 'object') ? board.mixed_gender_approvals : {};
+  const hotelCapConflicts = Array.isArray(board.hotel_cap_conflicts) ? board.hotel_cap_conflicts : [];
+  const hotelCapCfById = Object.fromEntries(hotelCapConflicts.map((c) => [c.hotel_id, c]));
   const hotelNightStats = board.hotel_night_stats || {};
 
   const dupSet = getDuplicateNameSet(guests);
@@ -486,9 +489,10 @@ function renderRoomsV2(project, board, guestMap) {
             const hDayGuests = hRms.reduce((s, r) => s + (staysByRoom[r.room_id] || []).filter((st) => st.check_in <= selectedDay && selectedDay < st.check_out).length, 0);
             const hDayUsedRms = hRms.filter((r) => (staysByRoom[r.room_id] || []).some((st) => st.check_in <= selectedDay && selectedDay < st.check_out)).length;
             const nStat = hotelNightStats[h.id] || hotelNightStats[h.name] || { total_room_nights: 0 };
+            const hCf = hotelCapCfById[h.id] || null;
             return `
-              <button type="button" class="rm2-hotel-tab rm2-hotel-card ${h.id === activeHotelId ? 'is-active' : ''}" draggable="true" data-rm2-drag-hotel="${esc(h.id)}" data-task-id="${esc(project.id)}" data-action="rm2-select-hotel" data-id="${esc(project.id)}" data-hid="${esc(h.id)}" title="${esc(h.name)}（可拖拽调整顺序 · 全期 ${nStat.total_room_nights || 0} 间夜${(h.active_from || h.active_to) ? ` · 周期 ${formatShortYmd(h.active_from || timelineDays[0])}–${formatShortYmd(h.active_to || timelineDays[timelineDays.length - 1])}` : ''}）">
-                <span class="rm2-hotel-name">${esc(h.name)}</span>
+              <button type="button" class="rm2-hotel-tab rm2-hotel-card ${h.id === activeHotelId ? 'is-active' : ''} ${hCf ? 'has-cap-conflict' : ''}" draggable="true" data-rm2-drag-hotel="${esc(h.id)}" data-task-id="${esc(project.id)}" data-action="rm2-select-hotel" data-id="${esc(project.id)}" data-hid="${esc(h.id)}" title="${esc(h.name)}（可拖拽调整顺序 · 全期 ${nStat.total_room_nights || 0} 间夜${(h.active_from || h.active_to) ? ` · 周期 ${formatShortYmd(h.active_from || timelineDays[0])}–${formatShortYmd(h.active_to || timelineDays[timelineDays.length - 1])}` : ''}${hCf ? ` · ${hCf.desc}` : ''}）">
+                <span class="rm2-hotel-name">${esc(h.name)}${hCf ? `<span class="rm2-hotel-overcap-badge tabular">缺${hCf.shortage}床</span>` : ''}</span>
                 <span class="rm2-hotel-stat"><span>入住</span><strong class="tabular">${hDayGuests}/${hCap}</strong></span>
                 <span class="rm2-hotel-stat"><span>房间</span><strong class="tabular">${hDayUsedRms}/${hRms.length}</strong></span>
               </button>
@@ -1109,6 +1113,16 @@ function renderRoomsV2(project, board, guestMap) {
               </div>
             </div>
             <div class="rm2-solve-list">
+              ${cf.kind === 'mixed_gender' ? `
+                <div class="rm2-solve-note-box">
+                  <label class="meta-caption" for="rm2-mixed-approve-note">同住确认说明（留档便于后续核查；分开后将自动清除）</label>
+                  <input type="text" id="rm2-mixed-approve-note" class="rm2-input" value="夫妻/家属同住已确认" placeholder="如：夫妻同住 / 家属同行" />
+                  <button type="button" class="rm2-solve-btn is-confirm-ok" data-action="rm2-resolve-conflict" data-id="${esc(project.id)}" data-mode="approve_mixed_gender" data-rid="${esc(cf.room_id)}" data-cday="${esc(cf.day)}" data-gids="${esc((cf.guest_ids || []).join(','))}">
+                    <span><strong>确认合规同住（夫妻/家属）并留档</strong><small>消除本房混住告警并记录说明；若后续分房，该记录自动清空</small></span>
+                    <span class="rm2-solve-tag">确认留档</span>
+                  </button>
+                </div>
+              ` : ''}
               ${freeRm && targetStay ? `
                 <button type="button" class="rm2-solve-btn" data-action="rm2-resolve-conflict" data-id="${esc(project.id)}" data-mode="move_whole" data-sid="${esc(targetStay.stay_id)}" data-trid="${esc(freeRm.room_id)}">
                   <span><strong>方案 1：将 ${esc((guestMap[targetStay.guest_id] || {}).name || '')} 整体改排至空房 ${esc(freeRm.room_no || freeRm.room_id)}</strong><small>全程连住不换房（推荐）</small></span>
@@ -1447,7 +1461,14 @@ function renderRoomsV2(project, board, guestMap) {
                             </div>
                           `).join('')}
                           ${Array.from({ length: emptySlots }).map(() => `<div class="rm2-slot-empty" data-rm2-empty-slot="${esc(rm.room_id)}" data-task-id="${esc(project.id)}">空床</div>`).join('')}
-                          ${dayCf ? `<button type="button" class="rm2-cf-inline-btn" data-action="rm2-open-conflict" data-id="${esc(project.id)}" data-cid="${esc(dayCf.conflict_id)}">${dayCf.kind === 'mixed_gender' ? '混住' : `撞床 ${dayCf.count}/${dayCf.cap}`} · 解决</button>` : ''}
+                          ${dayCf ? `<button type="button" class="rm2-cf-inline-btn" data-action="rm2-open-conflict" data-id="${esc(project.id)}" data-cid="${esc(dayCf.conflict_id)}">${dayCf.kind === 'mixed_gender' ? '混住' : `撞床 ${dayCf.count}/${dayCf.cap}`} · 解决</button>` : (() => {
+                            if (activeStays.length < 2) return '';
+                            const pk = `${rm.room_id}|${activeStays.map((s) => s.guest_id).sort().join(',')}`;
+                            const mgApp = mixedApprovals[pk];
+                            if (!mgApp) return '';
+                            const ts = String(mgApp.approved_at || '').slice(0, 16).replace('T', ' ');
+                            return `<div class="rm2-mg-approved-tag" title="${esc(`${mgApp.note || '夫妻/家属同住已确认'}${ts ? ` · 确认于 ${ts}` : ''}`)}">✓ ${esc(mgApp.note || '夫妻/家属同住已确认')}</div>`;
+                          })()}
                         </div>
                       </div>
                     </div>
@@ -1628,6 +1649,19 @@ function renderRoomsV2(project, board, guestMap) {
 
       <div class="rm2-main">
         ${hotelTabsBar}
+        ${activeHotelId && hotelCapCfById[activeHotelId] ? (() => {
+          const acf = hotelCapCfById[activeHotelId];
+          return `
+            <div class="rm2-hotel-cap-alert">
+              <div class="rm2-hotel-cap-alert-txt">
+                <span class="rm2-cf-dot-inline"></span>
+                <strong>床位不足提醒：</strong>
+                <span>「${esc(acf.hotel_name)}」${acf.day ? `${formatShortYmd(acf.day)} 峰值` : ''}已分配 <strong class="tabular">${acf.count}</strong> 人，现有仅 <strong class="tabular">${acf.cap}</strong> 床（缺 <strong class="tabular">${acf.shortage}</strong> 床），请及时加订房间。</span>
+              </div>
+              <button type="button" class="btn-secondary btn-xs" data-action="rm2-open-hotel-modal" data-id="${esc(project.id)}" data-mode="edit" data-hid="${esc(activeHotelId)}">加订房间 / 调房型</button>
+            </div>
+          `;
+        })() : ''}
         ${calendarRailHtml}
         <div class="rm2-canvas ${state.roomHotelSwitching ? 'is-hotel-switching' : ''} ${isSelectedDayClosed ? 'is-day-closed' : ''} ${contextBarHtml ? 'has-float-bar' : ''}" data-rm2-canvas="${esc(project.id)}">
           ${boardBodyHtml}

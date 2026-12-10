@@ -9072,3 +9072,17 @@ html.theme-animating * {
 .tf-fleet-list { display: flex; flex-direction: column; gap: 6px; max-height: 260px; overflow-y: auto; }
 .tf-fleet-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; border-radius: 6px; border: 1px solid var(--border); }
 .tf-fleet-item-main { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+/* ==================== v1.1.35 Mixed-Gender Approval & Hotel Cap Alert ==================== */
+.rm2-solve-note-box { display: flex; flex-direction: column; gap: 6px; padding: 10px; border-radius: 8px; border: 1px solid rgba(16,185,129,0.28); background: rgba(16,185,129,0.06); }
+.rm2-solve-btn.is-confirm-ok { border-color: rgba(16,185,129,0.45); background: rgba(16,185,129,0.12); }
+.rm2-solve-btn.is-confirm-ok:hover { background: rgba(16,185,129,0.2); }
+.rm2-solve-btn.is-confirm-ok .rm2-solve-tag { background: rgba(16,185,129,0.22); color: #34d399; }
+[data-scheme="light"] .rm2-solve-btn.is-confirm-ok .rm2-solve-tag { color: #047857; }
+.rm2-mg-approved-tag { font-size: 10.5px; color: #34d399; background: rgba(16,185,129,0.11); border: 1px solid rgba(16,185,129,0.24); border-radius: 4px; padding: 2px 6px; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+[data-scheme="light"] .rm2-mg-approved-tag { color: #047857; background: rgba(16,185,129,0.1); }
+.rm2-hotel-card.has-cap-conflict { border-color: rgba(239,68,68,0.55) !important; }
+.rm2-hotel-overcap-badge { display: inline-block; margin-left: 5px; padding: 0 5px; border-radius: 4px; font-size: 10px; font-weight: 700; background: rgba(239,68,68,0.18); color: #fca5a5; vertical-align: middle; }
+[data-scheme="light"] .rm2-hotel-overcap-badge { color: #b91c1c; background: rgba(239,68,68,0.12); }
+.rm2-hotel-cap-alert { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 12px; border-radius: 8px; border: 1px solid rgba(239,68,68,0.35); background: rgba(239,68,68,0.09); color: var(--text); font-size: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+.rm2-hotel-cap-alert-txt { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }

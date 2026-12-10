@@ -2385,6 +2385,12 @@ class LogisticsStore:
         # 3. Room over-capacity & mixed gender (timeline-aware via room_stays when present)
         with self._connect(task_id) as conn_st:
             raw_stays = [dict(r) for r in conn_st.execute("SELECT * FROM room_stays ORDER BY check_in, rowid").fetchall()]
+            mixed_approvals_sc = self._load_meta_json(conn_st, "mixed_gender_approvals", {})
+            if not isinstance(mixed_approvals_sc, dict):
+                mixed_approvals_sc = {}
+            hotels_cfg_sc = self._load_meta_json(conn_st, "hotels_config", [])
+            if not isinstance(hotels_cfg_sc, list):
+                hotels_cfg_sc = []
         roomed_guests: set[str] = set()
         for rm in rooms:
             for sl in _normalize_slots(rm["slots_json"]):
@@ -2393,9 +2399,18 @@ class LogisticsStore:
         for st in raw_stays:
             roomed_guests.add(st["guest_id"])
 
+        gtw_sc, tl_days_sc = self._compute_guest_trip_windows(list(guests.values()), trips, raw_stays)
+        for hcf in self._scan_hotel_capacity_conflicts(hotels_cfg_sc, rooms, list(guests.values()), gtw_sc, tl_days_sc):
+            alerts.append({
+                "id": hcf["conflict_id"],
+                "module": "rooms",
+                "target_id": hcf["hotel_id"],
+                "severity": "conflict",
+                "desc": hcf["desc"],
+            })
+
         if raw_stays:
-            _, tl_days = self._compute_guest_trip_windows(list(guests.values()), trips, raw_stays)
-            stay_cfs = self._scan_stay_conflicts(rooms, raw_stays, list(guests.values()), tl_days)
+            stay_cfs = self._scan_stay_conflicts(rooms, raw_stays, list(guests.values()), tl_days_sc, mixed_approvals=mixed_approvals_sc)
             rm_by_id = {r["room_id"]: r for r in rooms}
             seen_alert_keys: set[tuple[str, str]] = set()
             for cf in stay_cfs:
@@ -3467,11 +3482,129 @@ class LogisticsStore:
         return stays
 
     @staticmethod
+    def _mixed_pair_key(room_id: str, guest_ids: list[str]) -> str:
+        return f"{room_id}|{','.join(sorted(set(str(x) for x in guest_ids if x)))}"
+
+    @classmethod
+    def _prune_mixed_gender_approvals(
+        cls,
+        approvals: dict[str, Any],
+        rooms: list[dict[str, Any]],
+        stays: list[dict[str, Any]],
+        guests: list[dict[str, Any]],
+        timeline_days: list[str],
+    ) -> tuple[dict[str, Any], bool]:
+        """Auto-remove any mixed-gender approval whose guests are no longer overlapping in that room."""
+        if not approvals or not isinstance(approvals, dict):
+            return {}, False
+        guest_map = {g["guest_id"]: g for g in guests}
+        stays_by_room: dict[str, list[dict[str, Any]]] = {}
+        for st in stays:
+            stays_by_room.setdefault(st["room_id"], []).append(st)
+        active_mixed_keys: set[str] = set()
+        for rm in rooms:
+            rid = rm["room_id"]
+            rm_stays = stays_by_room.get(rid) or []
+            if not rm_stays:
+                continue
+            for day in timeline_days:
+                active = [s for s in rm_stays if s["check_in"] <= day < s["check_out"]]
+                if len(active) < 2:
+                    continue
+                genders = {
+                    str((guest_map.get(s["guest_id"]) or {}).get("gender") or "").strip()
+                    for s in active
+                }
+                genders.discard("")
+                if len(genders) > 1:
+                    active_mixed_keys.add(cls._mixed_pair_key(rid, [s["guest_id"] for s in active]))
+        pruned = {k: v for k, v in approvals.items() if k in active_mixed_keys}
+        return pruned, (len(pruned) != len(approvals))
+
+    @staticmethod
+    def _scan_hotel_capacity_conflicts(
+        hotels_config: list[dict[str, Any]],
+        rooms: list[dict[str, Any]],
+        guests: list[dict[str, Any]],
+        guest_trip_windows: dict[str, dict[str, str]],
+        timeline_days: list[str],
+    ) -> list[dict[str, Any]]:
+        """Detect when assigned guests in a hotel exceed total available beds (remind staff to book more rooms)."""
+        active_guests = [g for g in guests if g.get("attendance_status") != "cancelled"]
+        hotels = list(hotels_config) if hotels_config else []
+        if not hotels and rooms:
+            seen_h: dict[str, dict[str, Any]] = {}
+            for r in rooms:
+                hid = str(r.get("hotel_id") or r.get("hotel_name") or "主酒店")
+                if hid not in seen_h:
+                    seen_h[hid] = {"id": hid, "name": r.get("hotel_name") or hid}
+            hotels = list(seen_h.values())
+
+        conflicts: list[dict[str, Any]] = []
+        for h in hotels:
+            hid = str(h.get("id") or "").strip()
+            hname = str(h.get("name") or hid or "主酒店").strip()
+            if not hid:
+                continue
+            h_rooms = [
+                r for r in rooms
+                if (str(r.get("hotel_id") or "").strip() == hid)
+                or (not str(r.get("hotel_id") or "").strip() and (r.get("hotel_name") or "主酒店") == hname)
+            ]
+            total_beds = sum(int(r.get("capacity") or 2) + int(r.get("extra_cap") or 0) for r in h_rooms)
+            h_guests = [g for g in active_guests if str(g.get("assigned_hotel_id") or "").strip() == hid]
+            if not h_guests:
+                continue
+
+            af = str(h.get("active_from") or "").strip()
+            at = str(h.get("active_to") or "").strip()
+            eval_days = [
+                d for d in timeline_days
+                if (not af or d >= af) and (not at or d <= at)
+            ] or list(timeline_days)
+
+            peak_day = ""
+            peak_count = 0
+            overflow_days: list[str] = []
+            if eval_days:
+                for day in eval_days:
+                    cnt = 0
+                    for g in h_guests:
+                        w = guest_trip_windows.get(g["guest_id"])
+                        if not w or (w.get("check_in", "") <= day < w.get("check_out", "")):
+                            cnt += 1
+                    if cnt > peak_count:
+                        peak_count = cnt
+                        peak_day = day
+                    if cnt > total_beds:
+                        overflow_days.append(day)
+            else:
+                peak_count = len(h_guests)
+
+            if peak_count > total_beds:
+                shortage = peak_count - total_beds
+                conflicts.append({
+                    "conflict_id": f"hotel_cap_{hid}",
+                    "kind": "hotel_overcap",
+                    "hotel_id": hid,
+                    "hotel_name": hname,
+                    "day": peak_day,
+                    "cap": total_beds,
+                    "count": peak_count,
+                    "shortage": shortage,
+                    "assigned_total": len(h_guests),
+                    "overflow_days": overflow_days,
+                    "desc": f"酒店「{hname}」床位不足：{peak_day or '当前'}峰值已分 {peak_count} 人 > 现有 {total_beds} 床（缺 {shortage} 床），请加订房间",
+                })
+        return conflicts
+
+    @staticmethod
     def _scan_stay_conflicts(
         rooms: list[dict[str, Any]],
         stays: list[dict[str, Any]],
         guests: list[dict[str, Any]],
         timeline_days: list[str],
+        mixed_approvals: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         guest_map = {g["guest_id"]: g for g in guests}
         stays_by_room: dict[str, list[dict[str, Any]]] = {}
@@ -3509,19 +3642,22 @@ class LogisticsStore:
                     }
                     genders.discard("")
                     if len(genders) > 1:
-                        conflicts.append({
-                            "conflict_id": f"{rid}_{day}_gender",
-                            "kind": "mixed_gender",
-                            "room_id": rid,
-                            "hotel_id": rm.get("hotel_id") or "",
-                            "hotel_name": rm.get("hotel_name") or "",
-                            "room_no": rm.get("room_no") or rid,
-                            "day": day,
-                            "cap": max_cap,
-                            "count": len(active),
-                            "stay_ids": [s["stay_id"] for s in active],
-                            "guest_ids": [s["guest_id"] for s in active],
-                        })
+                        pair_key = LogisticsStore._mixed_pair_key(rid, [s["guest_id"] for s in active])
+                        if not (mixed_approvals and pair_key in mixed_approvals):
+                            conflicts.append({
+                                "conflict_id": f"{rid}_{day}_gender",
+                                "kind": "mixed_gender",
+                                "room_id": rid,
+                                "pair_key": pair_key,
+                                "hotel_id": rm.get("hotel_id") or "",
+                                "hotel_name": rm.get("hotel_name") or "",
+                                "room_no": rm.get("room_no") or rid,
+                                "day": day,
+                                "cap": max_cap,
+                                "count": len(active),
+                                "stay_ids": [s["stay_id"] for s in active],
+                                "guest_ids": [s["guest_id"] for s in active],
+                            })
         # Also detect double-booked guests (same guest occupying 2+ rooms on the same night)
         stays_by_guest: dict[str, list[dict[str, Any]]] = {}
         for st in stays:
@@ -5181,6 +5317,45 @@ class LogisticsStore:
 
             if act == "resolve_stay_conflict":
                 mode = str(data.get("mode") or "").strip()
+                if mode == "approve_mixed_gender":
+                    rid = str(data.get("room_id") or "").strip()
+                    c_day = str(data.get("conflict_day") or "").strip()
+                    note = str(data.get("note") or "").strip() or "夫妻/家属同住已确认"
+                    rm = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+                    if not rm:
+                        raise ValueError("房间不存在")
+                    raw_gids = data.get("guest_ids") if isinstance(data.get("guest_ids"), list) else []
+                    gids = [str(x).strip() for x in raw_gids if str(x).strip()]
+                    if not gids and c_day:
+                        rows_st = conn.execute(
+                            "SELECT guest_id FROM room_stays WHERE room_id = ? AND check_in <= ? AND ? < check_out",
+                            (rid, c_day, c_day),
+                        ).fetchall()
+                        gids = [str(r["guest_id"]) for r in rows_st]
+                    if len(set(gids)) < 2:
+                        raise ValueError("当前房间不足两位同住人，无需确认")
+                    sorted_gids = sorted(set(gids))
+                    g_rows = conn.execute(
+                        f"SELECT guest_id, name FROM guests WHERE guest_id IN ({','.join('?' for _ in sorted_gids)})",
+                        tuple(sorted_gids),
+                    ).fetchall()
+                    gname_map = {str(r["guest_id"]): str(r["name"] or r["guest_id"]) for r in g_rows}
+                    pair_key = self._mixed_pair_key(rid, sorted_gids)
+                    approvals = self._load_meta_json(conn, "mixed_gender_approvals", {})
+                    if not isinstance(approvals, dict):
+                        approvals = {}
+                    approvals[pair_key] = {
+                        "pair_key": pair_key,
+                        "room_id": rid,
+                        "room_no": rm["room_no"] or rid,
+                        "hotel_name": rm["hotel_name"] or "",
+                        "guest_ids": sorted_gids,
+                        "guest_names": [gname_map.get(g, g) for g in sorted_gids],
+                        "note": note,
+                        "approved_at": now,
+                    }
+                    self._save_meta_json(conn, "mixed_gender_approvals", approvals)
+                    return {"status": "resolved", "mode": "approve_mixed_gender", "pair_key": pair_key, "note": note}
                 if mode == "extra_bed":
                     rid = str(data.get("room_id") or "").strip()
                     rm = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
@@ -5632,8 +5807,21 @@ class LogisticsStore:
                 str(r["close_date"])
                 for r in conn.execute("SELECT close_date FROM room_day_closes ORDER BY close_date").fetchall()
             )
-        guest_trip_windows, timeline_days = self._compute_guest_trip_windows(guests, trips, room_stays)
-        stay_conflicts = self._scan_stay_conflicts(rooms, room_stays, guests, timeline_days)
+            raw_mixed_approvals = self._load_meta_json(conn, "mixed_gender_approvals", {})
+            if not isinstance(raw_mixed_approvals, dict):
+                raw_mixed_approvals = {}
+            guest_trip_windows, timeline_days = self._compute_guest_trip_windows(guests, trips, room_stays)
+            mixed_gender_approvals, approvals_changed = self._prune_mixed_gender_approvals(
+                raw_mixed_approvals, rooms, room_stays, guests, timeline_days
+            )
+            if approvals_changed:
+                self._save_meta_json(conn, "mixed_gender_approvals", mixed_gender_approvals)
+        stay_conflicts = self._scan_stay_conflicts(
+            rooms, room_stays, guests, timeline_days, mixed_approvals=mixed_gender_approvals
+        )
+        hotel_cap_conflicts = self._scan_hotel_capacity_conflicts(
+            hotels_config, rooms, guests, guest_trip_windows, timeline_days
+        )
         closed_set = set(closed_days)
         hotel_night_stats: dict[str, dict[str, int]] = {}
         for rm in rooms:
@@ -5687,6 +5875,8 @@ class LogisticsStore:
             "timeline_days": timeline_days,
             "guest_trip_windows": guest_trip_windows,
             "stay_conflicts": stay_conflicts,
+            "mixed_gender_approvals": mixed_gender_approvals,
+            "hotel_cap_conflicts": hotel_cap_conflicts,
             "hotel_night_stats": hotel_night_stats,
             "guests": guests,
             "trips": trips,

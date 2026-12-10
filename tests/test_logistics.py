@@ -1610,5 +1610,74 @@ class LogisticsEngineTests(unittest.TestCase):
         board2 = store.get_board(tid)
         self.assertEqual(board2["transfer_plans"][bid]["bus_ids"], [])
 
+
+    def test_v1135_mixed_gender_approval_autoprune_and_hotel_overcap_conflict(self) -> None:
+        """v1.1.35: Approve mixed-gender couple stay with audit record, auto-prune when separated,
+        and raise hotel_overcap conflict when assigned guests exceed hotel total beds."""
+        t = self.storage.create_task(title="夫妻同住与酒店超床测试", workspace_dir=str(self.ws))
+        tid = t["id"]
+        store = self.storage.logistics
+        store.upsert_items(
+            tid,
+            "guests",
+            [
+                {"guest_id": "g1", "name": "张先生", "dept": "一部", "gender": "男", "attendance_status": "confirmed"},
+                {"guest_id": "g2", "name": "张太太", "dept": "一部", "gender": "女", "attendance_status": "confirmed"},
+                {"guest_id": "g3", "name": "李客", "dept": "一部", "gender": "男", "attendance_status": "confirmed"},
+            ],
+        )
+        store.upsert_items(
+            tid,
+            "trips",
+            [
+                {"trip_id": "t1a", "guest_id": "g1", "direction": "arrival", "trip_date": "2026-12-23"},
+                {"trip_id": "t1d", "guest_id": "g1", "direction": "departure", "trip_date": "2026-12-25"},
+                {"trip_id": "t2a", "guest_id": "g2", "direction": "arrival", "trip_date": "2026-12-23"},
+                {"trip_id": "t2d", "guest_id": "g2", "direction": "departure", "trip_date": "2026-12-25"},
+                {"trip_id": "t3a", "guest_id": "g3", "direction": "arrival", "trip_date": "2026-12-23"},
+                {"trip_id": "t3d", "guest_id": "g3", "direction": "departure", "trip_date": "2026-12-25"},
+            ],
+        )
+        # Only 1 double room (2 beds total) in h1
+        store.save_hotels_config(
+            tid,
+            [{"id": "h1", "name": "主酒店", "roomTypes": [{"id": "rt1", "name": "大床房", "cap": 2, "count": 1, "unit_price": 500}]}],
+            sync_rooms=True,
+        )
+
+        # 1. Assign all 3 guests to h1 (2 beds) -> MUST trigger hotel_overcap conflict (shortage = 1)
+        store.room_action(tid, "assign_guests_hotel", {"hotel_id": "h1", "guest_ids": ["g1", "g2", "g3"]})
+        b0 = store.get_board(tid)
+        self.assertEqual(len(b0["hotel_cap_conflicts"]), 1)
+        self.assertEqual(b0["hotel_cap_conflicts"][0]["shortage"], 1)
+        self.assertTrue(any(c["id"] == "hotel_cap_h1" for c in b0["conflicts"]))
+
+        # 2. Place couple g1 (M) + g2 (F) into the single room -> triggers mixed_gender conflict
+        rid = b0["rooms"][0]["room_id"]
+        store.room_action(tid, "place_guest_stay", {"guest_id": "g1", "room_id": rid, "check_in": "2026-12-23", "check_out": "2026-12-25"})
+        store.room_action(tid, "place_guest_stay", {"guest_id": "g2", "room_id": rid, "check_in": "2026-12-23", "check_out": "2026-12-25"})
+        b1 = store.get_board(tid)
+        mg_cfs = [c for c in b1["stay_conflicts"] if c["kind"] == "mixed_gender"]
+        self.assertGreaterEqual(len(mg_cfs), 1)
+
+        # 3. Approve mixed_gender -> conflict disappears AND audit record is preserved
+        res_app = store.room_action(
+            tid,
+            "resolve_stay_conflict",
+            {"mode": "approve_mixed_gender", "room_id": rid, "conflict_day": "2026-12-23", "guest_ids": ["g1", "g2"], "note": "夫妻同住"},
+        )
+        self.assertEqual(res_app["status"], "resolved")
+        b2 = store.get_board(tid)
+        self.assertEqual([c for c in b2["stay_conflicts"] if c["kind"] == "mixed_gender"], [])
+        self.assertEqual(len(b2["mixed_gender_approvals"]), 1)
+        rec = next(iter(b2["mixed_gender_approvals"].values()))
+        self.assertEqual(rec["note"], "夫妻同住")
+
+        # 4. Separate g2 from room -> approval record MUST be automatically pruned (nothing left behind)
+        g2_stay = next(s for s in b2["room_stays"] if s["guest_id"] == "g2")
+        store.room_action(tid, "remove_stay", {"stay_id": g2_stay["stay_id"]})
+        b3 = store.get_board(tid)
+        self.assertEqual(b3["mixed_gender_approvals"], {})
+
 if __name__ == "__main__":
     unittest.main()
