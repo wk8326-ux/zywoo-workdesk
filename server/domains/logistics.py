@@ -1833,7 +1833,7 @@ class LogisticsStore:
     # ------------------------------------------------------------------
     # Direct Guest Sync & Batch Excel Trip Import (No L1/L3 Stage Gate)
     # ------------------------------------------------------------------
-    def sync_guests_from_master(self, task_id: str, master_path: str | Path) -> dict[str, Any]:
+    def sync_guests_from_master(self, task_id: str, master_path: str | Path, master_version: int = 0) -> dict[str, Any]:
         headers, rows = read_sheet_table(master_path)
         if not headers:
             raise ValueError(f"未能从主表读取有效数据：{master_path}")
@@ -1930,6 +1930,10 @@ class LogisticsStore:
             conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('last_synced_at', ?)", (now,))
             total = conn.execute("SELECT COUNT(*) FROM guests WHERE status = 'active'").fetchone()[0]
 
+        with self._connect(task_id) as conn:
+            self._save_meta_json(conn, "synced_at", _now_iso())
+            if int(master_version or 0) > 0:
+                self._save_meta_json(conn, "synced_master_version", int(master_version))
         return {"added": added, "updated": updated, "skipped_locked": skipped_locked, "total_guests": total}
 
     def import_trips_from_excel(self, task_id: str, excel_path: str | Path) -> dict[str, Any]:
@@ -3128,6 +3132,14 @@ class LogisticsStore:
                             (json.dumps(new_slots, ensure_ascii=False), now, tf["transfer_id"]),
                         )
                         released_transfers += 1
+                tf_ov = self._load_meta_json(conn, "transfer_guest_overrides", {})
+                if isinstance(tf_ov, dict):
+                    rm_keys = [k for k in tf_ov if k.endswith(f"::{guest_id}")]
+                    if rm_keys:
+                        for k in rm_keys:
+                            tf_ov.pop(k, None)
+                        self._save_meta_json(conn, "transfer_guest_overrides", tf_ov)
+                        released_transfers += len(rm_keys)
                 closed_set = {
                     str(r["close_date"])
                     for r in conn.execute("SELECT close_date FROM room_day_closes").fetchall()
@@ -5485,6 +5497,7 @@ class LogisticsStore:
                 c_day = str(data.get("day") or "").strip()
                 if not _parse_iso_ymd(c_day):
                     raise ValueError("缺少有效的封账日期")
+                c_hid = str(data.get("hotel_id") or "").strip()
                 resolutions = data.get("resolutions") if isinstance(data.get("resolutions"), dict) else {}
                 force = bool(data.get("force", False))
                 guests_all = [dict(r) for r in conn.execute("SELECT * FROM guests WHERE status = 'active'").fetchall()]
@@ -5493,6 +5506,10 @@ class LogisticsStore:
                 stays_all = self._ensure_stays_hydrated(conn, guests_all, trips_all, rooms_all, now)
                 guest_map = {g["guest_id"]: g for g in guests_all}
                 room_map = {r["room_id"]: r for r in rooms_all}
+                target_rids = {
+                    r["room_id"] for r in rooms_all
+                    if not c_hid or str(r.get("hotel_id") or "") == c_hid or str(r.get("hotel_name") or "") == c_hid
+                }
 
                 # Apply resolutions first if provided
                 for sid, res_act in resolutions.items():
@@ -5546,8 +5563,11 @@ class LogisticsStore:
                             conn.execute("DELETE FROM room_stays WHERE stay_id = ?", (sid,))
                         self._sync_room_slots_from_stays(conn, st["room_id"], now)
 
-                # Re-read stays on c_day to see if any unconfirmed remain
-                stays_now = [dict(r) for r in conn.execute("SELECT * FROM room_stays WHERE check_in <= ? AND check_out > ?", (c_day, c_day)).fetchall()]
+                # Re-read stays on c_day (scoped to hotel if c_hid given)
+                stays_now = [
+                    dict(r) for r in conn.execute("SELECT * FROM room_stays WHERE check_in <= ? AND check_out > ?", (c_day, c_day)).fetchall()
+                    if not c_hid or r["room_id"] in target_rids
+                ]
                 unconfirmed = []
                 for st in stays_now:
                     try:
@@ -5567,19 +5587,37 @@ class LogisticsStore:
                             "hotel_name": rm.get("hotel_name") or "",
                         })
                 if unconfirmed and not force:
-                    return {"status": "needs_audit", "day": c_day, "unconfirmed": unconfirmed}
+                    return {"status": "needs_audit", "day": c_day, "hotel_id": c_hid, "unconfirmed": unconfirmed}
 
                 summary = {"checked_in_guests": len(stays_now) - len(unconfirmed), "total_guests": len(stays_now)}
-                conn.execute(
-                    "INSERT OR REPLACE INTO room_day_closes(close_date, closed_at, summary_json) VALUES (?, ?, ?)",
-                    (c_day, now, json.dumps(summary, ensure_ascii=False)),
-                )
-                return {"status": "closed", "day": c_day, "summary": summary}
+                if c_hid:
+                    cbh = self._load_meta_json(conn, "closed_days_by_hotel", {})
+                    if not isinstance(cbh, dict):
+                        cbh = {}
+                    cur_days = set(cbh.get(c_hid) or [])
+                    cur_days.add(c_day)
+                    cbh[c_hid] = sorted(cur_days)
+                    self._save_meta_json(conn, "closed_days_by_hotel", cbh)
+                else:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO room_day_closes(close_date, closed_at, summary_json) VALUES (?, ?, ?)",
+                        (c_day, now, json.dumps(summary, ensure_ascii=False)),
+                    )
+                return {"status": "closed", "day": c_day, "hotel_id": c_hid, "summary": summary}
 
             if act == "reopen_day":
                 c_day = str(data.get("day") or "").strip()
-                conn.execute("DELETE FROM room_day_closes WHERE close_date = ?", (c_day,))
-                return {"status": "reopened", "day": c_day}
+                c_hid = str(data.get("hotel_id") or "").strip()
+                if c_hid:
+                    cbh = self._load_meta_json(conn, "closed_days_by_hotel", {})
+                    if isinstance(cbh, dict) and c_hid in cbh:
+                        cbh[c_hid] = [d for d in (cbh.get(c_hid) or []) if d != c_day]
+                        self._save_meta_json(conn, "closed_days_by_hotel", cbh)
+                    else:
+                        conn.execute("DELETE FROM room_day_closes WHERE close_date = ?", (c_day,))
+                else:
+                    conn.execute("DELETE FROM room_day_closes WHERE close_date = ?", (c_day,))
+                return {"status": "reopened", "day": c_day, "hotel_id": c_hid}
 
         raise ValueError(f"未知房间操作：{action}")
 
@@ -5778,6 +5816,65 @@ class LogisticsStore:
 
         raise ValueError(f"未知接送机操作：{action}")
 
+    def report_action(self, task_id: str, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Cross-module field exception reporting (submit / resolve / dismiss)."""
+        data = payload or {}
+        act = str(action or "").strip()
+        now = _now_iso()
+        with self._connect(task_id) as conn:
+            reports = self._load_meta_json(conn, "field_reports", [])
+            if not isinstance(reports, list):
+                reports = []
+            if act == "submit":
+                gid = str(data.get("guest_id") or "").strip()
+                gname = str(data.get("guest_name") or "").strip()
+                dept = str(data.get("dept") or "").strip()
+                if gid and not gname:
+                    row = conn.execute("SELECT name, dept FROM guests WHERE guest_id = ?", (gid,)).fetchone()
+                    if row:
+                        gname = str(row["name"] or "")
+                        dept = str(row["dept"] or "")
+                cat = str(data.get("category") or "other").strip()
+                if cat not in ("cancelled", "flight_change", "hotel_change", "other"):
+                    cat = "other"
+                note = str(data.get("note") or "").strip()
+                if not gname and not note:
+                    raise ValueError("请选择人员或填写异动说明")
+                item = {
+                    "id": f"rpt_{uuid.uuid4().hex[:8]}",
+                    "guest_id": gid,
+                    "guest_name": gname or "未指定人员",
+                    "dept": dept,
+                    "source_tab": str(data.get("source_tab") or "transfers").strip(),
+                    "category": cat,
+                    "note": note,
+                    "reporter": str(data.get("reporter") or "管理员").strip(),
+                    "created_at": now,
+                    "status": "pending",
+                    "resolved_at": "",
+                    "resolved_by": "",
+                }
+                reports.insert(0, item)
+                self._save_meta_json(conn, "field_reports", reports[:200])
+                return {"status": "submitted", "report": item}
+
+            if act in ("resolve", "dismiss"):
+                rid = str(data.get("id") or "").strip()
+                target = next((r for r in reports if isinstance(r, dict) and r.get("id") == rid), None)
+                if not target:
+                    raise ValueError("未找到该条异动记录")
+                target["status"] = "resolved" if act == "resolve" else "dismissed"
+                target["resolved_at"] = now
+                target["resolved_by"] = str(data.get("actor") or "管理员").strip()
+                self._save_meta_json(conn, "field_reports", reports)
+                apply_cancel = bool(data.get("apply_cancel")) and act == "resolve" and target.get("guest_id")
+        if act == "resolve" and bool(data.get("apply_cancel")) and target and target.get("guest_id"):
+            self.update_guest_attendance(task_id, target["guest_id"], "cancelled", release_assignments=False)
+            return {"status": "resolved_and_cancelled", "id": rid}
+        if act in ("resolve", "dismiss"):
+            return {"status": target["status"], "id": rid}
+        raise ValueError(f"未知异动操作：{action}")
+
     # ------------------------------------------------------------------
     # Board Snapshot & Excel Exports
     # ------------------------------------------------------------------
@@ -5851,12 +5948,47 @@ class LogisticsStore:
         arr_set = {t["guest_id"] for t in trips if t["direction"] == "arrival" and t.get("transport_no") and t["guest_id"] in active_gids}
         roomed_set = {sl["guest_id"] for rm in rooms for sl in rm["slots"] if sl["type"] == "guest" and sl["guest_id"] in active_gids}
         picked_set = {sl["guest_id"] for tf in transfers for sl in tf["slots"] if sl["type"] == "guest" and sl["guest_id"] in active_gids}
+        tf_assigned_arr: set[str] = set(picked_set)
+        tf_assigned_dep: set[str] = {
+            sl["guest_id"] for tf in transfers if tf.get("direction") == "dropoff"
+            for sl in tf["slots"] if sl["type"] == "guest" and sl["guest_id"] in active_gids
+        }
+        tf_plans_dict = transfer_plans if isinstance(transfer_plans, dict) else {}
+        tf_ov_dict = transfer_guest_overrides if isinstance(transfer_guest_overrides, dict) else {}
+        for tr in trips:
+            gid_tr = tr.get("guest_id")
+            if gid_tr not in active_gids:
+                continue
+            day_t, code_t, _et, st_t = _extract_transfer_leg_info(tr)
+            if not day_t:
+                continue
+            dir_t = "departure" if tr.get("direction") == "departure" else "arrival"
+            bid_t = f"{day_t}|{dir_t}|{st_t}|{code_t}"
+            ov_t = tf_ov_dict.get(f"{bid_t}::{gid_tr}")
+            pl_t = tf_plans_dict.get(bid_t)
+            is_asgn = bool(isinstance(ov_t, dict) and ov_t.get("mode"))
+            if not is_asgn and isinstance(pl_t, dict):
+                m_t = str(pl_t.get("mode") or "")
+                if m_t in ("self", "host", "car"):
+                    is_asgn = True
+                elif m_t == "bus" and (pl_t.get("bus_ids") or str(pl_t.get("custom_vehicle") or "").strip()):
+                    is_asgn = True
+            if is_asgn:
+                if dir_t == "departure":
+                    tf_assigned_dep.add(gid_tr)
+                else:
+                    tf_assigned_arr.add(gid_tr)
+        picked_set |= tf_assigned_arr
 
         cancelled_occupied = []
         for g in guests:
             if g.get("attendance_status") == "cancelled":
                 gid = g["guest_id"]
                 t_lbls = [tf.get("label") or tf["transfer_id"] for tf in transfers if any(s["type"] == "guest" and s["guest_id"] == gid for s in tf["slots"])]
+                for ov_k, ov_v in tf_ov_dict.items():
+                    if ov_k.endswith(f"::{gid}") and isinstance(ov_v, dict) and ov_v.get("mode"):
+                        b_part = ov_k.split("::")[0].split("|")
+                        t_lbls.append(f"{b_part[-1] if b_part else '接送'}({ov_v.get('mode')})")
                 r_lbls = [f"{rm.get('hotel_name', '')} {rm.get('room_no') or rm['room_id']}".strip() for rm in rooms if any(s["type"] == "guest" and s["guest_id"] == gid for s in rm["slots"])]
                 if t_lbls or r_lbls:
                     cancelled_occupied.append({
@@ -5895,6 +6027,14 @@ class LogisticsStore:
                 str(r["close_date"])
                 for r in conn.execute("SELECT close_date FROM room_day_closes ORDER BY close_date").fetchall()
             )
+            closed_days_by_hotel = self._load_meta_json(conn, "closed_days_by_hotel", {})
+            if not isinstance(closed_days_by_hotel, dict):
+                closed_days_by_hotel = {}
+            field_reports = self._load_meta_json(conn, "field_reports", [])
+            if not isinstance(field_reports, list):
+                field_reports = []
+            synced_master_version = self._load_meta_json(conn, "synced_master_version", 0)
+            synced_at = self._load_meta_json(conn, "synced_at", "")
             raw_mixed_approvals = self._load_meta_json(conn, "mixed_gender_approvals", {})
             if not isinstance(raw_mixed_approvals, dict):
                 raw_mixed_approvals = {}
@@ -5918,10 +6058,11 @@ class LogisticsStore:
             rm_stays = [s for s in room_stays if s["room_id"] == rm["room_id"]]
             if not rm_stays:
                 continue
+            h_closed_set = closed_set | set(closed_days_by_hotel.get(hid) or [])
             for day in timeline_days:
                 if any(s["check_in"] <= day < s["check_out"] for s in rm_stays):
                     st_box["total_room_nights"] += 1
-                    if day in closed_set:
+                    if day in h_closed_set:
                         st_box["closed_room_nights"] += 1
                     else:
                         st_box["planned_room_nights"] += 1
@@ -5960,6 +6101,11 @@ class LogisticsStore:
             },
             "room_stays": room_stays,
             "closed_days": closed_days,
+            "closed_days_by_hotel": closed_days_by_hotel,
+            "transfer_assigned_gids": {"arrival": sorted(tf_assigned_arr), "departure": sorted(tf_assigned_dep)},
+            "field_reports": field_reports,
+            "synced_master_version": int(synced_master_version or 0),
+            "synced_at": str(synced_at or ""),
             "timeline_days": timeline_days,
             "guest_trip_windows": guest_trip_windows,
             "stay_conflicts": stay_conflicts,

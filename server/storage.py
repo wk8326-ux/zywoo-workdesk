@@ -2869,7 +2869,15 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
             master_path = self._resolve_master_path(task)
         if not master_path or not Path(master_path).exists():
             raise FileNotFoundError("未找到可用的主汇总表，请先绑定主表路径。")
-        return self.logistics.sync_guests_from_master(task_id, master_path)
+        latest_v = 0
+        try:
+            t_obj = self.get_task(task_id)
+            vers = (t_obj or {}).get("versions") or []
+            if vers:
+                latest_v = int(vers[-1].get("version") or len(vers))
+        except Exception:
+            latest_v = 0
+        return self.logistics.sync_guests_from_master(task_id, master_path, master_version=latest_v)
 
     def import_logistics_trips(self, task_id: str, excel_path: str) -> dict[str, Any]:
         with self._tasks_lock():
@@ -3102,3 +3110,14 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
             if self.get_task(task_id) is None:
                 raise KeyError(f"Task not found: {task_id}")
         return self.logistics.transfer_action(task_id, action, payload=payload)
+
+    def logistics_report_action(
+        self,
+        task_id: str,
+        action: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        with self._tasks_lock():
+            if self.get_task(task_id) is None:
+                raise KeyError(f"Task not found: {task_id}")
+        return self.logistics.report_action(task_id, action, payload=payload)

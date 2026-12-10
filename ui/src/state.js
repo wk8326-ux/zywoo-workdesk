@@ -159,6 +159,7 @@ export const state = {
   transferFleetEditId: null,
   transferFleetDeleteConfirmId: null,
   transferMissingModalOpen: false,
+  fieldReportModal: null,
   deptDrafts: {},
   editingDeptNodeId: '',
 

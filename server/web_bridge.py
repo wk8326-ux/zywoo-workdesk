@@ -188,6 +188,19 @@ def authorize_lan_tool_call(
             return "权限不足：接送机板块当前为只读状态"
         return None
 
+    if name == "app_logistics_report_action":
+        err = _check_project_access(account, task_id)
+        if err:
+            return err
+        act = str(arguments.get("action") or "").strip()
+        if act != "submit":
+            return "权限不足：仅管理员可处理或忽略现场异动"
+        # Tag reporter identity cleanly
+        pl = arguments.get("payload")
+        if isinstance(pl, dict):
+            pl["reporter"] = str(account.get("display_name") or account.get("username") or "协作者")
+        return None
+
     if name == "app_logistics_room_action":
         err = _check_project_access(account, task_id)
         if err:
@@ -200,13 +213,13 @@ def authorize_lan_tool_call(
             payload = _parse_json_arg(arguments.get("payload_json") or arguments.get("payload"))
             if action in ("delete_hotel", "reorder_hotels"):
                 return "权限不足：仅管理员可增删或排序酒店"
-            if action == "clear_rooms" and str(payload.get("scope") or "") == "day_all":
+            if action == "clear_rooms" and str(payload.get("scope") or "") in ("day_all", "all_all"):
                 return "权限不足：单酒店账号仅可清空本酒店未锁定房间"
             target_hid = str(payload.get("hotel_id") or "").strip()
-            if action in ("save_hotel", "rough_assign", "lock_hotel_all", "clear_rooms", "day_close", "update_hotel_fee", "transfer_guest_hotel"):
+            if action in ("save_hotel", "rough_assign", "lock_hotel_all", "clear_rooms", "day_close", "close_day", "reopen_day", "update_hotel_fee", "transfer_guest_hotel"):
                 if target_hid and target_hid not in allowed_hotels:
                     return "权限不足：无权操作该酒店的房态数据"
-                if action in ("save_hotel", "transfer_guest_hotel") and not target_hid:
+                if action in ("save_hotel", "transfer_guest_hotel", "close_day", "reopen_day") and not target_hid:
                     return "权限不足：必须指定已授权酒店"
             if action == "assign_hotel_batch":
                 # Allow moving into an allowed hotel, or releasing back to unassigned ('')

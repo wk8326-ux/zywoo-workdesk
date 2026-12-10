@@ -3025,19 +3025,20 @@ document.addEventListener('click', async (ev) => {
     case 'rm2-close-day': {
       const tid = target.getAttribute('data-id');
       const day = target.getAttribute('data-day');
+      const hid = target.getAttribute('data-hid') || state.roomActiveHotelByTask?.[tid] || '';
       if (!tid || !day) return;
       try {
         const res = await callAppTool('app_logistics_room_action', {
           task_id: tid,
           action: 'close_day',
-          payload: { day, force: false },
+          payload: { day, hotel_id: hid, force: false },
         });
         const ar = res?.structuredContent?.action_result || {};
         if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
         if (ar.status === 'needs_audit' && Array.isArray(ar.unconfirmed) && ar.unconfirmed.length > 0) {
           const initRes = {};
           for (const u of ar.unconfirmed) initRes[u.stay_id] = 'checkin';
-          state.roomDayCloseModal = { taskId: tid, day, unconfirmed: ar.unconfirmed, resolutions: initRes };
+          state.roomDayCloseModal = { taskId: tid, day, hotelId: hid, unconfirmed: ar.unconfirmed, resolutions: initRes };
           render();
         } else {
           showToast(`${day.slice(5)} 已完成日结封账锁定`, 'check');
@@ -3067,7 +3068,7 @@ document.addEventListener('click', async (ev) => {
         const res = await callAppTool('app_logistics_room_action', {
           task_id: tid,
           action: 'close_day',
-          payload: { day: dm.day, resolutions: dm.resolutions, force: true },
+          payload: { day: dm.day, hotel_id: dm.hotelId || '', resolutions: dm.resolutions, force: true },
         });
         if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
         state.roomDayCloseModal = null;
@@ -3088,18 +3089,86 @@ document.addEventListener('click', async (ev) => {
     case 'rm2-reopen-day': {
       const tid = target.getAttribute('data-id');
       const day = target.getAttribute('data-day');
+      const hid = target.getAttribute('data-hid') || state.roomActiveHotelByTask?.[tid] || '';
       if (!tid || !day) return;
       try {
         const res = await callAppTool('app_logistics_room_action', {
           task_id: tid,
           action: 'reopen_day',
-          payload: { day },
+          payload: { day, hotel_id: hid },
         });
         if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
         showToast(`已解锁 ${day.slice(5)} 封账状态，可重新调整`, 'check');
         render();
       } catch (err) {
         showToast(err?.message || '解锁失败', 'alert');
+      }
+      break;
+    }
+
+    case 'open-field-report': {
+      const tid = target.getAttribute('data-id');
+      const tab = target.getAttribute('data-tab') || 'transfers';
+      if (!tid) return;
+      state.fieldReportModal = { taskId: tid, sourceTab: tab, guestId: '', category: 'cancelled', note: '' };
+      render();
+      break;
+    }
+
+    case 'close-field-report': {
+      state.fieldReportModal = null;
+      render();
+      break;
+    }
+
+    case 'submit-field-report': {
+      const tid = target.getAttribute('data-id');
+      const fm = state.fieldReportModal;
+      if (!tid || !fm) return;
+      if (!fm.guestId && !String(fm.note || '').trim()) {
+        showToast('请先选择涉及人员或填写异动说明');
+        return;
+      }
+      try {
+        const res = await callAppTool('app_logistics_report_action', {
+          task_id: tid,
+          action: 'submit',
+          payload: {
+            guest_id: fm.guestId || '',
+            source_tab: fm.sourceTab || 'transfers',
+            category: fm.category || 'other',
+            note: String(fm.note || '').trim(),
+          },
+        });
+        const nb = res?.structuredContent?.logistics_board || res?.logistics_board;
+        if (nb) state.logisticsBoards[tid] = nb;
+        state.fieldReportModal = { ...fm, guestId: '', note: '' };
+        showToast('异动已上报，所有协作者与总负责人已可见', 'check');
+        render();
+      } catch (err) {
+        showToast(`上报失败：${err.message || err}`);
+      }
+      break;
+    }
+
+    case 'resolve-field-report':
+    case 'dismiss-field-report': {
+      const tid = target.getAttribute('data-id');
+      const rid = target.getAttribute('data-rid');
+      const applyCancel = target.getAttribute('data-cancel') === '1';
+      if (!tid || !rid) return;
+      try {
+        const res = await callAppTool('app_logistics_report_action', {
+          task_id: tid,
+          action: action === 'dismiss-field-report' ? 'dismiss' : 'resolve',
+          payload: { id: rid, apply_cancel: applyCancel },
+        });
+        const nb = res?.structuredContent?.logistics_board || res?.logistics_board;
+        if (nb) state.logisticsBoards[tid] = nb;
+        showToast(applyCancel ? '已标为未成行并同步至各板块预警' : (action === 'dismiss-field-report' ? '已忽略该异动' : '已标记为已处理'), 'check');
+        render();
+      } catch (err) {
+        showToast(`处理失败：${err.message || err}`);
       }
       break;
     }
@@ -5149,7 +5218,14 @@ window.addEventListener('focus', () => {
       }
       return;
     }
-    if (el && el.matches && el.matches('[data-tf-fleet-field]')) {
+    if (el && el.matches && el.matches('[data-fr-field]')) {
+      const field = el.getAttribute('data-fr-field');
+      if (field && state.fieldReportModal) {
+        state.fieldReportModal = { ...state.fieldReportModal, [field]: el.value };
+      }
+      return;
+    }
+        if (el && el.matches && el.matches('[data-tf-fleet-field]')) {
       const field = el.getAttribute('data-tf-fleet-field');
       if (field) {
         state.transferFleetDraft = { ...(state.transferFleetDraft || {}), [field]: el.value };
@@ -5312,7 +5388,13 @@ window.addEventListener('focus', () => {
       return;
     }
   }
-  if (state.transferPaletteMenuOpen && !e.target.closest?.('.tf-pal-wrap')) {
+  const lgBd = e.target.closest?.('[data-lg-backdrop-close]');
+  if (lgBd && e.target === lgBd && lgBd.getAttribute('data-lg-backdrop-close') === 'field-report') {
+    state.fieldReportModal = null;
+    render();
+    return;
+  }
+    if (state.transferPaletteMenuOpen && !e.target.closest?.('.tf-pal-wrap')) {
     state.transferPaletteMenuOpen = false;
     render();
   }
@@ -5512,7 +5594,14 @@ window.addEventListener('focus', () => {
       if (tid) { state.logisticsAttFilter[tid] = el.value || ''; state.logisticsPage[tid] = 1; render(); }
       return;
     }
-    if (el.matches('select[data-tf-guest-ov]')) {
+    if (el.matches('select[data-fr-field]')) {
+      const field = el.getAttribute('data-fr-field');
+      if (field && state.fieldReportModal) {
+        state.fieldReportModal = { ...state.fieldReportModal, [field]: el.value };
+      }
+      return;
+    }
+        if (el.matches('select[data-tf-guest-ov]')) {
       const tid = el.getAttribute('data-id');
       const bid = el.getAttribute('data-block');
       const gid = el.getAttribute('data-gid');
@@ -6049,3 +6138,31 @@ document.addEventListener('keydown', (ev) => {
     if (btn) btn.click();
   }
 });
+
+// v1.1.42 Quiet background board refresh for LAN multi-user collaboration
+(() => {
+  let _quietRefreshing = false;
+  async function quietRefreshBoard() {
+    if (_quietRefreshing || document.hidden) return;
+    const isWeb = Boolean(window.__ZYWOO_WEB_MODE__ || (location.protocol.startsWith('http') && !window.parent?.postMessage));
+    if (!isWeb && !state.lanMode) return;
+    const tid = state.activeProjectId;
+    const sub = state.projectSubTab?.[tid] || 'overview';
+    if (!tid || sub === 'overview') return;
+    const ae = document.activeElement;
+    if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT')) return;
+    if (state.fieldReportModal || state.hotelConfigModal || state.roomStayModal || state.roomDayCloseModal || state.transferFleetModalOpen) return;
+    _quietRefreshing = true;
+    try {
+      const res = await callAppTool('app_get_logistics_board', { task_id: tid, view: sub });
+      const nb = res?.structuredContent?.logistics_board || res?.logistics_board;
+      if (nb) {
+        state.logisticsBoards[tid] = nb;
+        render();
+      }
+    } catch {}
+    finally { _quietRefreshing = false; }
+  }
+  setInterval(quietRefreshBoard, 25000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) quietRefreshBoard(); });
+})();

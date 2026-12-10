@@ -555,3 +555,73 @@ def test_transfers_v1_1_41_vehicle_edit_delete_and_excel_export(tmp_path):
 
     deleted = dom.transfer_action(tid, "delete_vehicle", {"id": vid})
     assert deleted["affected_blocks"] == [bid]
+
+
+def test_v1_1_42_data_consistency_hotel_close_reports_and_rbac(tmp_path):
+    from server.domains.logistics import LogisticsStore
+    from server.web_bridge import authorize_lan_tool_call
+
+    dom = LogisticsStore(tmp_path)
+    tid = "proj_v42"
+    with dom._connect(tid) as conn:
+        conn.execute(
+            "INSERT INTO guests (guest_id, name, dept, mobile, is_staff, attendance_status, status, updated_at) "
+            "VALUES ('g1', '张三', '一部', '13800001111', 0, 'confirmed', 'active', '2026-12-10')"
+        )
+        conn.execute(
+            "INSERT INTO trips (trip_id, guest_id, direction, transport_no, trip_date, trip_time, route, updated_at) "
+            "VALUES ('t1', 'g1', 'arrival', 'CA1234', '2026-12-24', '14:30', '北京-黑河机场', '2026-12-10')"
+        )
+        conn.execute(
+            "INSERT INTO rooms (room_id, hotel_id, hotel_name, room_type, room_no, capacity, slots_json, updated_at) "
+            "VALUES ('r_a', 'h_a', '酒店A', '标间', '101', 2, '[]', '2026-12-10')"
+        )
+        conn.execute(
+            "INSERT INTO rooms (room_id, hotel_id, hotel_name, room_type, room_no, capacity, slots_json, updated_at) "
+            "VALUES ('r_b', 'h_b', '酒店B', '标间', '201', 2, '[]', '2026-12-10')"
+        )
+
+    # 1. New transfer_plans assignment reflected in transfer_assigned_gids & unassigned_pickup
+    bid = "2026-12-24|arrival|黑河机场|CA1234"
+    dom.transfer_action(tid, "save_block_plan", {"block_id": bid, "mode": "bus", "custom_vehicle": "1号大巴"})
+    board = dom.get_board(tid)
+    assert "g1" in board["transfer_assigned_gids"]["arrival"]
+    assert board["counts"]["unassigned_pickup"] == 0
+
+    # 2. Per-hotel close_day only closes h_a, NOT h_b
+    res_close = dom.room_action(tid, "close_day", {"day": "2026-12-24", "hotel_id": "h_a", "force": True})
+    assert res_close["status"] == "closed"
+    board2 = dom.get_board(tid)
+    assert "2026-12-24" in (board2["closed_days_by_hotel"].get("h_a") or [])
+    assert "2026-12-24" not in (board2["closed_days_by_hotel"].get("h_b") or [])
+    assert "2026-12-24" not in board2["closed_days"]
+
+    # 3. Field report submit -> resolve with apply_cancel -> updates guest attendance
+    sub = dom.report_action(tid, "submit", {
+        "guest_id": "g1", "category": "cancelled", "note": "客户临时取消行程", "reporter": "接机组老王"
+    })
+    rid = sub["report"]["id"]
+    dom.transfer_action(tid, "set_guest_override", {"block_id": bid, "guest_id": "g1", "mode": "car", "note": "专车"})
+    dom.report_action(tid, "resolve", {"id": rid, "apply_cancel": True})
+    board3 = dom.get_board(tid)
+    assert any(c["guest_id"] == "g1" for c in board3["cancelled_occupied"])
+    dom.update_guest_attendance(tid, "g1", "cancelled", release_assignments=True)
+    board4 = dom.get_board(tid)
+    assert not any(c["guest_id"] == "g1" for c in board4["cancelled_occupied"])
+
+    # 4. LAN RBAC: hotel-restricted blocked from all_all clear; read-only allowed to submit report but not resolve
+    acc = {
+        "username": "hotel_a",
+        "display_name": "A酒店负责人",
+        "allowed_projects": [tid],
+        "allowed_hotels": ["h_a"],
+        "permissions": {"trips": "read", "rooms": "edit", "transfers": "read", "meals": "none"},
+    }
+    err_clear = authorize_lan_tool_call("app_logistics_room_action", {"task_id": tid, "action": "clear_rooms", "payload": {"scope": "all_all"}}, acc)
+    assert err_clear is not None
+    err_close_no_hid = authorize_lan_tool_call("app_logistics_room_action", {"task_id": tid, "action": "close_day", "payload": {"day": "2026-12-24"}}, acc)
+    assert err_close_no_hid is not None
+    payload_rpt = {"guest_id": "g1", "category": "other", "note": "测试上报"}
+    assert authorize_lan_tool_call("app_logistics_report_action", {"task_id": tid, "action": "submit", "payload": payload_rpt}, acc) is None
+    assert payload_rpt["reporter"] == "A酒店负责人"
+    assert authorize_lan_tool_call("app_logistics_report_action", {"task_id": tid, "action": "resolve", "payload": {"id": rid}}, acc) is not None
