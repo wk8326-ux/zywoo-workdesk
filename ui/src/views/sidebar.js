@@ -4,6 +4,7 @@ import { calcCycleProgress, esc, getArchivedProjects, getArchivedQuickTasks, get
 const SUB_ICONS = {
   overview: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>`,
   trips: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17.8 19.2 16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2z"/></svg>`,
+  transfers: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6v6"/><path d="M15 6v6"/><path d="M2 12h19.6"/><path d="M18 18h3s.5-1.7.8-2.8c.1-.4.2-.8.2-1.2 0-.4-.1-.8-.2-1.2l-1.4-5C20.1 6.8 19.1 6 18 6H4a2 2 0 0 0-2 2v10h3"/><circle cx="7" cy="18" r="2"/><path d="M9 18h5"/><circle cx="16" cy="18" r="2"/></svg>`,
   rooms: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4v16"/><path d="M2 8h18a2 2 0 0 1 2 2v10"/><path d="M2 17h20"/><path d="M6 8v9"/></svg>`,
   meals: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 2v7c0 1.1.9 2 2 2h4a2 2 0 0 0 2-2V2"/><path d="M7 2v20"/><path d="M21 15V2v0a5 5 0 0 0-5 5v6c0 1.1.9 2 2 2h3Zm0 0v7"/></svg>`,
 };
@@ -114,7 +115,8 @@ export function renderSidebar() {
           const lgc = state.logisticsBoards?.[p.id]?.counts;
           const items = [
             { key: 'overview', label: '总览与对话', badge: '', hasDot: false },
-            { key: 'trips', label: '行程与接送', badge: lgc && lgc.missing_trip > 0 ? `缺 ${lgc.missing_trip}` : '', hasDot: Boolean(lgc && lgc.missing_trip > 0) },
+            { key: 'trips', label: '航班信息', badge: lgc && lgc.missing_trip > 0 ? `缺 ${lgc.missing_trip}` : '', hasDot: Boolean(lgc && lgc.missing_trip > 0) },
+            { key: 'transfers', label: '接送机', badge: '', hasDot: false },
             { key: 'rooms', label: '住宿分房', badge: lgc && lgc.unassigned_room > 0 ? `待分 ${lgc.unassigned_room}` : '', hasDot: Boolean(lgc && lgc.unassigned_room > 0) },
             { key: 'meals', label: '用餐排桌', badge: '', hasDot: false },
           ];

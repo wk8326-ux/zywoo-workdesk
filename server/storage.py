@@ -2881,3 +2881,14 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
             if self.get_task(task_id) is None:
                 raise KeyError(f"Task not found: {task_id}")
         return self.logistics.room_action(task_id, action, payload=payload)
+
+    def logistics_transfer_action(
+        self,
+        task_id: str,
+        action: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        with self._tasks_lock():
+            if self.get_task(task_id) is None:
+                raise KeyError(f"Task not found: {task_id}")
+        return self.logistics.transfer_action(task_id, action, payload=payload)

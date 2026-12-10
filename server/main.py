@@ -970,6 +970,19 @@ def create_server(data_dir: Path, html_path: Path) -> tuple[FastMCP, WorkdeskSto
         except Exception as exc:
             return _error_result(str(exc))
 
+    @mcp.tool(name="app_logistics_transfer_action", meta=APP_ONLY_META)
+    def app_logistics_transfer_action(
+        task_id: str,
+        action: str,
+        payload: dict[str, Any] | None = None,
+    ) -> types.CallToolResult:
+        try:
+            res = storage.logistics_transfer_action(task_id, action, payload=payload)
+            board = storage.get_logistics_board(task_id)
+            return _ok_result("transfer_updated", {"action_result": res, "logistics_board": board})
+        except Exception as exc:
+            return _error_result(str(exc))
+
     @mcp.tool(name="app_clean_dirty_trips_with_agy", meta=APP_ONLY_META)
     def app_clean_dirty_trips_with_agy(task_id: str) -> types.CallToolResult:
         try:

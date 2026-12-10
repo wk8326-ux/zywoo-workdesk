@@ -5,6 +5,7 @@ import { ensureProjectConfigDraft, renderDrawer, renderGlobalDropOverlay, render
 import { renderProjectView } from './views/project.js';
 import { renderQuickView } from './views/quick.js';
 import { getEffectiveHotels } from './views/logistics.js';
+import { buildTransferModel } from './views/transfers.js';
 import { renderSidebar } from './views/sidebar.js';
 import { renderTodoListHtml, renderTodoView } from './views/todo.js';
 
@@ -1994,8 +1995,12 @@ document.addEventListener('click', async (ev) => {
     case 'rm2-clear-dept-filter': {
       const tid = target.getAttribute('data-id');
       if (!tid) return;
+      const prevEl = document.querySelector('.rm2-dept-checklist');
+      const prevTop = prevEl ? prevEl.scrollTop : 0;
       state.roomDeptFilterByTask[tid] = [];
       render();
+      const nextEl = document.querySelector('.rm2-dept-checklist');
+      if (nextEl) nextEl.scrollTop = prevTop;
       break;
     }
 
@@ -2003,6 +2008,8 @@ document.addEventListener('click', async (ev) => {
       const tid = target.getAttribute('data-id');
       const dept = target.getAttribute('data-dept') || '';
       if (!tid || !dept) return;
+      const prevEl = document.querySelector('.rm2-dept-checklist');
+      const prevTop = prevEl ? prevEl.scrollTop : 0;
       const prevRaw = state.roomDeptFilterByTask[tid];
       const prev = Array.isArray(prevRaw) ? prevRaw.slice() : (prevRaw ? [prevRaw] : []);
       const idx = prev.indexOf(dept);
@@ -2010,6 +2017,265 @@ document.addEventListener('click', async (ev) => {
       else prev.push(dept);
       state.roomDeptFilterByTask[tid] = prev;
       render();
+      const nextEl = document.querySelector('.rm2-dept-checklist');
+      if (nextEl) nextEl.scrollTop = prevTop;
+      break;
+    }
+
+    case 'tf-set-view': {
+      const tid = target.getAttribute('data-id');
+      const view = target.getAttribute('data-view') || 'overview';
+      if (!tid) return;
+      state.transferViewModeByTask[tid] = view;
+      render();
+      break;
+    }
+
+    case 'tf-select-day': {
+      const tid = target.getAttribute('data-id');
+      const day = target.getAttribute('data-day') || '';
+      if (!tid || !day) return;
+      state.transferSelectedDayByTask[tid] = day;
+      state.transferViewModeByTask[tid] = 'day';
+      render();
+      break;
+    }
+
+    case 'tf-drill-block': {
+      const tid = target.getAttribute('data-id');
+      const day = target.getAttribute('data-day') || '';
+      const bid = target.getAttribute('data-block') || '';
+      if (!tid || !day) return;
+      state.transferSelectedDayByTask[tid] = day;
+      if (bid) state.transferSelectedBlockByTask[tid] = bid;
+      state.transferViewModeByTask[tid] = 'day';
+      render();
+      break;
+    }
+
+    case 'tf-select-block': {
+      const tid = target.getAttribute('data-id');
+      const bid = target.getAttribute('data-block') || '';
+      if (!tid || !bid) return;
+      state.transferSelectedBlockByTask[tid] = bid;
+      render();
+      break;
+    }
+
+    case 'tf-set-palette': {
+      const pal = target.getAttribute('data-palette') || 'violet';
+      state.transferPalette = pal;
+      try { localStorage.setItem('zywoo_transfer_palette_v1', pal); } catch {}
+      render();
+      break;
+    }
+
+    case 'tf-toggle-fleet-modal': {
+      state.transferFleetModalOpen = !state.transferFleetModalOpen;
+      render();
+      break;
+    }
+
+    case 'tf-toggle-scatter': {
+      const tid = target.getAttribute('data-id');
+      if (!tid) return;
+      state.transferScatterOpenByTask[tid] = !state.transferScatterOpenByTask[tid];
+      render();
+      break;
+    }
+
+    case 'tf-set-mode': {
+      const tid = target.getAttribute('data-id');
+      const bid = target.getAttribute('data-block');
+      const mode = target.getAttribute('data-mode') || 'bus';
+      if (!tid || !bid) return;
+      const board = state.logisticsBoards?.[tid];
+      const existing = state.transferDraftByBlock[bid] || board?.transfer_plans?.[bid] || {};
+      state.transferDraftByBlock[bid] = {
+        mode,
+        bus_ids: Array.isArray(existing.bus_ids) ? existing.bus_ids.slice() : [],
+        custom_vehicle: existing.custom_vehicle || '',
+        depart_time: existing.depart_time || '',
+        leader: existing.leader || '',
+        note: existing.note || '',
+      };
+      render();
+      break;
+    }
+
+    case 'tf-toggle-bus': {
+      const tid = target.getAttribute('data-id');
+      const bid = target.getAttribute('data-block');
+      const busId = target.getAttribute('data-bus');
+      if (!tid || !bid || !busId) return;
+      const board = state.logisticsBoards?.[tid];
+      const existing = state.transferDraftByBlock[bid] || board?.transfer_plans?.[bid] || {};
+      const nextIds = Array.isArray(existing.bus_ids) ? existing.bus_ids.slice() : [];
+      const idx = nextIds.indexOf(busId);
+      if (idx >= 0) nextIds.splice(idx, 1);
+      else nextIds.push(busId);
+      state.transferDraftByBlock[bid] = {
+        mode: existing.mode || 'bus',
+        bus_ids: nextIds,
+        custom_vehicle: existing.custom_vehicle || '',
+        depart_time: existing.depart_time || '',
+        leader: existing.leader || '',
+        note: existing.note || '',
+      };
+      render();
+      break;
+    }
+
+    case 'tf-save-plan': {
+      const tid = target.getAttribute('data-id');
+      const bid = target.getAttribute('data-block');
+      if (!tid || !bid) return;
+      const board = state.logisticsBoards?.[tid];
+      const draft = state.transferDraftByBlock[bid] || board?.transfer_plans?.[bid] || { mode: 'bus', bus_ids: [] };
+      try {
+        const res = await callAppTool('app_logistics_transfer_action', {
+          task_id: tid,
+          action: 'save_block_plan',
+          payload: {
+            block_id: bid,
+            mode: draft.mode || 'bus',
+            bus_ids: draft.bus_ids || [],
+            custom_vehicle: draft.custom_vehicle || '',
+            depart_time: draft.depart_time || '',
+            leader: draft.leader || '',
+            note: draft.note || '',
+          },
+        });
+        if (res?.logistics_board) state.logisticsBoards[tid] = res.logistics_board;
+        delete state.transferDraftByBlock[bid];
+        showToast('批次接送安排已保存');
+        render();
+      } catch (err) {
+        showToast(`保存失败：${err.message || err}`);
+      }
+      break;
+    }
+
+    case 'tf-clear-plan': {
+      const tid = target.getAttribute('data-id');
+      const bid = target.getAttribute('data-block');
+      if (!tid || !bid) return;
+      try {
+        const res = await callAppTool('app_logistics_transfer_action', {
+          task_id: tid,
+          action: 'save_block_plan',
+          payload: { block_id: bid, clear: true },
+        });
+        if (res?.logistics_board) state.logisticsBoards[tid] = res.logistics_board;
+        delete state.transferDraftByBlock[bid];
+        showToast('已清除该批次安排');
+        render();
+      } catch (err) {
+        showToast(`清除失败：${err.message || err}`);
+      }
+      break;
+    }
+
+    case 'tf-add-vehicle': {
+      const tid = target.getAttribute('data-id');
+      if (!tid) return;
+      const fd = state.transferFleetDraft || {};
+      const name = String(fd.name || '').trim();
+      if (!name) {
+        showToast('请先输入车号名称（如 1号大巴）');
+        return;
+      }
+      try {
+        const res = await callAppTool('app_logistics_transfer_action', {
+          task_id: tid,
+          action: 'add_vehicle',
+          payload: {
+            name,
+            seats: Number(fd.seats || 45),
+            plate: String(fd.plate || '').trim(),
+            driver: String(fd.driver || '').trim(),
+            phone: String(fd.phone || '').trim(),
+          },
+        });
+        if (res?.logistics_board) state.logisticsBoards[tid] = res.logistics_board;
+        state.transferFleetDraft = { name: '', seats: '45', plate: '', driver: '', phone: '' };
+        showToast(`已添加车辆：${name}`);
+        render();
+      } catch (err) {
+        showToast(`添加失败：${err.message || err}`);
+      }
+      break;
+    }
+
+    case 'tf-delete-vehicle': {
+      const tid = target.getAttribute('data-id');
+      const busId = target.getAttribute('data-bus');
+      if (!tid || !busId) return;
+      try {
+        const res = await callAppTool('app_logistics_transfer_action', {
+          task_id: tid,
+          action: 'delete_vehicle',
+          payload: { id: busId },
+        });
+        if (res?.logistics_board) state.logisticsBoards[tid] = res.logistics_board;
+        showToast('已删除车辆');
+        render();
+      } catch (err) {
+        showToast(`删除失败：${err.message || err}`);
+      }
+      break;
+    }
+
+    case 'tf-staff-self-block': {
+      const tid = target.getAttribute('data-id');
+      const bid = target.getAttribute('data-block');
+      if (!tid || !bid) return;
+      const board = state.logisticsBoards?.[tid];
+      if (!board) return;
+      const model = buildTransferModel(board);
+      const blk = model.blockById[bid];
+      if (!blk) return;
+      const items = blk.guests
+        .filter((g) => Number(g.is_staff || 0) === 1)
+        .map((g) => ({ block_id: bid, guest_id: g.guest_id, mode: 'self', note: '员工自行安排' }));
+      if (!items.length) return;
+      try {
+        const res = await callAppTool('app_logistics_transfer_action', {
+          task_id: tid,
+          action: 'batch_guest_override',
+          payload: { items },
+        });
+        if (res?.logistics_board) state.logisticsBoards[tid] = res.logistics_board;
+        showToast(`已将 ${items.length} 位员工设为自行安排`);
+        render();
+      } catch (err) {
+        showToast(`批量设置失败：${err.message || err}`);
+      }
+      break;
+    }
+
+    case 'tf-staff-self-scatter': {
+      const tid = target.getAttribute('data-id');
+      if (!tid) return;
+      const board = state.logisticsBoards?.[tid];
+      if (!board) return;
+      const model = buildTransferModel(board);
+      const items = model.scatterItems
+        .filter((it) => Number(it.guest.is_staff || 0) === 1 && it.mode !== 'self')
+        .map((it) => ({ block_id: it.blockId, guest_id: it.guestId, mode: 'self', note: '员工自行安排' }));
+      if (!items.length) return;
+      try {
+        const res = await callAppTool('app_logistics_transfer_action', {
+          task_id: tid,
+          action: 'batch_guest_override',
+          payload: { items },
+        });
+        if (res?.logistics_board) state.logisticsBoards[tid] = res.logistics_board;
+        showToast(`已将 ${items.length} 位零散员工设为自行安排`);
+        render();
+      } catch (err) {
+        showToast(`批量设置失败：${err.message || err}`);
+      }
       break;
     }
 
@@ -4330,6 +4596,32 @@ window.addEventListener('focus', () => {
   });
   document.addEventListener('input', (ev) => {
     const el = ev.target;
+    if (el && el.matches && el.matches('[data-tf-field]')) {
+      const field = el.getAttribute('data-tf-field');
+      const bid = el.getAttribute('data-block');
+      if (field && bid) {
+        const tid = state.activeProjectId;
+        const board = state.logisticsBoards?.[tid];
+        const existing = state.transferDraftByBlock[bid] || board?.transfer_plans?.[bid] || { mode: 'bus', bus_ids: [] };
+        state.transferDraftByBlock[bid] = {
+          mode: existing.mode || 'bus',
+          bus_ids: Array.isArray(existing.bus_ids) ? existing.bus_ids.slice() : [],
+          custom_vehicle: existing.custom_vehicle || '',
+          depart_time: existing.depart_time || '',
+          leader: existing.leader || '',
+          note: existing.note || '',
+          [field]: el.value,
+        };
+      }
+      return;
+    }
+    if (el && el.matches && el.matches('[data-tf-fleet-field]')) {
+      const field = el.getAttribute('data-tf-fleet-field');
+      if (field) {
+        state.transferFleetDraft = { ...(state.transferFleetDraft || {}), [field]: el.value };
+      }
+      return;
+    }
     if (el && el.matches && el.matches('.lg-composer-input[data-lg-note-key]')) {
       const k = el.getAttribute('data-lg-note-key');
       if (k) state.logisticsNoteDrafts[k] = el.value;
@@ -4657,6 +4949,23 @@ window.addEventListener('focus', () => {
     if (el.matches('select[data-lg-att-id]')) {
       const tid = el.getAttribute('data-lg-att-id');
       if (tid) { state.logisticsAttFilter[tid] = el.value || ''; state.logisticsPage[tid] = 1; render(); }
+      return;
+    }
+    if (el.matches('select[data-tf-guest-ov]')) {
+      const tid = el.getAttribute('data-id');
+      const bid = el.getAttribute('data-block');
+      const gid = el.getAttribute('data-gid');
+      const mode = el.value;
+      if (tid && bid && gid) {
+        callAppTool('app_logistics_transfer_action', {
+          task_id: tid,
+          action: 'set_guest_override',
+          payload: { block_id: bid, guest_id: gid, mode, note: '' },
+        }).then((res) => {
+          if (res?.logistics_board) state.logisticsBoards[tid] = res.logistics_board;
+          render();
+        }).catch((err) => showToast(`更新失败：${err.message || err}`));
+      }
       return;
     }
     if (el.matches('select[data-lg-flight-id]')) {

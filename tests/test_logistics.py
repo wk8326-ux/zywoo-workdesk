@@ -1533,5 +1533,82 @@ class LogisticsEngineTests(unittest.TestCase):
         self.assertEqual(len(arr_tr2["legs"]), 2)
         self.assertEqual(board2["guest_trip_windows"][gid]["check_in"], "2026-12-25")
 
+
+    def test_v1134_transfer_actions_fleet_plans_overrides_and_export(self) -> None:
+        """v1.1.34: Fleet CRUD, block-level transfer plans, per-guest overrides, and 2-sheet Excel export."""
+        t = self.storage.create_task(title="接送机测试项目", workspace_dir=str(self.ws))
+        tid = t["id"]
+        store = self.storage.logistics
+        store.upsert_items(
+            tid,
+            "guests",
+            [
+                {"guest_id": "g1", "name": "张客", "dept": "一部", "is_staff": 0, "attendance_status": "confirmed"},
+                {"guest_id": "g2", "name": "李客", "dept": "一部", "is_staff": 0, "attendance_status": "confirmed"},
+                {"guest_id": "g3", "name": "王员", "dept": "接待组", "is_staff": 1, "attendance_status": "confirmed"},
+            ],
+        )
+        store.upsert_items(
+            tid,
+            "trips",
+            [
+                {"trip_id": "tr1", "guest_id": "g1", "direction": "arrival", "trip_date": "2026-12-23", "trip_time": "10:15", "transport_no": "CA1643", "route": "首都T3-太平T2"},
+                {"trip_id": "tr2", "guest_id": "g2", "direction": "arrival", "trip_date": "2026-12-23", "trip_time": "10:15", "transport_no": "CA1643", "route": "首都T3-太平T2"},
+                {"trip_id": "tr3", "guest_id": "g3", "direction": "arrival", "trip_date": "2026-12-23", "trip_time": "10:15", "transport_no": "CA1643", "route": "首都T3-太平T2"},
+            ],
+        )
+
+        # 1. Add fleet vehicle
+        r_add = self.storage.logistics_transfer_action(tid, "add_vehicle", {"id": "bus_1", "name": "1号大巴", "seats": 45, "plate": "黑N·A1001", "driver": "王师傅"})
+        self.assertEqual(r_add["status"], "added")
+        self.assertEqual(r_add["count"], 1)
+
+        # 2. Save block plan
+        bid = "2026-12-23|arrival|太平T2|CA1643"
+        r_plan = self.storage.logistics_transfer_action(
+            tid,
+            "save_block_plan",
+            {"block_id": bid, "mode": "bus", "bus_ids": ["bus_1"], "depart_time": "10:45", "leader": "刘导", "note": "T2出口集合"},
+        )
+        self.assertEqual(r_plan["status"], "saved")
+
+        # 3. Batch staff override (g3 -> self)
+        r_ov = self.storage.logistics_transfer_action(
+            tid,
+            "batch_guest_override",
+            {"items": [{"block_id": bid, "guest_id": "g3", "mode": "self", "note": "员工自行安排"}]},
+        )
+        self.assertEqual(r_ov["updated"], 1)
+
+        board = store.get_board(tid)
+        self.assertEqual(len(board["transfer_fleet"]), 1)
+        self.assertIn(bid, board["transfer_plans"])
+        self.assertIn(f"{bid}::g3", board["transfer_guest_overrides"])
+
+        # 4. Export 2-sheet Excel for transfers
+        out_dir = self.ws / "exports_v1134"
+        files = store.export_excel(tid, out_dir, kind="transfers")
+        self.assertEqual(len(files), 1)
+        xlsx_path = Path(files[0])
+        self.assertTrue(xlsx_path.exists())
+        try:
+            import openpyxl  # type: ignore
+            wb = openpyxl.load_workbook(xlsx_path)
+            self.assertEqual(wb.sheetnames, ["大巴批次派车单", "零散及特殊接送明细表"])
+            ws1 = wb["大巴批次派车单"]
+            self.assertEqual(ws1.max_row, 2)
+            self.assertIn("1号大巴", str(ws1.cell(2, 9).value))
+            self.assertEqual(str(ws1.cell(2, 7).value), "2")  # 2 riders after g3 override
+            ws2 = wb["零散及特殊接送明细表"]
+            self.assertGreaterEqual(ws2.max_row, 2)
+        except ImportError:
+            pass
+
+        # 5. Delete vehicle prunes bus_ids in transfer_plans
+        r_del = self.storage.logistics_transfer_action(tid, "delete_vehicle", {"id": "bus_1"})
+        self.assertEqual(r_del["count"], 0)
+        board2 = store.get_board(tid)
+        self.assertEqual(board2["transfer_plans"][bid]["bus_ids"], [])
+
 if __name__ == "__main__":
     unittest.main()

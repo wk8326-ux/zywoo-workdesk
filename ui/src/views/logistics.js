@@ -1,4 +1,5 @@
 import { icon } from '../icons.js';
+import { renderTransfersSubView } from './transfers.js';
 import { esc, formatElapsed, renderMarkdownLite, state } from '../state.js';
 
 const ICON_LOCK_CLOSED = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>`;
@@ -107,8 +108,8 @@ function renderLinkageBanner(project, cancelledOccupied) {
 }
 
 function renderExportMenu(project, activeTab) {
-  const labelMap = { trips: '导出行程表', rooms: '导出分房表', meals: '导出排桌表' };
-  const curKind = activeTab === 'trips' ? 'trips' : activeTab === 'rooms' ? 'rooms' : 'meals';
+  const labelMap = { trips: '导出航班表', transfers: '导出派车单', rooms: '导出分房表', meals: '导出排桌表' };
+  const curKind = activeTab === 'trips' ? 'trips' : activeTab === 'transfers' ? 'transfers' : activeTab === 'rooms' ? 'rooms' : 'meals';
   return `
     <button type="button" class="btn-secondary btn-xs" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="${curKind}" data-tip="${labelMap[activeTab] || '导出当前板块表格'}">${icon('external')} <span>${labelMap[activeTab] || '导出'}</span></button>
   `;
@@ -162,6 +163,7 @@ function renderDomainInputBar(project, activeTab) {
   const staged = state.drafts.projectStagedFiles?.[project.id] || [];
   const placeholderMap = {
     trips: '粘贴零碎航班微信文字，或附机票截图，直接发给 AGY 规范入库…',
+    transfers: '输入接送机排车要求、大巴车牌或司机信息，直接发给 AGY 整理…',
     rooms: '输入特殊合住/单住/房号要求（如：A和B住一屋），直接发给 AGY 整理…',
     meals: '输入用餐/忌口/排桌要求，直接发给 AGY 整理…',
   };
@@ -1992,13 +1994,6 @@ export function renderLogisticsSubView(project, activeTab) {
               </th>
               <th>时间</th>
               <th>出发-到达</th>
-              <th>
-                <select class="lg-th-select ${tfFilter ? 'is-filtered' : ''}" data-lg-tf-id="${esc(project.id)}" title="按${tfLabel}派车状态筛选">
-                  <option value="">${tfLabel}安排 ▾</option>
-                  <option value="assigned" ${tfFilter === 'assigned' ? 'selected' : ''}>已派车</option>
-                  <option value="unassigned" ${tfFilter === 'unassigned' ? 'selected' : ''}>未派车</option>
-                </select>
-              </th>
               <th class="lg-th-center">备注</th>
             </tr>
           </thead>
@@ -2027,13 +2022,12 @@ export function renderLogisticsSubView(project, activeTab) {
                 <td class="tabular lg-nowrap">${noCellHtml}</td>
                 <td class="tabular lg-nowrap">${esc(r.tr?.trip_time || '—')}</td>
                 <td class="lg-route-cell" ${routeVal ? `data-tip="${esc(routeVal)}"` : ''}>${esc(routeVal || '—')}</td>
-                <td class="lg-nowrap">${r.tf ? esc(r.tf.label || r.tf.transfer_id) : '<span class="meta-caption">未派车</span>'}</td>
                 <td class="lg-remark-ico-cell">
                   ${noteTip ? `<span class="lg-remark-ico" data-tip="${esc(noteTip)}">${icon('file')}</span>` : '<span class="meta-caption">—</span>'}
                 </td>
               </tr>
               `;
-            }).join('') : `<tr><td colspan="8" class="meta-caption" style="text-align:center;padding:16px;">当前筛选条件下暂无人员</td></tr>`}
+            }).join('') : `<tr><td colspan="7" class="meta-caption" style="text-align:center;padding:16px;">当前筛选条件下暂无人员</td></tr>`}
           </tbody>
         </table>
       </div>
@@ -2054,33 +2048,9 @@ export function renderLogisticsSubView(project, activeTab) {
         </div>
       </div>
 
-      ${dirTransfers.length > 0 ? `
-        <div class="lg-subhead"><span>${tfLabel}车次（${dirTransfers.length}）</span></div>
-        <div class="lg-card-grid">
-          ${dirTransfers.map((tf) => {
-            const wxText = buildTransferWechatText(tf, guestMap, tripMap);
-            return `
-              <div class="lg-card">
-                <div class="lg-card-head">
-                  <div class="lg-card-title"><span>${esc(tf.label || tf.transfer_id)}</span></div>
-                  <span class="meta-caption tabular">${(tf.slots || []).length}/${tf.capacity}</span>
-                </div>
-                <div class="lg-card-meta">${esc([tf.depart_time, tf.pickup_point, tf.driver_name, tf.driver_phone].filter(Boolean).join(' · ') || '待补充发车信息')}</div>
-                <div class="lg-slot-chips">
-                  ${(tf.slots || []).map((sl) => sl.type === 'placeholder'
-                    ? `<span class="lg-slot-chip is-ph">${esc(sl.label)}</span>`
-                    : `<span class="lg-slot-chip">${esc(guestMap[sl.guest_id]?.name || sl.guest_id)}</span>`
-                  ).join('')}
-                </div>
-                <div class="lg-card-foot">
-                  <button type="button" class="btn-ghost-xs" data-action="copy-text" data-copy="${esc(wxText)}">复制微信通知</button>
-                </div>
-              </div>
-            `;
-          }).join('')}
-        </div>
-      ` : ''}
     `;
+  } else if (activeTab === 'transfers') {
+    bodyHtml = renderTransfersSubView(project, board);
   } else if (activeTab === 'meals') {
     bodyHtml = `
       <div class="lg-toolbar">

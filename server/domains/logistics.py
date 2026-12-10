@@ -814,6 +814,57 @@ _FLIGHT_CODE_RE = re.compile(r"(?<![A-Z0-9])([A-Z]{2}|[A-Z]\d|\d[A-Z])0*(\d{3,4}
 _TRAIN_PREFIX_SINGLE = set("GDCKTZYSLV")
 
 
+
+def _write_xlsx_sheets(path: Path, sheets: list[tuple[str, list[list[str]]]]) -> None:
+    """Write a multi-sheet .xlsx workbook using openpyxl if available, else fallback to first sheet."""
+    if not sheets:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        import openpyxl  # type: ignore
+        from openpyxl.styles import Font, PatternFill  # type: ignore
+
+        wb = openpyxl.Workbook()
+        header_fill = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
+        header_font = Font(bold=True)
+        for s_idx, (sheet_name, rows) in enumerate(sheets):
+            ws = wb.active if s_idx == 0 else wb.create_sheet()
+            ws.title = (sheet_name or f"Sheet{s_idx + 1}")[:31]
+            for r_idx, row in enumerate(rows, 1):
+                for c_idx, val in enumerate(row, 1):
+                    cell = ws.cell(row=r_idx, column=c_idx, value=str(val))
+                    if r_idx == 1:
+                        cell.fill = header_fill
+                        cell.font = header_font
+        wb.save(path)
+        return
+    except Exception:
+        pass
+    _write_xlsx_table(path, sheets[0][0], sheets[0][1])
+
+
+def _extract_transfer_station(tr: dict[str, Any]) -> str:
+    """Derive a clean arrival/departure hub label from trip route/terminal/transport_no."""
+    no = str(tr.get("transport_no") or "").strip().upper()
+    route = str(tr.get("route") or "").strip()
+    term = str(tr.get("terminal") or "").strip()
+    direction = str(tr.get("direction") or "arrival").strip()
+    if route:
+        parts = [x.strip() for x in re.split(r"[-—–→>至到]+", route) if x.strip()]
+        if len(parts) >= 2:
+            pick = parts[-1] if direction != "departure" else parts[0]
+            if pick:
+                return pick[:18]
+        elif len(parts) == 1 and parts[0]:
+            return parts[0][:18]
+    if term:
+        return term[:18]
+    if re.match(r"^[GDCZTK]\d+", no):
+        return "高铁/火车站"
+    if no:
+        return "机场"
+    return "待定站点"
+
 def _split_transport_codes(raw_no: str) -> list[tuple[str, str]]:
     """Split raw transport_no (including connecting legs like 'CA1643 / EU2795' or 'G213/G108') into (kind, code)."""
     s = str(raw_no or "").upper()
@@ -5300,6 +5351,170 @@ class LogisticsStore:
 
         raise ValueError(f"未知房间操作：{action}")
 
+    def _load_meta_json(self, conn: sqlite3.Connection, key: str, default: Any) -> Any:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        if not row or not row["value"]:
+            return default
+        try:
+            val = json.loads(row["value"])
+            return val if val is not None else default
+        except Exception:
+            return default
+
+    def _save_meta_json(self, conn: sqlite3.Connection, key: str, value: Any) -> None:
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, json.dumps(value, ensure_ascii=False)),
+        )
+
+    def transfer_action(self, task_id: str, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Manage fleet vehicles, block-level transfer plans, and per-guest transfer overrides."""
+        data = payload or {}
+        act = str(action or "").strip()
+        now = _now_iso()
+
+        with self._connect(task_id) as conn:
+            if act == "save_fleet":
+                raw_fleet = data.get("fleet") if isinstance(data.get("fleet"), list) else []
+                clean: list[dict[str, Any]] = []
+                for idx, item in enumerate(raw_fleet):
+                    if not isinstance(item, dict):
+                        continue
+                    name = str(item.get("name") or "").strip()
+                    if not name:
+                        continue
+                    vid = str(item.get("id") or f"veh_{uuid.uuid4().hex[:6]}").strip()
+                    try:
+                        seats = max(1, min(99, int(item.get("seats") or 45)))
+                    except Exception:
+                        seats = 45
+                    clean.append({
+                        "id": vid,
+                        "name": name,
+                        "seats": seats,
+                        "plate": str(item.get("plate") or "").strip(),
+                        "driver": str(item.get("driver") or "").strip(),
+                        "phone": str(item.get("phone") or "").strip(),
+                    })
+                self._save_meta_json(conn, "transfer_fleet", clean)
+                return {"status": "saved", "count": len(clean)}
+
+            if act == "add_vehicle":
+                fleet = self._load_meta_json(conn, "transfer_fleet", [])
+                if not isinstance(fleet, list):
+                    fleet = []
+                name = str(data.get("name") or "").strip()
+                if not name:
+                    raise ValueError("请输入车辆名称（如 1号大巴）")
+                try:
+                    seats = max(1, min(99, int(data.get("seats") or 45)))
+                except Exception:
+                    seats = 45
+                veh = {
+                    "id": str(data.get("id") or f"veh_{uuid.uuid4().hex[:6]}").strip(),
+                    "name": name,
+                    "seats": seats,
+                    "plate": str(data.get("plate") or "").strip(),
+                    "driver": str(data.get("driver") or "").strip(),
+                    "phone": str(data.get("phone") or "").strip(),
+                }
+                fleet.append(veh)
+                self._save_meta_json(conn, "transfer_fleet", fleet)
+                return {"status": "added", "vehicle": veh, "count": len(fleet)}
+
+            if act == "delete_vehicle":
+                vid = str(data.get("id") or "").strip()
+                fleet = self._load_meta_json(conn, "transfer_fleet", [])
+                if not isinstance(fleet, list):
+                    fleet = []
+                next_fleet = [v for v in fleet if str(v.get("id") or "") != vid]
+                self._save_meta_json(conn, "transfer_fleet", next_fleet)
+                plans = self._load_meta_json(conn, "transfer_plans", {})
+                if isinstance(plans, dict):
+                    changed = False
+                    for bid, pl in plans.items():
+                        if isinstance(pl, dict) and isinstance(pl.get("bus_ids"), list) and vid in pl["bus_ids"]:
+                            pl["bus_ids"] = [x for x in pl["bus_ids"] if x != vid]
+                            changed = True
+                    if changed:
+                        self._save_meta_json(conn, "transfer_plans", plans)
+                return {"status": "deleted", "id": vid, "count": len(next_fleet)}
+
+            if act == "save_block_plan":
+                bid = str(data.get("block_id") or "").strip()
+                if not bid:
+                    raise ValueError("缺少批次标识 block_id")
+                plans = self._load_meta_json(conn, "transfer_plans", {})
+                if not isinstance(plans, dict):
+                    plans = {}
+                if data.get("clear"):
+                    plans.pop(bid, None)
+                    self._save_meta_json(conn, "transfer_plans", plans)
+                    return {"status": "cleared", "block_id": bid}
+                mode = str(data.get("mode") or "bus").strip()
+                if mode not in ("bus", "car", "self", "host"):
+                    mode = "bus"
+                bus_ids = [str(x).strip() for x in (data.get("bus_ids") or []) if str(x).strip()]
+                plans[bid] = {
+                    "mode": mode,
+                    "bus_ids": bus_ids if mode == "bus" else [],
+                    "custom_vehicle": str(data.get("custom_vehicle") or "").strip(),
+                    "depart_time": str(data.get("depart_time") or "").strip(),
+                    "leader": str(data.get("leader") or "").strip(),
+                    "note": str(data.get("note") or "").strip(),
+                    "updated_at": now,
+                }
+                self._save_meta_json(conn, "transfer_plans", plans)
+                return {"status": "saved", "block_id": bid, "plan": plans[bid]}
+
+            if act == "set_guest_override":
+                bid = str(data.get("block_id") or "").strip()
+                gid = str(data.get("guest_id") or "").strip()
+                if not bid or not gid:
+                    raise ValueError("缺少批次或人员标识")
+                overrides = self._load_meta_json(conn, "transfer_guest_overrides", {})
+                if not isinstance(overrides, dict):
+                    overrides = {}
+                key = f"{bid}::{gid}"
+                mode = str(data.get("mode") or "").strip()
+                note = str(data.get("note") or "").strip()
+                if not mode or mode == "follow":
+                    overrides.pop(key, None)
+                else:
+                    if mode not in ("bus", "car", "self", "host"):
+                        mode = "self"
+                    overrides[key] = {"mode": mode, "note": note, "updated_at": now}
+                self._save_meta_json(conn, "transfer_guest_overrides", overrides)
+                return {"status": "saved", "key": key}
+
+            if act == "batch_guest_override":
+                items = data.get("items") if isinstance(data.get("items"), list) else []
+                overrides = self._load_meta_json(conn, "transfer_guest_overrides", {})
+                if not isinstance(overrides, dict):
+                    overrides = {}
+                updated = 0
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    bid = str(it.get("block_id") or "").strip()
+                    gid = str(it.get("guest_id") or "").strip()
+                    if not bid or not gid:
+                        continue
+                    key = f"{bid}::{gid}"
+                    mode = str(it.get("mode") or "").strip()
+                    note = str(it.get("note") or "").strip()
+                    if not mode or mode == "follow":
+                        overrides.pop(key, None)
+                    else:
+                        if mode not in ("bus", "car", "self", "host"):
+                            mode = "self"
+                        overrides[key] = {"mode": mode, "note": note, "updated_at": now}
+                    updated += 1
+                self._save_meta_json(conn, "transfer_guest_overrides", overrides)
+                return {"status": "saved", "updated": updated}
+
+        raise ValueError(f"未知接送机操作：{action}")
+
     # ------------------------------------------------------------------
     # Board Snapshot & Excel Exports
     # ------------------------------------------------------------------
@@ -5341,6 +5556,15 @@ class LogisticsStore:
                     room_undo_depth = len(ud_list) if isinstance(ud_list, list) else 0
                 except Exception:
                     room_undo_depth = 0
+            transfer_fleet = self._load_meta_json(conn, "transfer_fleet", [])
+            if not isinstance(transfer_fleet, list):
+                transfer_fleet = []
+            transfer_plans = self._load_meta_json(conn, "transfer_plans", {})
+            if not isinstance(transfer_plans, dict):
+                transfer_plans = {}
+            transfer_guest_overrides = self._load_meta_json(conn, "transfer_guest_overrides", {})
+            if not isinstance(transfer_guest_overrides, dict):
+                transfer_guest_overrides = {}
 
         for col_list in (transfers, rooms, meals):
             for item in col_list:
@@ -5467,6 +5691,9 @@ class LogisticsStore:
             "guests": guests,
             "trips": trips,
             "transfers": transfers,
+            "transfer_fleet": transfer_fleet,
+            "transfer_plans": transfer_plans,
+            "transfer_guest_overrides": transfer_guest_overrides,
             "rooms": rooms,
             "meals": meals,
             "conflicts": conflicts,
@@ -5509,26 +5736,126 @@ class LogisticsStore:
             exported.append(str(p))
 
         if kind in ("all", "transfers"):
-            rows = [["方向", "车次", "发车时间", "上车点", "司机", "电话", "座位", "乘车人（含占位）"]]
-            for tf in board["transfers"]:
-                names = [
-                    guest_map.get(sl["guest_id"], {}).get("name", sl["guest_id"])
-                    if sl["type"] == "guest"
-                    else f"[{sl['label']}]"
-                    for sl in tf["slots"]
-                ]
-                rows.append([
-                    "接机" if tf["direction"] == "pickup" else "送机",
-                    tf["label"] or tf["transfer_id"],
-                    tf["depart_time"],
-                    tf["pickup_point"],
-                    tf["driver_name"],
-                    tf["driver_phone"],
-                    f"{len(tf['slots'])}/{tf['capacity']}",
-                    "、".join(names),
-                ])
+            tf_plans = board.get("transfer_plans") or {}
+            tf_overrides = board.get("transfer_guest_overrides") or {}
+            tf_fleet = board.get("transfer_fleet") or []
+            fleet_map = {str(v.get("id") or ""): v for v in tf_fleet if isinstance(v, dict)}
+            active_gids = {g["guest_id"] for g in board["guests"] if g.get("attendance_status") != "cancelled"}
+            dated_trips = [
+                tr for tr in board["trips"]
+                if tr.get("guest_id") in active_gids and str(tr.get("trip_date") or "").strip()
+            ]
             p = out_dir / "接送机派车单.xlsx"
-            _write_xlsx_table(p, "接送机派车单", rows)
+            if dated_trips or tf_plans:
+                mode_lbl = {"bus": "大巴批次", "car": "单独派车", "self": "自行安排", "host": "交由邀请人"}
+                blocks_map: dict[str, dict[str, Any]] = {}
+                for tr in dated_trips:
+                    day = str(tr.get("trip_date") or "").strip()
+                    direction = "departure" if tr.get("direction") == "departure" else "arrival"
+                    station = _extract_transfer_station(tr)
+                    code = str(tr.get("transport_no") or "").strip() or "未填车次"
+                    bid = f"{day}|{direction}|{station}|{code}"
+                    blk = blocks_map.setdefault(bid, {
+                        "block_id": bid,
+                        "day": day,
+                        "direction": direction,
+                        "station": station,
+                        "code": code,
+                        "time": str(tr.get("trip_time") or "").strip(),
+                        "guest_ids": [],
+                    })
+                    if not blk["time"] and tr.get("trip_time"):
+                        blk["time"] = str(tr.get("trip_time")).strip()
+                    if tr["guest_id"] not in blk["guest_ids"]:
+                        blk["guest_ids"].append(tr["guest_id"])
+
+                batch_rows = [["日期", "方向", "站点/机场", "航班/车次", "时刻", "总人数", "随车人数", "安排方式", "大巴/车辆", "核定座位", "发车时间", "跟车人", "备注", "随车人员名单"]]
+                scatter_rows = [["日期", "方向", "站点/机场", "航班/车次", "姓名", "部门", "身份", "归类原因", "处理方式", "备注"]]
+                for blk in sorted(blocks_map.values(), key=lambda x: (x["day"], 0 if x["direction"] == "arrival" else 1, x["time"] or "99:99", x["station"], x["code"])):
+                    bid = blk["block_id"]
+                    pl = tf_plans.get(bid) if isinstance(tf_plans.get(bid), dict) else {}
+                    mode = str(pl.get("mode") or "")
+                    bus_ids = pl.get("bus_ids") if isinstance(pl.get("bus_ids"), list) else []
+                    bus_objs = [fleet_map[x] for x in bus_ids if x in fleet_map]
+                    seats_sum = sum(int(v.get("seats") or 0) for v in bus_objs)
+                    veh_parts = [f"{v.get('name', '')}({v.get('plate', '')})" if v.get("plate") else str(v.get("name", "")) for v in bus_objs]
+                    if pl.get("custom_vehicle"):
+                        veh_parts.append(str(pl["custom_vehicle"]))
+                    riders = []
+                    for gid in blk["guest_ids"]:
+                        ov = tf_overrides.get(f"{bid}::{gid}")
+                        g = guest_map.get(gid) or {}
+                        role_s = "员工" if int(g.get("is_staff") or 0) == 1 else "客户"
+                        if isinstance(ov, dict) and ov.get("mode"):
+                            scatter_rows.append([
+                                blk["day"],
+                                "接机" if blk["direction"] == "arrival" else "送机",
+                                blk["station"],
+                                blk["code"],
+                                g.get("name") or gid,
+                                g.get("dept") or "",
+                                role_s,
+                                "批次内例外",
+                                mode_lbl.get(ov.get("mode"), ov.get("mode")),
+                                ov.get("note") or "",
+                            ])
+                        else:
+                            riders.append(g.get("name") or gid)
+                    if len(blk["guest_ids"]) < 6 or mode in ("car", "self", "host"):
+                        for gid in blk["guest_ids"]:
+                            if f"{bid}::{gid}" in tf_overrides:
+                                continue
+                            g = guest_map.get(gid) or {}
+                            role_s = "员工" if int(g.get("is_staff") or 0) == 1 else "客户"
+                            scatter_rows.append([
+                                blk["day"],
+                                "接机" if blk["direction"] == "arrival" else "送机",
+                                blk["station"],
+                                blk["code"],
+                                g.get("name") or gid,
+                                g.get("dept") or "",
+                                role_s,
+                                "零散小批次" if len(blk["guest_ids"]) < 6 else "非大巴批次",
+                                mode_lbl.get(mode, "待安排") if mode else "待安排",
+                                pl.get("note") or "",
+                            ])
+                    batch_rows.append([
+                        blk["day"],
+                        "接机" if blk["direction"] == "arrival" else "送机",
+                        blk["station"],
+                        blk["code"],
+                        blk["time"],
+                        str(len(blk["guest_ids"])),
+                        str(len(riders)),
+                        mode_lbl.get(mode, "待安排") if mode else "待安排",
+                        "、".join(veh_parts),
+                        str(seats_sum) if seats_sum else "",
+                        pl.get("depart_time") or "",
+                        pl.get("leader") or "",
+                        pl.get("note") or "",
+                        "、".join(riders),
+                    ])
+                _write_xlsx_sheets(p, [("大巴批次派车单", batch_rows), ("零散及特殊接送明细表", scatter_rows)])
+            else:
+                rows = [["方向", "车次", "发车时间", "上车点", "司机", "电话", "座位", "乘车人（含占位）"]]
+                for tf in board["transfers"]:
+                    names = [
+                        guest_map.get(sl["guest_id"], {}).get("name", sl["guest_id"])
+                        if sl["type"] == "guest"
+                        else f"[{sl['label']}]"
+                        for sl in tf["slots"]
+                    ]
+                    rows.append([
+                        "接机" if tf["direction"] == "pickup" else "送机",
+                        tf["label"] or tf["transfer_id"],
+                        tf["depart_time"],
+                        tf["pickup_point"],
+                        tf["driver_name"],
+                        tf["driver_phone"],
+                        f"{len(tf['slots'])}/{tf['capacity']}",
+                        "、".join(names),
+                    ])
+                _write_xlsx_table(p, "接送机派车单", rows)
             exported.append(str(p))
 
         if kind in ("all", "rooms"):
