@@ -162,6 +162,8 @@ export const state = {
   fieldReportModal: null,
   tripEditModal: null,
   reconcileModal: null,
+  syncAlertsOpen: false,
+  backfillQueueOpen: false,
   deptDrafts: {},
   editingDeptNodeId: '',
 

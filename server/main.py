@@ -971,6 +971,31 @@ def create_server(data_dir: Path, html_path: Path, web_port: int = DEFAULT_WEB_P
         except Exception as exc:
             return _error_result(str(exc))
 
+    @mcp.tool(name="app_resolve_sync_alert", meta=APP_ONLY_META)
+    def app_resolve_sync_alert(
+        task_id: str,
+        alert_id: str,
+        note: str = "",
+    ) -> types.CallToolResult:
+        try:
+            res = storage.resolve_logistics_sync_alert(task_id, alert_id, note=note)
+            board = storage.get_logistics_board(task_id)
+            return _ok_result("sync_alert_resolved", {"resolve_result": res, "logistics_board": board})
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_resolve_backfill", meta=APP_ONLY_META)
+    def app_resolve_backfill(
+        task_id: str,
+        item_id: str,
+    ) -> types.CallToolResult:
+        try:
+            res = storage.resolve_logistics_backfill(task_id, item_id)
+            board = storage.get_logistics_board(task_id)
+            return _ok_result("backfill_resolved", {"resolve_result": res, "logistics_board": board})
+        except Exception as exc:
+            return _error_result(str(exc))
+
     @mcp.tool(name="app_archive_logistics_guests", meta=APP_ONLY_META)
     def app_archive_logistics_guests(
         task_id: str,

@@ -2932,8 +2932,30 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
 
     def get_logistics_board(self, task_id: str, view: str = "overview") -> dict[str, Any]:
         with self._tasks_lock():
-            if self.get_task(task_id) is None:
+            task = self.get_task(task_id)
+            if task is None:
                 raise KeyError(f"Task not found: {task_id}")
+            master_path = self._resolve_master_path(task)
+            vers = task.get("versions") or []
+            latest_v = int(vers[-1].get("version") or len(vers)) if vers else 0
+            start_at = str(task.get("start_at") or "")
+            due_at = str(task.get("due_at") or "")
+            task_title = str(task.get("title") or "")
+        if master_path:
+            try:
+                mp_obj = Path(master_path)
+                if mp_obj.exists():
+                    cur_mtime = int(mp_obj.stat().st_mtime_ns)
+                    with self.logistics._connect(task_id) as conn:
+                        last_mtime = int(self.logistics._load_meta_json(conn, "last_master_mtime_ns", 0) or 0)
+                        has_baseline = self.logistics._load_meta_json(conn, "master_sync_baseline", None) is not None
+                    if has_baseline and last_mtime > 0 and cur_mtime != last_mtime:
+                        self.logistics.sync_guests_from_master(task_id, mp_obj, master_version=latest_v)
+                        self.logistics.sync_trips_from_master(
+                            task_id, mp_obj, start_at=start_at, due_at=due_at, task_title=task_title
+                        )
+            except Exception:
+                pass
         return self.logistics.get_board(task_id, view=view)
 
     def set_logistics_colors(self, task_id: str, colors: dict[str, str]) -> dict[str, str]:
@@ -3058,6 +3080,18 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
             transport_no=transport_no,
             trip_date=trip_date,
         )
+
+    def resolve_logistics_sync_alert(self, task_id: str, alert_id: str, note: str = "") -> dict[str, Any]:
+        with self._tasks_lock():
+            if self.get_task(task_id) is None:
+                raise KeyError(f"Task not found: {task_id}")
+        return self.logistics.resolve_sync_alert(task_id, alert_id, note=note)
+
+    def resolve_logistics_backfill(self, task_id: str, item_id: str) -> dict[str, Any]:
+        with self._tasks_lock():
+            if self.get_task(task_id) is None:
+                raise KeyError(f"Task not found: {task_id}")
+        return self.logistics.resolve_backfill_item(task_id, item_id)
 
     def archive_logistics_guests(self, task_id: str, guest_ids: list[str]) -> dict[str, Any]:
         with self._tasks_lock():

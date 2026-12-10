@@ -717,12 +717,13 @@ def test_v1143_web_bridge_rbac_and_export_isolation(tmp_path: Path) -> None:
 
 
 
-def test_v1145_master_reconcile_and_orphan_archive(tmp_path: Path) -> None:
+
+def test_v1145_v1146_ssot_master_sync_reconcile_and_backfill(tmp_path: Path) -> None:
     import openpyxl
     from server.web_bridge import authorize_lan_tool_call, _filter_logistics_board_for_account
 
     st = WorkdeskStorage(tmp_path / "data")
-    task = st.create_task(title="2026黑河校核测试", start_at="2026-07-01", due_at="2026-07-05")
+    task = st.create_task(title="2026黑河SSOT测试", start_at="2026-07-01", due_at="2026-07-05")
     tid = task["id"]
 
     wb_path = tmp_path / "master_v1.xlsx"
@@ -737,77 +738,100 @@ def test_v1145_master_reconcile_and_orphan_archive(tmp_path: Path) -> None:
 
     r1 = st.logistics.sync_guests_from_master(tid, wb_path, master_version=1)
     assert r1["master_count"] == 3
-    assert r1["total_guests"] == 3
+    assert r1["confirmed_guests"] == 3
     assert r1["skipped_summary"] == 1
-    assert r1["orphan_count"] == 0
+    st.logistics.sync_trips_from_master(tid, wb_path, start_at="2026-07-01", due_at="2026-07-05")
 
+    # Assign room to 王五 and seal day 2026-07-01 (day 2026-07-02 unsealed)
     st.logistics.save_hotels_config(
         tid,
         [{"id": "h1", "name": "主酒店", "roomTypes": [{"id": "king", "name": "大床房", "cap": 1, "count": 2, "unit_price": 300}]}],
         sync_rooms=True,
     )
     b1 = st.get_logistics_board(tid)
-    assert b1["master_reconcile"]["has_mismatch"] is False
     wang_id = next(g["guest_id"] for g in b1["guests"] if g["name"] == "王五")
+    zhang_id = next(g["guest_id"] for g in b1["guests"] if g["name"] == "张三")
     room_id = b1["rooms"][0]["room_id"]
     st.logistics.room_action(tid, "place_guest_stay", {
         "room_id": room_id, "guest_id": wang_id, "check_in": "2026-07-01", "check_out": "2026-07-03",
     })
     st.logistics.room_action(tid, "close_day", {"day": "2026-07-01", "hotel_id": "h1", "force": True})
 
-    # Master v2: remove 王五, change 李四's dept to 品牌部 (creating a duplicate/orphan)
+    # Trips manager manually edits 张三's departure flight -> pushes to silent backfill queue
+    st.upsert_logistics_items(tid, "trips", [{
+        "guest_id": zhang_id,
+        "direction": "departure",
+        "trip_date": "2026-07-04",
+        "transport_no": "CA1009",
+        "trip_time": "18:00",
+    }], actor="human")
+    b_bf = st.get_logistics_board(tid)
+    assert len(b_bf["master_backfill_queue"]) == 1
+    assert b_bf["master_backfill_queue"][0]["kind"] == "trip_edited"
+
+    # Master v2: remove 王五, change 张三's departure to CA1008 (even though human_edited -> SSOT overwrites!)
     wb2 = openpyxl.Workbook()
     ws2 = wb2.active
     ws2.append(["姓名", "部门", "性别", "去程时间", "去程航班", "返程时间", "返程航班"])
-    ws2.append(["张三", "研发部", "男", "2026-07-01 10:00", "CA1001", "2026-07-03 15:00", "CA1002"])
-    ws2.append(["李四", "品牌部", "男", "2026-07-01 11:00", "CA1001", "2026-07-03 16:00", "CA1002"])
+    ws2.append(["张三", "研发部", "男", "2026-07-01 10:00", "CA1001", "2026-07-04 14:20", "CA1008"])
+    ws2.append(["李四", "市场部", "男", "2026-07-01 11:00", "CA1001", "2026-07-03 16:00", "CA1002"])
     wb2.save(wb_path)
 
     r2 = st.logistics.sync_guests_from_master(tid, wb_path, master_version=2)
     assert r2["master_count"] == 2
-    assert r2["total_guests"] == 4
-    assert r2["orphan_count"] == 2
+    assert r2["confirmed_guests"] == 2
+    assert r2["auto_cancelled"] == 1
+    st.logistics.sync_trips_from_master(tid, wb_path, start_at="2026-07-01", due_at="2026-07-05")
 
     b2 = st.get_logistics_board(tid)
-    rec = b2["master_reconcile"]
-    assert rec["has_mismatch"] is True
-    assert rec["master_count"] == 2
-    assert rec["active_count"] == 4
-    assert rec["diff"] == 2
-    orphans_by_name = {o["name"]: o for o in rec["orphan_guests"]}
-    assert "王五" in orphans_by_name and orphans_by_name["王五"]["has_sealed_room"] is True
-    assert "李四" in orphans_by_name and len(orphans_by_name["李四"]["possible_rename_to"]) == 1
+    # Effective confirmed count matches master immediately (2 == 2)
+    assert b2["master_reconcile"]["has_mismatch"] is False
+    assert b2["master_reconcile"]["diff"] == 0
+    # 王五 was auto-cancelled, sealed day 07-01 preserved, unsealed 07-02 released
+    wang_g = next(g for g in b2["guests"] if g["guest_id"] == wang_id)
+    assert wang_g["attendance_status"] == "cancelled"
+    wang_stays = [s for s in b2["room_stays"] if s["guest_id"] == wang_id]
+    assert len(wang_stays) == 1 and wang_stays[0]["check_in"] == "2026-07-01" and wang_stays[0]["check_out"] == "2026-07-02"
+    # 张三's departure was overwritten by master SSOT to CA1008
+    zhang_dep = next(t for t in b2["trips"] if t["guest_id"] == zhang_id and t["direction"] == "departure")
+    assert zhang_dep["transport_no"] == "CA1008"
+    # Both changes appear in master_sync_alerts & conflicts
+    alert_kinds = {a["kind"] for a in b2["master_sync_alerts"]}
+    assert "master_removed" in alert_kinds
+    assert "master_trip_changed" in alert_kinds
+    assert b2["counts"]["trips_conflicts"] >= 2
 
-    # Archiving sealed guest 王五 must be blocked
+    # Resolve sync alert with a note
+    rm_alert_id = next(a["id"] for a in b2["master_sync_alerts"] if a["kind"] == "master_removed")
+    st.resolve_logistics_sync_alert(tid, rm_alert_id, note="已核实退票")
+    b3 = st.get_logistics_board(tid)
+    assert all(a["id"] != rm_alert_id for a in b3["master_sync_alerts"])
+
+    # Trips manager marks 李四 cancelled -> pushes to master_backfill_queue -> master owner resolves
+    li_id = next(g["guest_id"] for g in b3["guests"] if g["name"] == "李四")
+    st.update_logistics_guest_attendance(tid, li_id, "cancelled", release_assignments=True)
+    b4 = st.get_logistics_board(tid)
+    bf_li = next(b for b in b4["master_backfill_queue"] if b["guest_id"] == li_id)
+    assert bf_li["kind"] == "guest_cancelled"
+    st.resolve_logistics_backfill(tid, bf_li["id"])
+    b5 = st.get_logistics_board(tid)
+    assert all(b["id"] != bf_li["id"] for b in b5["master_backfill_queue"])
+
+    # Sealed guest 王五 still blocked from archive until reopened
     try:
         st.archive_logistics_guests(tid, [wang_id])
         assert False, "Expected ValueError for sealed room stay"
     except ValueError as exc:
         assert "已封账日期" in str(exc)
 
-    # Archiving unsealed orphan 李四 (old dept) succeeds
-    old_li_id = orphans_by_name["李四"]["guest_id"]
-    ar1 = st.archive_logistics_guests(tid, [old_li_id])
-    assert ar1["archived_count"] == 1
-    assert ar1["total_active"] == 3
-
-    # Unseal 2026-07-01, then archive 王五 -> diff becomes 0
-    st.logistics.room_action(tid, "reopen_day", {"day": "2026-07-01", "hotel_id": "h1"})
-    ar2 = st.archive_logistics_guests(tid, [wang_id])
-    assert ar2["archived_count"] == 1
-    assert ar2["released_rooms"] >= 1
-
-    b3 = st.get_logistics_board(tid)
-    assert b3["master_reconcile"]["has_mismatch"] is False
-    assert b3["master_reconcile"]["diff"] == 0
-    assert b3["master_reconcile"]["active_count"] == 2
-
-    # RBAC: hotel-restricted and read-only accounts cannot archive orphans
+    # RBAC checks
     acct_ro = {"name": "ro", "allowed_projects": [tid], "allowed_hotels": [], "permissions": {"trips": "read"}}
     acct_hotel = {"name": "h1_mgr", "allowed_projects": [tid], "allowed_hotels": ["h1"], "permissions": {"trips": "edit", "rooms": "edit"}}
     acct_full = {"name": "full", "allowed_projects": [tid], "allowed_hotels": [], "permissions": {"trips": "edit"}}
-    assert authorize_lan_tool_call("app_archive_logistics_guests", {"task_id": tid, "guest_ids": [wang_id]}, acct_ro) is not None
-    assert authorize_lan_tool_call("app_archive_logistics_guests", {"task_id": tid, "guest_ids": [wang_id]}, acct_hotel) is not None
-    assert authorize_lan_tool_call("app_archive_logistics_guests", {"task_id": tid, "guest_ids": [wang_id]}, acct_full) is None
+    assert authorize_lan_tool_call("app_resolve_backfill", {"task_id": tid, "item_id": "x"}, acct_ro) is not None
+    assert authorize_lan_tool_call("app_resolve_backfill", {"task_id": tid, "item_id": "x"}, acct_hotel) is not None
+    assert authorize_lan_tool_call("app_resolve_backfill", {"task_id": tid, "item_id": "x"}, acct_full) is None
+    assert authorize_lan_tool_call("app_resolve_sync_alert", {"task_id": tid, "alert_id": "x"}, acct_ro) is not None
+    assert authorize_lan_tool_call("app_resolve_sync_alert", {"task_id": tid, "alert_id": "x"}, acct_full) is None
     filtered = _filter_logistics_board_for_account(b2, acct_hotel)
     assert filtered["master_reconcile"]["orphan_guests"] == []

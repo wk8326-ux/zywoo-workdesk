@@ -399,6 +399,33 @@ export function renderProjectView() {
           </div>
         ` : ''}
 
+        ${(() => {
+          const bfList = Array.isArray(state.logisticsBoards?.[project.id]?.master_backfill_queue)
+            ? state.logisticsBoards[project.id].master_backfill_queue
+            : [];
+          if (!bfList.length) return '';
+          const bfOpen = Boolean(state.backfillQueueOpen);
+          const canConfirmBf = !lanGuest;
+          return `
+            <div class="passive-gaps-strip is-backfill-strip">
+              <button type="button" class="passive-gaps-toggle" data-action="toggle-backfill-open" data-id="${esc(project.id)}">
+                <span>行程表变动待总表确认：<strong>${bfList.length}</strong> 项（更新总表后自动消项）</span>
+                <span>${bfOpen ? '收起' : '查看'}</span>
+              </button>
+              ${bfOpen ? `
+                <ul class="passive-gaps-list">
+                  ${bfList.map((b) => `
+                    <li class="bf-item-row">
+                      <span>${esc(b.summary || '')}</span>
+                      ${canConfirmBf ? `<button type="button" class="btn-ghost-xs" data-action="resolve-backfill-item" data-id="${esc(project.id)}" data-bf-id="${esc(b.id)}">已更新总表</button>` : ''}
+                    </li>
+                  `).join('')}
+                </ul>
+              ` : ''}
+            </div>
+          `;
+        })()}
+
         ${passiveGaps.length > 0 ? `
           <div class="passive-gaps-strip">
             <button type="button" class="passive-gaps-toggle" data-action="toggle-passive-gaps" data-id="${esc(project.id)}">

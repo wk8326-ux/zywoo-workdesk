@@ -9636,3 +9636,40 @@ html.theme-animating * {
   padding-top: 8px;
   border-top: 1px dashed var(--border);
 }
+
+
+/* v1.1.46 SSOT Master Sync Alerts & Silent Backfill Queue */
+.lg-sync-alerts-box {
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(59, 130, 246, 0.30);
+  background: rgba(59, 130, 246, 0.08);
+  color: var(--text-primary);
+  font-size: 12.5px;
+}
+.lg-sync-alerts-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.lg-reconcile-badge.is-info {
+  background: rgba(59, 130, 246, 0.16);
+  color: #1d4ed8;
+}
+.lg-sync-alerts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.bf-item-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}

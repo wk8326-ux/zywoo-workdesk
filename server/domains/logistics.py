@@ -1833,6 +1833,57 @@ class LogisticsStore:
     # ------------------------------------------------------------------
     # Direct Guest Sync & Batch Excel Trip Import (No L1/L3 Stage Gate)
     # ------------------------------------------------------------------
+    def _release_guest_unsealed_assignments_conn(self, conn: sqlite3.Connection, guest_id: str, now: str) -> tuple[int, int]:
+        released_transfers = 0
+        released_rooms = 0
+        for tf in conn.execute("SELECT transfer_id, slots_json FROM transfers").fetchall():
+            slots = _normalize_slots(tf["slots_json"])
+            new_slots = [sl for sl in slots if not (sl["type"] == "guest" and sl["guest_id"] == guest_id)]
+            if len(new_slots) != len(slots):
+                conn.execute(
+                    "UPDATE transfers SET slots_json = ?, updated_at = ? WHERE transfer_id = ?",
+                    (json.dumps(new_slots, ensure_ascii=False), now, tf["transfer_id"]),
+                )
+                released_transfers += 1
+        tf_ov = self._load_meta_json(conn, "transfer_guest_overrides", {})
+        if isinstance(tf_ov, dict):
+            rm_keys = [k for k in tf_ov if k.endswith(f"::{guest_id}")]
+            if rm_keys:
+                for k in rm_keys:
+                    tf_ov.pop(k, None)
+                self._save_meta_json(conn, "transfer_guest_overrides", tf_ov)
+                released_transfers += len(rm_keys)
+        affected_rids: set[str] = set()
+        for st_row in conn.execute("SELECT * FROM room_stays WHERE guest_id = ?", (guest_id,)).fetchall():
+            rm_closed = self._get_closed_days_for_room(conn, st_row["room_id"])
+            days = _iter_iso_dates(st_row["check_in"], st_row["check_out"])
+            kept_closed = [d for d in days if d in rm_closed]
+            affected_rids.add(st_row["room_id"])
+            if not kept_closed:
+                conn.execute("DELETE FROM room_stays WHERE stay_id = ?", (st_row["stay_id"],))
+            else:
+                new_in = kept_closed[0]
+                new_out = _add_days_iso(kept_closed[-1], 1)
+                conn.execute(
+                    "UPDATE room_stays SET check_in = ?, check_out = ?, updated_at = ? WHERE stay_id = ?",
+                    (new_in, new_out, now, st_row["stay_id"]),
+                )
+        for rid_u in affected_rids:
+            self._sync_room_slots_from_stays(conn, rid_u, now)
+            released_rooms += 1
+        for rm in conn.execute("SELECT room_id, slots_json FROM rooms").fetchall():
+            if rm["room_id"] in affected_rids:
+                continue
+            slots = _normalize_slots(rm["slots_json"])
+            new_slots = [sl for sl in slots if not (sl["type"] == "guest" and sl["guest_id"] == guest_id)]
+            if len(new_slots) != len(slots):
+                conn.execute(
+                    "UPDATE rooms SET slots_json = ?, updated_at = ? WHERE room_id = ?",
+                    (json.dumps(new_slots, ensure_ascii=False), now, rm["room_id"]),
+                )
+                released_rooms += 1
+        return released_transfers, released_rooms
+
     @staticmethod
     def _is_summary_row_name(name: str) -> bool:
         s = re.sub(r"\s+", "", str(name or "")).strip("：:()（）[]【】")
@@ -1953,8 +2004,73 @@ class LogisticsStore:
                 if gid not in master_guest_id_set:
                     master_guest_id_set.add(gid)
                     master_guest_ids.append(gid)
+            # SSOT: Auto-mark guests removed from master as cancelled (未成行), release unsealed stays/transfers, and flag sync alert
+            sync_alerts = self._load_meta_json(conn, "master_sync_alerts", [])
+            if not isinstance(sync_alerts, list):
+                sync_alerts = []
+            alerts_by_id = {str(a.get("id") or ""): a for a in sync_alerts if isinstance(a, dict) and a.get("id")}
+            backfill_q = self._load_meta_json(conn, "master_backfill_queue", [])
+            if not isinstance(backfill_q, list):
+                backfill_q = []
+
+            auto_cancelled = 0
+            all_active_rows = conn.execute(
+                "SELECT guest_id, name, dept, attendance_status FROM guests WHERE status = 'active'"
+            ).fetchall()
+            for g_row in all_active_rows:
+                gid_cur = str(g_row["guest_id"])
+                rm_alert_id = f"msa_rm_{gid_cur}"
+                if gid_cur in master_guest_id_set:
+                    if rm_alert_id in alerts_by_id and not alerts_by_id[rm_alert_id].get("resolved"):
+                        alerts_by_id[rm_alert_id]["resolved"] = True
+                        alerts_by_id[rm_alert_id]["resolved_at"] = now
+                        alerts_by_id[rm_alert_id]["resolve_note"] = "总表已恢复该人员"
+                        if g_row["attendance_status"] == "cancelled":
+                            conn.execute(
+                                "UPDATE guests SET attendance_status = 'confirmed', updated_at = ? WHERE guest_id = ?",
+                                (now, gid_cur),
+                            )
+                else:
+                    if g_row["attendance_status"] != "cancelled":
+                        conn.execute(
+                            "UPDATE guests SET attendance_status = 'cancelled', updated_at = ? WHERE guest_id = ?",
+                            (now, gid_cur),
+                        )
+                        rel_tf, rel_rm = self._release_guest_unsealed_assignments_conn(conn, gid_cur, now)
+                        auto_cancelled += 1
+                        alerts_by_id[rm_alert_id] = {
+                            "id": rm_alert_id,
+                            "kind": "master_removed",
+                            "guest_id": gid_cur,
+                            "name": str(g_row["name"] or ""),
+                            "dept": str(g_row["dept"] or ""),
+                            "summary": "总表已剔除，系统已自动标未成行并释放未封账房/车，请核实退票与备注",
+                            "released_rooms": rel_rm,
+                            "released_transfers": rel_tf,
+                            "created_at": now,
+                            "resolved": False,
+                        }
+
+            for bf in backfill_q:
+                if isinstance(bf, dict) and not bf.get("resolved") and bf.get("kind") == "guest_cancelled":
+                    if str(bf.get("guest_id") or "") not in master_guest_id_set:
+                        bf["resolved"] = True
+                        bf["resolved_at"] = now
+                        bf["resolve_note"] = "总表已同步剔除，自动消项"
+
+            self._save_meta_json(conn, "master_sync_alerts", list(alerts_by_id.values())[-200:])
+            self._save_meta_json(conn, "master_backfill_queue", backfill_q[-200:])
+
             conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('last_synced_at', ?)", (now,))
             total = conn.execute("SELECT COUNT(*) FROM guests WHERE status = 'active'").fetchone()[0]
+            confirmed_total = conn.execute(
+                "SELECT COUNT(*) FROM guests WHERE status = 'active' AND COALESCE(attendance_status, 'confirmed') != 'cancelled'"
+            ).fetchone()[0]
+            try:
+                mtime_ns = Path(master_path).stat().st_mtime_ns
+                self._save_meta_json(conn, "last_master_mtime_ns", int(mtime_ns))
+            except Exception:
+                pass
             self._save_meta_json(
                 conn,
                 "master_sync_baseline",
@@ -1972,11 +2088,13 @@ class LogisticsStore:
         return {
             "added": added,
             "updated": updated,
+            "auto_cancelled": auto_cancelled,
             "skipped_locked": skipped_locked,
             "skipped_summary": skipped_summary,
             "master_count": len(master_guest_ids),
             "total_guests": total,
-            "orphan_count": max(0, total - len(master_guest_ids)),
+            "confirmed_guests": confirmed_total,
+            "orphan_count": max(0, confirmed_total - len(master_guest_ids)),
         }
 
     def import_trips_from_excel(self, task_id: str, excel_path: str | Path) -> dict[str, Any]:
@@ -2169,6 +2287,32 @@ class LogisticsStore:
                             now,
                         ),
                     )
+                    if actor == "human":
+                        g_info = conn.execute("SELECT name, dept FROM guests WHERE guest_id = ?", (gid,)).fetchone()
+                        g_nm = str((g_info["name"] if g_info else "") or gid)
+                        g_dp = str((g_info["dept"] if g_info else "") or "")
+                        dir_lbl = "返程" if direction == "departure" else "去程"
+                        t_no_str = str(item.get("transport_no") or "").strip()
+                        bf_q = self._load_meta_json(conn, "master_backfill_queue", [])
+                        if not isinstance(bf_q, list):
+                            bf_q = []
+                        bf_id = f"bf_trp_{direction}_{gid}"
+                        bf_q = [x for x in bf_q if not (isinstance(x, dict) and x.get("id") == bf_id)]
+                        bf_q.append({
+                            "id": bf_id,
+                            "kind": "trip_edited",
+                            "guest_id": gid,
+                            "direction": direction,
+                            "name": g_nm,
+                            "dept": g_dp,
+                            "target_date": t_date,
+                            "target_no": t_no_str,
+                            "target_time": t_time,
+                            "summary": f"{g_nm}（{g_dp or '未填部门'}）{dir_lbl}已在行程表修改为 {t_date or '—'} {t_no_str or '—'} {t_time or ''}，建议回写总表",
+                            "created_at": now,
+                            "resolved": False,
+                        })
+                        self._save_meta_json(conn, "master_backfill_queue", bf_q[-200:])
                     saved += 1
 
                 elif k == "transfers":
@@ -2737,12 +2881,12 @@ class LogisticsStore:
                         continue
                     trp_id = f"trp_{direction[:3]}_{gid}"
                     new_hash = _hash_raw_trip(t_raw, n_raw, rk_raw)
-                    cur = conn.execute("SELECT review_state, raw_hash FROM trips WHERE trip_id = ?", (trp_id,)).fetchone()
+                    cur = conn.execute(
+                        "SELECT review_state, raw_hash, trip_date, transport_no, trip_time FROM trips WHERE trip_id = ?",
+                        (trp_id,),
+                    ).fetchone()
                     if cur and cur["raw_hash"] and cur["raw_hash"] == new_hash:
                         unchanged += 1
-                        continue
-                    if cur and cur["review_state"] == "human_edited":
-                        skipped_locked += 1
                         continue
                     parsed = _parse_raw_trip_cell(
                         t_raw,
@@ -2785,6 +2929,59 @@ class LogisticsStore:
                             parsed["raw_text"], parsed["parse_status"], new_hash, legs_json, now,
                         ),
                     )
+                    if cur is not None:
+                        old_d = str(cur["trip_date"] or "").strip()
+                        old_n = str(cur["transport_no"] or "").strip()
+                        old_t = str(cur["trip_time"] or "").strip()
+                        new_d = str(parsed["trip_date"] or "").strip()
+                        new_n = str(parsed["transport_no"] or "").strip()
+                        new_t = str(parsed["trip_time"] or "").strip()
+                        had_prev = bool(old_d or old_n)
+                        changed_val = (old_d != new_d) or (old_n != new_n) or (old_t != new_t)
+                        if had_prev and changed_val:
+                            dir_lbl = "返程" if direction == "departure" else "去程"
+                            sa_list = self._load_meta_json(conn, "master_sync_alerts", [])
+                            if not isinstance(sa_list, list):
+                                sa_list = []
+                            sa_id = f"msa_chg_{trp_id}"
+                            sa_list = [x for x in sa_list if not (isinstance(x, dict) and x.get("id") == sa_id)]
+                            old_s = f"{old_d} {old_n} {old_t}".strip()
+                            new_s = f"{new_d} {new_n} {new_t}".strip()
+                            sa_list.append({
+                                "id": sa_id,
+                                "kind": "master_trip_changed",
+                                "guest_id": gid,
+                                "direction": direction,
+                                "name": nm,
+                                "dept": dp,
+                                "old_val": old_s,
+                                "new_val": new_s,
+                                "summary": f"总表{dir_lbl}已变更（{old_s} → {new_s}），已自动同步，请核实接送机/分房并补备注",
+                                "created_at": now,
+                                "resolved": False,
+                            })
+                            self._save_meta_json(conn, "master_sync_alerts", sa_list[-200:])
+                        bf_q = self._load_meta_json(conn, "master_backfill_queue", [])
+                        if isinstance(bf_q, list) and bf_q:
+                            bf_changed = False
+                            for bf in bf_q:
+                                if (
+                                    isinstance(bf, dict)
+                                    and not bf.get("resolved")
+                                    and bf.get("kind") == "trip_edited"
+                                    and bf.get("guest_id") == gid
+                                    and bf.get("direction") == direction
+                                ):
+                                    if (
+                                        (not bf.get("target_no") or bf.get("target_no") == new_n)
+                                        and (not bf.get("target_date") or bf.get("target_date") == new_d)
+                                    ):
+                                        bf["resolved"] = True
+                                        bf["resolved_at"] = now
+                                        bf["resolve_note"] = "总表已同步更新，自动消项"
+                                        bf_changed = True
+                            if bf_changed:
+                                self._save_meta_json(conn, "master_backfill_queue", bf_q[-200:])
                     if parsed["parse_status"] == "clean":
                         cleaned += 1
                     elif parsed["parse_status"] == "pending_ticket":
@@ -3215,6 +3412,28 @@ class LogisticsStore:
                             (json.dumps(new_slots, ensure_ascii=False), now, rm["room_id"]),
                         )
                         released_rooms += 1
+            g_info = conn.execute("SELECT name, dept FROM guests WHERE guest_id = ?", (guest_id,)).fetchone()
+            g_nm = str((g_info["name"] if g_info else "") or guest_id)
+            g_dp = str((g_info["dept"] if g_info else "") or "")
+            bf_q = self._load_meta_json(conn, "master_backfill_queue", [])
+            if not isinstance(bf_q, list):
+                bf_q = []
+            bf_id = f"bf_att_{guest_id}"
+            bf_q = [x for x in bf_q if not (isinstance(x, dict) and x.get("id") == bf_id)]
+            if st in ("cancelled", "delayed"):
+                lbl = "未成行" if st == "cancelled" else "晚到"
+                sug = "建议从总表剔除或标注取消" if st == "cancelled" else "建议在总表备注晚到"
+                bf_q.append({
+                    "id": bf_id,
+                    "kind": "guest_cancelled" if st == "cancelled" else "guest_delayed",
+                    "guest_id": guest_id,
+                    "name": g_nm,
+                    "dept": g_dp,
+                    "summary": f"{g_nm}（{g_dp or '未填部门'}）已在行程表标为「{lbl}」，{sug}",
+                    "created_at": now,
+                    "resolved": False,
+                })
+            self._save_meta_json(conn, "master_backfill_queue", bf_q[-200:])
         return {
             "guest_id": guest_id,
             "attendance_status": st,
@@ -3316,6 +3535,66 @@ class LogisticsStore:
             "released_transfers": released_transfers,
             "total_active": total_active,
         }
+
+    def resolve_sync_alert(self, task_id: str, alert_id: str, *, note: str = "") -> dict[str, Any]:
+        aid = str(alert_id or "").strip()
+        if not aid:
+            raise ValueError("缺少异常提醒 ID")
+        now = _now_iso()
+        note_s = str(note or "").strip()
+        found = False
+        with self._connect(task_id) as conn:
+            alerts = self._load_meta_json(conn, "master_sync_alerts", [])
+            if not isinstance(alerts, list):
+                alerts = []
+            for a in alerts:
+                if isinstance(a, dict) and str(a.get("id") or "") == aid:
+                    a["resolved"] = True
+                    a["resolved_at"] = now
+                    if note_s:
+                        a["resolve_note"] = note_s
+                        gid = str(a.get("guest_id") or "").strip()
+                        direction = str(a.get("direction") or "arrival").strip()
+                        if gid:
+                            trp_row = conn.execute(
+                                "SELECT trip_id, remark FROM trips WHERE guest_id = ? AND direction = ?",
+                                (gid, direction),
+                            ).fetchone()
+                            if trp_row:
+                                prev_rk = str(trp_row["remark"] or "").strip()
+                                new_rk = f"{prev_rk}；{note_s}" if prev_rk else note_s
+                                conn.execute(
+                                    "UPDATE trips SET remark = ?, updated_at = ? WHERE trip_id = ?",
+                                    (new_rk, now, trp_row["trip_id"]),
+                                )
+                    found = True
+                    break
+            if not found:
+                raise ValueError("未找到对应的总表变更提醒")
+            self._save_meta_json(conn, "master_sync_alerts", alerts)
+        return {"resolved": True, "alert_id": aid}
+
+    def resolve_backfill_item(self, task_id: str, item_id: str) -> dict[str, Any]:
+        iid = str(item_id or "").strip()
+        if not iid:
+            raise ValueError("缺少待回写记录 ID")
+        now = _now_iso()
+        found = False
+        with self._connect(task_id) as conn:
+            bf_q = self._load_meta_json(conn, "master_backfill_queue", [])
+            if not isinstance(bf_q, list):
+                bf_q = []
+            for b in bf_q:
+                if isinstance(b, dict) and str(b.get("id") or "") == iid:
+                    b["resolved"] = True
+                    b["resolved_at"] = now
+                    b["resolve_note"] = "总表负责人已手动确认"
+                    found = True
+                    break
+            if not found:
+                raise ValueError("未找到对应的待回写总表记录")
+            self._save_meta_json(conn, "master_backfill_queue", bf_q)
+        return {"resolved": True, "item_id": iid}
 
     def save_hotels_config(
         self,
@@ -6326,6 +6605,12 @@ class LogisticsStore:
             synced_master_version = self._load_meta_json(conn, "synced_master_version", 0)
             synced_at = self._load_meta_json(conn, "synced_at", "")
             master_baseline = self._load_meta_json(conn, "master_sync_baseline", None)
+            raw_sync_alerts = self._load_meta_json(conn, "master_sync_alerts", [])
+            if not isinstance(raw_sync_alerts, list):
+                raw_sync_alerts = []
+            raw_backfill_q = self._load_meta_json(conn, "master_backfill_queue", [])
+            if not isinstance(raw_backfill_q, list):
+                raw_backfill_q = []
             raw_mixed_approvals = self._load_meta_json(conn, "mixed_gender_approvals", {})
             if not isinstance(raw_mixed_approvals, dict):
                 raw_mixed_approvals = {}
@@ -6434,16 +6719,28 @@ class LogisticsStore:
                     "has_transfer": gid in tf_gids_all,
                     "possible_rename_to": possible_renames,
                 })
-            diff_val = len(guests) - m_count
+            active_non_cancelled_orphans = [o for o in orphans if o.get("attendance_status") != "cancelled"]
+            diff_val = len(active_guests) - m_count
             master_reconcile.update({
                 "has_baseline": True,
                 "master_count": m_count,
                 "master_row_count": m_row_count,
                 "diff": diff_val,
                 "orphan_guests": orphans,
-                "has_mismatch": bool(diff_val != 0 or len(orphans) > 0),
+                "active_orphan_count": len(active_non_cancelled_orphans),
+                "has_mismatch": bool(diff_val != 0 or len(active_non_cancelled_orphans) > 0),
                 "synced_at": str(master_baseline.get("synced_at") or synced_at or ""),
             })
+        pending_sync_alerts = [a for a in raw_sync_alerts if isinstance(a, dict) and not a.get("resolved")]
+        pending_backfill_queue = [b for b in raw_backfill_q if isinstance(b, dict) and not b.get("resolved")]
+        for sa in pending_sync_alerts:
+            conflicts.append({
+                "conflict_id": str(sa.get("id") or ""),
+                "kind": str(sa.get("kind") or "master_sync"),
+                "target_id": str(sa.get("guest_id") or ""),
+                "desc": str(sa.get("summary") or "总表变更待核实"),
+            })
+            trips_cf += 1
 
         return {
             "view": view,
@@ -6484,6 +6781,8 @@ class LogisticsStore:
             "field_reports": field_reports,
             "synced_master_version": int(synced_master_version or 0),
             "master_reconcile": master_reconcile,
+            "master_sync_alerts": pending_sync_alerts,
+            "master_backfill_queue": pending_backfill_queue,
             "synced_at": str(synced_at or ""),
             "timeline_days": timeline_days,
             "guest_trip_windows": guest_trip_windows,

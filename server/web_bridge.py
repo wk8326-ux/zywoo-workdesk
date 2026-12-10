@@ -261,6 +261,22 @@ def authorize_lan_tool_call(
                     pass
         return None
 
+    if name == "app_resolve_backfill":
+        err = _check_project_access(account, task_id)
+        if err:
+            return err
+        if _perm_level(account, "trips") != "edit" or account.get("allowed_hotels"):
+            return "权限不足：仅总表/全局管理员可确认回写记录"
+        return None
+
+    if name == "app_resolve_sync_alert":
+        err = _check_project_access(account, task_id)
+        if err:
+            return err
+        if _perm_level(account, "trips") != "edit":
+            return "权限不足：航班信息板块当前为只读状态"
+        return None
+
     if name == "app_archive_logistics_guests":
         err = _check_project_access(account, task_id)
         if err:

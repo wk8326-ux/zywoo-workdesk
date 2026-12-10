@@ -138,7 +138,7 @@ function renderMasterReconcileBar(project, board) {
   const diff = Number(rec.diff || 0);
   if (!rec.has_mismatch && orphans.length === 0 && diff === 0) return '';
   const masterCnt = Number(rec.master_count || 0);
-  const activeCnt = Number(rec.active_count || 0);
+  const activeCnt = Number(rec.confirmed_count ?? rec.active_count ?? 0);
   const previewNames = orphans.slice(0, 3).map((x) => `${x.name}${x.dept ? `(${x.dept})` : ''}`).join('、');
   const moreTxt = orphans.length > 3 ? ` 等 ${orphans.length} 人` : '';
   const detailTxt = orphans.length
@@ -151,6 +151,72 @@ function renderMasterReconcileBar(project, board) {
         <span>总表 <strong>${masterCnt}</strong> 人，当前台账 <strong>${activeCnt}</strong> 人（${esc(detailTxt)}）</span>
       </div>
       <button type="button" class="btn-secondary btn-xs" data-action="open-reconcile-modal" data-id="${esc(project.id)}">查看差异并清理</button>
+    </div>
+  `;
+}
+
+
+function renderMasterSyncAlertsBar(project, board, activeTab) {
+  const alerts = Array.isArray(board?.master_sync_alerts) ? board.master_sync_alerts : [];
+  if (!alerts.length) return '';
+  const open = Boolean(state.syncAlertsOpen);
+  const canEditTrips = canEditSubTab('trips');
+  return `
+    <div class="lg-sync-alerts-box">
+      <div class="lg-sync-alerts-head">
+        <div class="lg-reconcile-left">
+          <span class="lg-reconcile-badge is-info">总表已自动同步</span>
+          <span>有 <strong>${alerts.length}</strong> 条总表变动（删人已自动标未成行 / 改签已覆盖），请核实并补备注</span>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;">
+          ${activeTab === 'trips' ? `<button type="button" class="btn-secondary btn-xs" data-action="filter-trips-conflict" data-id="${esc(project.id)}">筛选异常行</button>` : ''}
+          <button type="button" class="btn-secondary btn-xs" data-action="toggle-sync-alerts-open">${open ? '收起明细' : '查看明细'}</button>
+        </div>
+      </div>
+      ${open ? `
+        <div class="lg-sync-alerts-list">
+          ${alerts.map((a) => `
+            <div class="lg-reconcile-row">
+              <div class="lg-reconcile-info">
+                <div class="lg-reconcile-name">
+                  <strong>${esc(a.name || '')}</strong>
+                  <span class="meta-caption">${esc(a.dept || '')}</span>
+                  <span class="lg-rec-tag ${a.kind === 'master_removed' ? 'is-danger' : 'is-warn'}">${a.kind === 'master_removed' ? '总表剔除→已标未成行' : '总表行程变更'}</span>
+                </div>
+                <div class="meta-caption">${esc(a.summary || '')}</div>
+              </div>
+              ${canEditTrips ? `
+                <button type="button" class="btn-secondary btn-xs" data-action="resolve-sync-alert" data-id="${esc(project.id)}" data-alert-id="${esc(a.id)}">已核实消标</button>
+              ` : ''}
+            </div>
+          `).join('')}
+        </div>
+      ` : ''}
+    </div>
+  `;
+}
+
+function renderMasterBackfillBar(project, board) {
+  const bfList = Array.isArray(board?.master_backfill_queue) ? board.master_backfill_queue : [];
+  if (!bfList.length) return '';
+  const open = Boolean(state.backfillQueueOpen);
+  const canConfirm = canEditSubTab('trips') && getAllowedHotelIds().length === 0;
+  return `
+    <div class="passive-gaps-strip is-backfill-strip" style="margin-bottom:8px;">
+      <button type="button" class="passive-gaps-toggle" data-action="toggle-backfill-open" data-id="${esc(project.id)}">
+        <span>已静默记录 <strong>${bfList.length}</strong> 条行程变动，待总表负责人确认回写（更新总表后自动消项）</span>
+        <span>${open ? '收起' : '查看'}</span>
+      </button>
+      ${open ? `
+        <ul class="passive-gaps-list">
+          ${bfList.map((b) => `
+            <li class="bf-item-row">
+              <span>${esc(b.summary || '')}</span>
+              ${canConfirm ? `<button type="button" class="btn-ghost-xs" data-action="resolve-backfill-item" data-id="${esc(project.id)}" data-bf-id="${esc(b.id)}">总表已确认</button>` : ''}
+            </li>
+          `).join('')}
+        </ul>
+      ` : ''}
     </div>
   `;
 }
@@ -1944,6 +2010,8 @@ export function renderLogisticsSubView(project, activeTab) {
       <section class="lg-panel rm2-panel">
         ${renderSyncFreshnessBanner(project, board)}
         ${renderMasterReconcileBar(project, board)}
+        ${renderMasterSyncAlertsBar(project, board, 'rooms')}
+        ${renderMasterBackfillBar(project, board)}
         ${renderFieldReportsStrip(project, board, 'rooms')}
         ${renderRoomsV2(project, board, guestMap)}
         ${renderDomainInputBar(project, 'rooms')}
@@ -2385,6 +2453,8 @@ export function renderLogisticsSubView(project, activeTab) {
     <section class="lg-panel">
       ${renderSyncFreshnessBanner(project, board)}
       ${renderMasterReconcileBar(project, board)}
+      ${renderMasterSyncAlertsBar(project, board, activeTab)}
+      ${renderMasterBackfillBar(project, board)}
       ${renderFieldReportsStrip(project, board, activeTab)}
       ${bodyHtml}
       ${renderDomainInputBar(project, activeTab)}

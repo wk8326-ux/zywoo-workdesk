@@ -3188,6 +3188,57 @@ document.addEventListener('click', async (ev) => {
       break;
     }
 
+    case 'toggle-sync-alerts-open': {
+      state.syncAlertsOpen = !state.syncAlertsOpen;
+      render();
+      break;
+    }
+
+    case 'toggle-backfill-open': {
+      state.backfillQueueOpen = !state.backfillQueueOpen;
+      render();
+      break;
+    }
+
+    case 'filter-trips-conflict': {
+      const tid = target.getAttribute('data-id');
+      if (!tid) return;
+      state.logisticsFilter[tid] = 'conflict';
+      state.logisticsPage[tid] = 1;
+      render();
+      break;
+    }
+
+    case 'resolve-sync-alert': {
+      const tid = target.getAttribute('data-id');
+      const aid = target.getAttribute('data-alert-id');
+      if (!tid || !aid) return;
+      try {
+        const res = await callAppTool('app_resolve_sync_alert', { task_id: tid, alert_id: aid });
+        if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
+        showToast('已核实并消除该条总表变更异常标', 'check');
+        render();
+      } catch (err) {
+        showToast(err?.message || '消标失败', 'alert');
+      }
+      break;
+    }
+
+    case 'resolve-backfill-item': {
+      const tid = target.getAttribute('data-id');
+      const bfid = target.getAttribute('data-bf-id');
+      if (!tid || !bfid) return;
+      try {
+        const res = await callAppTool('app_resolve_backfill', { task_id: tid, item_id: bfid });
+        if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
+        showToast('已确认回写总表并消项', 'check');
+        render();
+      } catch (err) {
+        showToast(err?.message || '确认消项失败', 'alert');
+      }
+      break;
+    }
+
     case 'open-reconcile-modal': {
       const tid = target.getAttribute('data-id');
       if (!tid) return;
