@@ -209,50 +209,54 @@ def authorize_lan_tool_call(
             return "权限不足：住宿分房板块当前为只读状态"
         allowed_hotels = [str(x).strip() for x in (account.get("allowed_hotels") or []) if str(x).strip()]
         if allowed_hotels:
-            action = str(arguments.get("action") or "").strip()
+            action = str(arguments.get("action") or "").strip().lower()
             payload = _parse_json_arg(arguments.get("payload_json") or arguments.get("payload"))
-            if action in ("delete_hotel", "reorder_hotels"):
-                return "权限不足：仅管理员可增删或排序酒店"
-            if action == "clear_rooms" and str(payload.get("scope") or "") in ("day_all", "all_all"):
+            if action in ("delete_hotel", "reorder_hotels", "undo", "remove_guest_from_all"):
+                return "权限不足：单酒店账号不可执行全局酒店变更或整库撤回"
+            if action in ("clear_unlocked", "clear_rooms") and str(payload.get("scope") or "") in ("day_all", "all_all"):
                 return "权限不足：单酒店账号仅可清空本酒店未锁定房间"
             target_hid = str(payload.get("hotel_id") or "").strip()
-            if action in ("save_hotel", "rough_assign", "lock_hotel_all", "clear_rooms", "day_close", "close_day", "reopen_day", "update_hotel_fee", "transfer_guest_hotel"):
+            if action in ("save_hotel", "rough_assign", "lock_hotel_all", "clear_unlocked", "clear_rooms", "day_close", "close_day", "reopen_day", "update_hotel_fee", "transfer_guest_hotel", "add_one_room", "repack_room_type"):
                 if target_hid and target_hid not in allowed_hotels:
                     return "权限不足：无权操作该酒店的房态数据"
-                if action in ("save_hotel", "transfer_guest_hotel", "close_day", "reopen_day") and not target_hid:
+                if action in ("save_hotel", "transfer_guest_hotel", "close_day", "reopen_day", "clear_unlocked", "rough_assign", "add_one_room", "repack_room_type") and not target_hid:
                     return "权限不足：必须指定已授权酒店"
-            if action == "assign_hotel_batch":
-                # Allow moving into an allowed hotel, or releasing back to unassigned ('')
+            if action in ("assign_guests_hotel", "assign_hotel_batch"):
                 if target_hid and target_hid not in allowed_hotels:
                     return "权限不足：仅可将人员划拨至已授权酒店或退回未分店"
-            # Guard cross-hotel conflict transfer if guest is locked in another hotel
-            if action == "transfer_guest_hotel" and storage is not None:
-                gid = str(payload.get("guest_id") or "").strip()
-                if gid:
-                    try:
-                        board = storage.get_logistics_board(task_id)
-                        rooms_by_id = {r.get("room_id"): r for r in (board.get("rooms") or []) if isinstance(r, dict)}
-                        hotels_by_id = {h.get("id"): h.get("name") for h in (board.get("hotels_config") or board.get("hotels") or []) if isinstance(h, dict)}
-                        for st in (board.get("room_stays") or []):
-                            if not isinstance(st, dict) or st.get("guest_id") != gid:
-                                continue
-                            rm = rooms_by_id.get(st.get("room_id") or "")
-                            if not rm:
-                                continue
-                            rm_hid = str(rm.get("hotel_id") or "")
-                            if rm_hid and rm_hid not in allowed_hotels and (st.get("locked") or rm.get("locked")):
-                                hname = hotels_by_id.get(rm_hid) or rm.get("hotel_name") or "其他酒店"
-                                return f"调配受阻：该人员在「{hname}」已被锁房，请联系该酒店负责人解锁后再调入"
-                    except Exception:
-                        pass
-            # Guard room-level actions referencing a room_id outside allowed_hotels
-            rid = str(payload.get("room_id") or "").strip()
-            if rid and storage is not None:
+            if storage is not None:
                 try:
                     board = storage.get_logistics_board(task_id)
-                    rm = next((r for r in (board.get("rooms") or []) if isinstance(r, dict) and r.get("room_id") == rid), None)
-                    if rm and str(rm.get("hotel_id") or "") not in allowed_hotels:
-                        return "权限不足：无权操作其他酒店的房间"
+                    rooms_by_id = {r.get("room_id"): r for r in (board.get("rooms") or []) if isinstance(r, dict)}
+                    stays_by_id = {s.get("stay_id"): s for s in (board.get("room_stays") or []) if isinstance(s, dict)}
+                    hotels_by_id = {h.get("id"): h.get("name") for h in (board.get("hotels_config") or board.get("hotels") or []) if isinstance(h, dict)}
+                    if action == "transfer_guest_hotel":
+                        gid = str(payload.get("guest_id") or "").strip()
+                        if gid:
+                            for st in (board.get("room_stays") or []):
+                                if not isinstance(st, dict) or st.get("guest_id") != gid:
+                                    continue
+                                rm = rooms_by_id.get(st.get("room_id") or "")
+                                if not rm:
+                                    continue
+                                rm_hid = str(rm.get("hotel_id") or "")
+                                if rm_hid and rm_hid not in allowed_hotels and (st.get("locked") or rm.get("locked")):
+                                    hname = hotels_by_id.get(rm_hid) or rm.get("hotel_name") or "其他酒店"
+                                    return f"调配受阻：该人员在「{hname}」已被锁房，请联系该酒店负责人解锁后再调入"
+                    check_rids: list[str] = []
+                    for rkey in ("room_id", "target_room_id", "room_a", "room_b"):
+                        rv = str(payload.get(rkey) or "").strip()
+                        if rv:
+                            check_rids.append(rv)
+                    if isinstance(payload.get("room_ids"), list):
+                        check_rids.extend(str(x).strip() for x in payload["room_ids"] if str(x).strip())
+                    sid_val = str(payload.get("stay_id") or "").strip()
+                    if sid_val and sid_val in stays_by_id:
+                        check_rids.append(str(stays_by_id[sid_val].get("room_id") or ""))
+                    for crid in check_rids:
+                        rm = rooms_by_id.get(crid)
+                        if rm and str(rm.get("hotel_id") or "") not in allowed_hotels:
+                            return "权限不足：无权操作其他酒店的房间"
                 except Exception:
                     pass
         return None
@@ -332,6 +336,28 @@ def _filter_logistics_board_for_account(board: dict[str, Any], account: dict[str
                 c for c in board[cf_key]
                 if isinstance(c, dict) and str(c.get("hotel_id") or "") in allowed_hotels
             ]
+    if isinstance(board.get("stay_conflicts"), list):
+        out["stay_conflicts"] = [
+            c for c in board["stay_conflicts"]
+            if isinstance(c, dict) and (
+                str(c.get("hotel_id") or "") in allowed_hotels
+                or str(c.get("room_id") or "") in visible_room_ids
+            )
+        ]
+    if isinstance(board.get("cancelled_occupied"), list):
+        vis_hnames = {str(h.get("name") or "").strip() for h in visible_hotels if h.get("name")}
+        filtered_co = []
+        for item in board["cancelled_occupied"]:
+            if not isinstance(item, dict):
+                continue
+            r_list = [
+                r for r in (item.get("rooms") or [])
+                if any(hn and str(r).startswith(hn) for hn in vis_hnames)
+            ]
+            t_list = list(item.get("transfers") or [])
+            if r_list or t_list:
+                filtered_co.append({**item, "rooms": r_list, "transfers": t_list})
+        out["cancelled_occupied"] = filtered_co
     return out
 
 
@@ -688,8 +714,13 @@ class LocalWebBridge:
                             self._send_json({"error": "存储服务未就绪"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
                             return
                         try:
-                            exp_res = bridge.storage.export_logistics_excel(task_id, kind=kind)
-                            out_path = str(exp_res.get("path") or "")
+                            exp_allowed = None
+                            if not sess["is_admin"] and kind == "rooms":
+                                ah = [str(x).strip() for x in ((sess["account"] or {}).get("allowed_hotels") or []) if str(x).strip()]
+                                if ah:
+                                    exp_allowed = ah
+                            exp_res = bridge.storage.export_logistics_excel(task_id, kind=kind, allowed_hotel_ids=exp_allowed)
+                            out_path = str(exp_res.get("path") or (exp_res.get("exported_paths") or [""])[0] or "")
                             if not out_path:
                                 self._send_json({"error": "导出文件路径为空"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
                                 return

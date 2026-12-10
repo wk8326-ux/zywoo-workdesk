@@ -1,4 +1,4 @@
-import { renderLogisticsSubView } from './logistics.js';
+import { renderFieldReportsModal, renderLogisticsSubView } from './logistics.js';
 
 const STAGE_INFO = {
   L1: { label: 'L1 汇总', desc: '前期 · 汇总查重与公共字段补齐' },
@@ -316,6 +316,11 @@ export function renderProjectView() {
             <span class="run-clock tabular" data-run-timer="${esc(project.running_started_at || project.updated_at)}">${formatElapsed(project.running_started_at || project.updated_at)}</span>
             <button type="button" class="btn-ghost-danger btn-xs" data-action="cancel-running" data-id="${esc(project.id)}">${icon('stop')} <span>中止</span></button>
           ` : ''}
+          ${(() => {
+            const board = state.logisticsBoards?.[project.id];
+            const pendingCnt = Array.isArray(board?.field_reports) ? board.field_reports.filter((r) => r && r.status === 'pending').length : 0;
+            return `<button type="button" class="btn-secondary btn-xs ${pendingCnt > 0 ? 'is-alert' : ''}" data-action="open-field-report" data-id="${esc(project.id)}" data-tab="${esc(activeSubTab)}" data-tip="登记客户未成行、航班变更或住宿调整等现场异动"><span>报异动${pendingCnt > 0 ? ` (${pendingCnt})` : ''}</span></button>`;
+          })()}
           ${(lanGuest && primaryMaster) ? `
             <button type="button" class="btn-secondary btn-xs" data-action="download-master-table" data-id="${esc(project.id)}" data-idx="0" data-tip="下载最新总表到本机">
               ${icon('sheet')} <span>下载最新总表</span>
@@ -558,6 +563,7 @@ export function renderProjectView() {
         ` : `<div class="tl-empty">拖入分表后，系统会按投递批次归类展示。</div>`}
       </section>
       `}
+      ${activeSubTab === 'overview' ? renderFieldReportsModal(project, state.logisticsBoards?.[project.id]) : ''}
     </div>
   `;
 }

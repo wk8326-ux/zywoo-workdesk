@@ -2942,14 +2942,14 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
                 raise KeyError(f"Task not found: {task_id}")
         return self.logistics.set_colors(task_id, colors)
 
-    def export_logistics_excel(self, task_id: str, kind: str = "all") -> dict[str, Any]:
+    def export_logistics_excel(self, task_id: str, kind: str = "all", *, allowed_hotel_ids: list[str] | None = None) -> dict[str, Any]:
         with self._tasks_lock():
             task = self.get_task(task_id)
             if task is None:
                 raise KeyError(f"Task not found: {task_id}")
             ws = str(task.get("workspace_dir") or "").strip()
         out_dir = Path(ws) / "保障导出" if ws and Path(ws).exists() else (self.inbox_dir / task_id / "保障导出")
-        paths = self.logistics.export_excel(task_id, out_dir, kind=kind)
+        paths = self.logistics.export_excel(task_id, out_dir, kind=kind, allowed_hotel_ids=allowed_hotel_ids)
         return {"exported_paths": paths}
 
     def sync_logistics_trips_from_master(

@@ -2973,6 +2973,28 @@ document.addEventListener('click', async (ev) => {
       break;
     }
 
+    case 'rm2-align-stay-trip': {
+      const tid = target.getAttribute('data-id');
+      const sid = target.getAttribute('data-sid');
+      const ci = target.getAttribute('data-ci') || '';
+      const co = target.getAttribute('data-co') || '';
+      if (!tid || !sid || !ci || !co) return;
+      try {
+        const res = await callAppTool('app_logistics_room_action', {
+          task_id: tid,
+          action: 'align_stay_to_trip',
+          payload: { stay_id: sid, check_in: ci, check_out: co },
+        });
+        if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
+        state.roomConflictModal = null;
+        showToast('已按行程窗口对齐入住日期', 'check');
+        render();
+      } catch (err) {
+        showToast(err?.message || '对齐失败', 'alert');
+      }
+      break;
+    }
+
     case 'rm2-open-conflict': {
       const tid = target.getAttribute('data-id');
       const cid = target.getAttribute('data-cid');
@@ -3102,6 +3124,65 @@ document.addEventListener('click', async (ev) => {
         render();
       } catch (err) {
         showToast(err?.message || '解锁失败', 'alert');
+      }
+      break;
+    }
+
+    case 'open-trip-edit-modal': {
+      const tid = target.getAttribute('data-id');
+      const gid = target.getAttribute('data-gid');
+      const dir = target.getAttribute('data-dir') === 'departure' ? 'departure' : 'arrival';
+      if (!tid || !gid) return;
+      const board = state.logisticsBoards?.[tid];
+      const g = (board?.guests || []).find((x) => x.guest_id === gid);
+      const tr = (board?.trips || []).find((x) => x.guest_id === gid && x.direction === dir);
+      state.tripEditModal = {
+        taskId: tid,
+        guestId: gid,
+        guestName: g?.name || gid,
+        direction: dir,
+        tripId: tr?.trip_id || '',
+        trip_date: tr?.trip_date || '',
+        transport_no: tr?.transport_no || '',
+        trip_time: tr?.trip_time || '',
+        route: tr?.route || '',
+        remark: tr?.remark || '',
+      };
+      render();
+      break;
+    }
+
+    case 'close-trip-edit-modal': {
+      state.tripEditModal = null;
+      render();
+      break;
+    }
+
+    case 'save-trip-edit-modal': {
+      const tid = target.getAttribute('data-id');
+      const tm = state.tripEditModal;
+      if (!tid || !tm || tm.taskId !== tid) return;
+      try {
+        const res = await callAppTool('app_human_update_logistics', {
+          task_id: tid,
+          kind: 'trips',
+          items: [{
+            trip_id: tm.tripId || undefined,
+            guest_id: tm.guestId,
+            direction: tm.direction,
+            trip_date: String(tm.trip_date || '').trim(),
+            transport_no: String(tm.transport_no || '').trim(),
+            trip_time: String(tm.trip_time || '').trim(),
+            route: String(tm.route || '').trim(),
+            remark: String(tm.remark || '').trim(),
+          }],
+        });
+        if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
+        state.tripEditModal = null;
+        showToast('行程已更新并标记为人工确认', 'check');
+        render();
+      } catch (err) {
+        showToast(err?.message || '保存行程失败', 'alert');
       }
       break;
     }
@@ -5225,6 +5306,13 @@ window.addEventListener('focus', () => {
       }
       return;
     }
+    if (el && el.matches && el.matches('[data-te-field]')) {
+      const field = el.getAttribute('data-te-field');
+      if (field && state.tripEditModal) {
+        state.tripEditModal = { ...state.tripEditModal, [field]: el.value };
+      }
+      return;
+    }
         if (el && el.matches && el.matches('[data-tf-fleet-field]')) {
       const field = el.getAttribute('data-tf-fleet-field');
       if (field) {
@@ -5389,10 +5477,18 @@ window.addEventListener('focus', () => {
     }
   }
   const lgBd = e.target.closest?.('[data-lg-backdrop-close]');
-  if (lgBd && e.target === lgBd && lgBd.getAttribute('data-lg-backdrop-close') === 'field-report') {
-    state.fieldReportModal = null;
-    render();
-    return;
+  if (lgBd && e.target === lgBd) {
+    const k = lgBd.getAttribute('data-lg-backdrop-close');
+    if (k === 'field-report') {
+      state.fieldReportModal = null;
+      render();
+      return;
+    }
+    if (k === 'trip-edit') {
+      state.tripEditModal = null;
+      render();
+      return;
+    }
   }
     if (state.transferPaletteMenuOpen && !e.target.closest?.('.tf-pal-wrap')) {
     state.transferPaletteMenuOpen = false;

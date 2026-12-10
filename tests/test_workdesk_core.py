@@ -625,3 +625,92 @@ def test_v1_1_42_data_consistency_hotel_close_reports_and_rbac(tmp_path):
     assert authorize_lan_tool_call("app_logistics_report_action", {"task_id": tid, "action": "submit", "payload": payload_rpt}, acc) is None
     assert payload_rpt["reporter"] == "A酒店负责人"
     assert authorize_lan_tool_call("app_logistics_report_action", {"task_id": tid, "action": "resolve", "payload": {"id": rid}}, acc) is not None
+
+
+def test_v1143_per_hotel_seal_guard_and_trip_mismatch(tmp_path: Path) -> None:
+    storage = WorkdeskStorage(tmp_path)
+    t = storage.create_task(title="2026黑河活动")
+    tid = t["id"]
+    storage.logistics.save_hotels_config(tid, [
+        {"id": "h_a", "name": "国际大酒店", "roomTypes": [{"id": "std", "name": "标间", "cap": 2, "count": 2, "unit_price": 300}]},
+        {"id": "h_b", "name": "黑河宾馆", "roomTypes": [{"id": "std", "name": "标间", "cap": 2, "count": 2, "unit_price": 260}]},
+    ], sync_rooms=True)
+    storage.upsert_logistics_items(tid, "guests", [
+        {"guest_id": "g_1", "name": "张三", "dept": "一部", "gender": "男"},
+    ], actor="human")
+    storage.upsert_logistics_items(tid, "trips", [
+        {"guest_id": "g_1", "direction": "arrival", "trip_date": "2026-12-15", "transport_no": "CA101", "trip_time": "10:00"},
+        {"guest_id": "g_1", "direction": "departure", "trip_date": "2026-12-17", "transport_no": "CA102", "trip_time": "16:00"},
+    ], actor="human")
+    board = storage.get_logistics_board(tid, view="rooms")
+    rm_a = next(r for r in board["rooms"] if r["hotel_id"] == "h_a")
+    # Place stay on 12-14..12-18 (wider than trip window 12-15..12-17)
+    res_p = storage.logistics.room_action(tid, "place_guest_stay", {
+        "guest_id": "g_1", "room_id": rm_a["room_id"], "check_in": "2026-12-14", "check_out": "2026-12-18",
+    })
+    sid = res_p["stay_id"]
+    b2 = storage.get_logistics_board(tid, view="rooms")
+    trip_cfs = [c for c in b2["stay_conflicts"] if c["kind"] == "trip_mismatch"]
+    assert len(trip_cfs) == 1
+    assert trip_cfs[0]["trip_check_in"] == "2026-12-15"
+    assert trip_cfs[0]["trip_check_out"] == "2026-12-17"
+
+    # Seal 2026-12-15 ONLY for Hotel A
+    storage.logistics.room_action(tid, "close_day", {"day": "2026-12-15", "hotel_id": "h_a", "force": True})
+    import pytest
+    with pytest.raises(ValueError, match="已封账锁定"):
+        storage.logistics.room_action(tid, "clear_unlocked", {"hotel_id": "h_a", "day": "2026-12-15"})
+    # Hotel B is NOT sealed on 2026-12-15
+    res_b = storage.logistics.room_action(tid, "clear_unlocked", {"hotel_id": "h_b", "day": "2026-12-15"})
+    assert res_b["status"] == "ok"
+
+    # Align stay to trip window preserves sealed night 12-15 and trims 12-14 & 12-17
+    res_al = storage.logistics.room_action(tid, "align_stay_to_trip", {
+        "stay_id": sid, "check_in": "2026-12-15", "check_out": "2026-12-17",
+    })
+    assert res_al["check_in"] == "2026-12-15"
+    assert res_al["check_out"] == "2026-12-17"
+
+
+def test_v1143_web_bridge_rbac_and_export_isolation(tmp_path: Path) -> None:
+    from server.web_bridge import authorize_lan_tool_call, _filter_logistics_board_for_account
+    storage = WorkdeskStorage(tmp_path)
+    t = storage.create_task(title="2026黑河活动")
+    tid = t["id"]
+    storage.logistics.save_hotels_config(tid, [
+        {"id": "h_a", "name": "国际大酒店", "roomTypes": [{"id": "std", "name": "标间", "cap": 2, "count": 1, "unit_price": 300}]},
+        {"id": "h_b", "name": "黑河宾馆", "roomTypes": [{"id": "std", "name": "标间", "cap": 2, "count": 1, "unit_price": 260}]},
+    ], sync_rooms=True)
+    storage.upsert_logistics_items(tid, "guests", [
+        {"guest_id": "g_b", "name": "李四", "dept": "二部", "gender": "女"},
+    ], actor="human")
+    board = storage.get_logistics_board(tid, view="rooms")
+    rm_b = next(r for r in board["rooms"] if r["hotel_id"] == "h_b")
+    st_res = storage.logistics.room_action(tid, "place_guest_stay", {
+        "guest_id": "g_b", "room_id": rm_b["room_id"], "check_in": "2026-12-15", "check_out": "2026-12-16",
+    })
+    acc_a = {
+        "username": "hotel_a",
+        "allowed_projects": [tid],
+        "permissions": {"overview": "read", "trips": "read", "rooms": "edit", "transfers": "none", "meals": "none"},
+        "allowed_hotels": ["h_a"],
+    }
+    assert authorize_lan_tool_call("app_logistics_room_action", {"task_id": tid, "action": "undo", "payload": {}}, acc_a, storage)
+    assert authorize_lan_tool_call("app_logistics_room_action", {"task_id": tid, "action": "clear_unlocked", "payload": {"scope": "all_all"}}, acc_a, storage)
+    assert authorize_lan_tool_call("app_logistics_room_action", {"task_id": tid, "action": "remove_stay", "payload": {"stay_id": st_res["stay_id"]}}, acc_a, storage)
+    assert authorize_lan_tool_call("app_logistics_room_action", {"task_id": tid, "action": "assign_guests_hotel", "payload": {"hotel_id": "h_b", "guest_ids": ["g_b"]}}, acc_a, storage)
+
+    # Filtered board must hide Hotel B conflicts
+    b_full = storage.get_logistics_board(tid, view="rooms")
+    b_full["stay_conflicts"] = [{"conflict_id": "c1", "hotel_id": "h_b", "room_id": rm_b["room_id"]}]
+    b_a = _filter_logistics_board_for_account(b_full, acc_a)
+    assert b_a["stay_conflicts"] == []
+
+    # Export filtered by allowed_hotel_ids
+    out_paths = storage.logistics.export_excel(tid, tmp_path / "exp", kind="rooms", allowed_hotel_ids=["h_a"])
+    assert len(out_paths) == 1
+    from openpyxl import load_workbook
+    wb = load_workbook(out_paths[0])
+    ws = wb.active
+    hotels_col = [ws.cell(r, 1).value for r in range(2, ws.max_row + 1)]
+    assert all(h == "国际大酒店" for h in hotels_col)

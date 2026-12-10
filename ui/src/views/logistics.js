@@ -133,19 +133,18 @@ function renderSyncFreshnessBanner(project, board) {
 function renderFieldReportsStrip(project, board, activeTab) {
   const reports = Array.isArray(board?.field_reports) ? board.field_reports : [];
   const pendingCnt = reports.filter((r) => r && r.status === 'pending').length;
+  if (pendingCnt === 0) return '';
   return `
     <div class="lg-report-strip">
       <div class="lg-report-strip-left">
-        ${pendingCnt > 0
-          ? `<button type="button" class="lg-report-alert-btn tabular" data-action="open-field-report" data-id="${esc(project.id)}" data-tab="${esc(activeTab)}">现场异动待核实 · ${pendingCnt} 条</button>`
-          : `<span class="meta-caption">现场发现未成行、改签或换房，可随时上报同步全员</span>`}
+        <button type="button" class="lg-report-alert-btn tabular" data-action="open-field-report" data-id="${esc(project.id)}" data-tab="${esc(activeTab)}">现场异动待核实 · ${pendingCnt} 条</button>
       </div>
-      <button type="button" class="btn-secondary btn-xs" data-action="open-field-report" data-id="${esc(project.id)}" data-tab="${esc(activeTab)}">报异动${pendingCnt > 0 ? ` (${pendingCnt})` : ''}</button>
+      <button type="button" class="btn-secondary btn-xs" data-action="open-field-report" data-id="${esc(project.id)}" data-tab="${esc(activeTab)}">立即处理</button>
     </div>
   `;
 }
 
-function renderFieldReportsModal(project, board) {
+export function renderFieldReportsModal(project, board) {
   const fm = state.fieldReportModal;
   if (!fm || fm.taskId !== project.id) return '';
   const guests = Array.isArray(board?.guests) ? board.guests : [];
@@ -659,7 +658,7 @@ function renderRoomsV2(project, board, guestMap) {
           return `
             ${!canEditRooms ? '<span class="lan-ro-pill">只读模式</span>' : ''}
             ${(canEditRooms && effectivePoolScope !== 'other') ? `<button type="button" class="lg-act-btn is-primary" ${roughDisabled ? 'disabled' : ''} data-action="${isAssignMode ? 'rm2-assign-hotel-batch' : 'rm2-rough-assign'}" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-tip="${roughTip}"><span>${roughLbl}</span></button>` : ''}
-            ${canEditRooms ? `<button type="button" class="lg-act-btn is-secondary" ${undoDepth === 0 ? 'disabled' : ''} data-action="rm2-undo" data-id="${esc(project.id)}" data-tip="${undoDepth > 0 ? `撤销上一步排房操作（可撤 ${undoDepth} 步 · Ctrl+Z）` : '暂无可撤销的排房操作'}">${ICON_UNDO}<span>撤回</span></button>` : ''}
+            ${(canEditRooms && !isHotelRestricted) ? `<button type="button" class="lg-act-btn is-secondary" ${undoDepth === 0 ? 'disabled' : ''} data-action="rm2-undo" data-id="${esc(project.id)}" data-tip="${undoDepth > 0 ? `撤销上一步排房操作（可撤 ${undoDepth} 步 · Ctrl+Z）` : '暂无可撤销的排房操作'}">${ICON_UNDO}<span>撤回</span></button>` : ''}
             <button type="button" class="lg-act-btn is-secondary" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="rooms" data-tip="导出分房表">${icon('external')}<span>导出</span></button>
             ${canEditRooms ? `<div class="rm2-more-wrap">
               <button type="button" class="lg-ico-step ${moreOpen ? 'is-active' : ''}" data-action="rm2-toggle-more-menu" data-tip="酒店配置、费用测算、锁定与清空">${ICON_MORE}</button>
@@ -845,15 +844,19 @@ function renderRoomsV2(project, board, guestMap) {
           const isDisabledDay = !isHotelDay && !hasHotelStays;
           const expectedOnDay = dayStatsMap[d]?.expectedOnDay || 0;
           const assignedOnDay = dayStatsMap[d]?.assignedOnDay || 0;
-          const pct = expectedOnDay > 0 ? Math.min(100, Math.round((assignedOnDay / expectedOnDay) * 100)) : 0;
-          const isDoneDay = expectedOnDay > 0 && assignedOnDay >= expectedOnDay;
+          const pct = expectedOnDay > 0 ? Math.min(100, Math.round((assignedOnDay / expectedOnDay) * 100)) : (assignedOnDay > 0 ? 100 : 0);
+          const isOverAssigned = assignedOnDay > expectedOnDay;
+          const isDoneDay = !isOverAssigned && expectedOnDay > 0 && assignedOnDay === expectedOnDay;
           const hasUnassigned = expectedOnDay > 0 && assignedOnDay < expectedOnDay;
-          const hasC = stayConflicts.some((c) => c.day === d);
+          const hasC = stayConflicts.some((c) => c.day === d) || isOverAssigned;
           const inactiveTip = !isHotelDay
             ? (hasHotelStays ? ` · 非「${activeHotel?.name || '本酒店'}」周期（已有排房可查看）` : ` · 非「${activeHotel?.name || '本酒店'}」入住周期`)
             : '';
+          const overTip = isOverAssigned
+            ? ` · 异常：实分比应住多 ${assignedOnDay - expectedOnDay} 人（请核对行程时间或跨店归属）`
+            : '';
           return `
-            <button type="button" class="rm2-cal-day ${isActive ? 'is-active' : ''} ${isClosed ? 'is-closed' : ''} ${!isHotelDay ? 'is-hotel-inactive' : ''} ${isDoneDay ? 'is-done' : ''} ${hasUnassigned ? 'has-pending' : ''} ${hasC ? 'has-conflict' : ''}" ${isDisabledDay ? 'disabled' : ''} data-action="rm2-select-day" data-id="${esc(project.id)}" data-day="${esc(d)}" title="${esc(d)}（周${getWeekdayCn(d)}）· 已分房 ${assignedOnDay} / 应住 ${expectedOnDay} 人${isClosed ? ' · 已封账锁定' : ''}${hasC ? ' · 有撞床/混住冲突' : ''}${inactiveTip}">
+            <button type="button" class="rm2-cal-day ${isActive ? 'is-active' : ''} ${isClosed ? 'is-closed' : ''} ${!isHotelDay ? 'is-hotel-inactive' : ''} ${isDoneDay ? 'is-done' : ''} ${isOverAssigned ? 'is-over-assigned' : ''} ${hasUnassigned ? 'has-pending' : ''} ${hasC ? 'has-conflict' : ''}" ${isDisabledDay ? 'disabled' : ''} data-action="rm2-select-day" data-id="${esc(project.id)}" data-day="${esc(d)}" title="${esc(d)}（周${getWeekdayCn(d)}）· 已分房 ${assignedOnDay} / 应住 ${expectedOnDay} 人${overTip}${isClosed ? ' · 已封账锁定' : ''}${hasC && !isOverAssigned ? ' · 有排房冲突' : ''}${inactiveTip}">
               ${hasC ? '<span class="rm2-cal-cf-dot"></span>' : ''}
               <span class="rm2-cal-md tabular">${formatShortYmd(d)}<small>周${getWeekdayCn(d)}</small></span>
               <span class="rm2-cal-sub tabular">${isClosed ? `${ICON_LOCK_CLOSED} ` : ''}${assignedOnDay}/${expectedOnDay}</span>
@@ -1190,7 +1193,7 @@ function renderRoomsV2(project, board, guestMap) {
                 </select>
               </div>
             </div>
-            ${splitDays.length > 0 && otherRooms.length > 0 ? `
+            ${(canEditRooms && splitDays.length > 0 && otherRooms.length > 0) ? `
               <div class="rm2-split-box">
                 <div class="meta-caption" style="margin-bottom:6px;color:var(--text-1);font-weight:600;">中途换酒店 / 换房（拆段）</div>
                 <div class="rm2-field-row">
@@ -1213,10 +1216,10 @@ function renderRoomsV2(project, board, guestMap) {
               </div>
             ` : ''}
             <div class="rm2-modal-foot">
-              <button type="button" class="btn-ghost-danger btn-xs" data-action="rm2-remove-stay" data-id="${esc(project.id)}" data-sid="${esc(st.stay_id)}">移回待分房</button>
+              ${canEditRooms ? `<button type="button" class="btn-ghost-danger btn-xs" data-action="rm2-remove-stay" data-id="${esc(project.id)}" data-sid="${esc(st.stay_id)}">移回待分房</button>` : '<span class="lan-ro-pill">只读模式</span>'}
               <div style="display:flex;gap:6px;">
-                <button type="button" class="btn-secondary btn-xs" data-action="rm2-close-stay-modal">取消</button>
-                <button type="button" class="btn-primary btn-xs" data-action="rm2-save-stay-dates" data-id="${esc(project.id)}" data-sid="${esc(st.stay_id)}">保存日期</button>
+                <button type="button" class="btn-secondary btn-xs" data-action="rm2-close-stay-modal">关闭</button>
+                ${canEditRooms ? `<button type="button" class="btn-primary btn-xs" data-action="rm2-save-stay-dates" data-id="${esc(project.id)}" data-sid="${esc(st.stay_id)}">保存日期</button>` : ''}
               </div>
             </div>
           </div>
@@ -1242,7 +1245,15 @@ function renderRoomsV2(project, board, guestMap) {
         if (targetSex && dayStays.some((s) => ((guestMap[s.guest_id]?.gender === '男') ? '男' : '女') !== targetSex)) return false;
         return true;
       });
-      const cfTitle = cf.kind === 'mixed_gender' ? '男女混住冲突' : cf.kind === 'double_booked' ? '重复排房冲突' : '超员撞床冲突';
+      const cfTitle = cf.kind === 'mixed_gender'
+        ? '男女混住冲突'
+        : cf.kind === 'double_booked'
+          ? '重复排房冲突'
+          : cf.kind === 'trip_mismatch'
+            ? '行程时间与入住冲突'
+            : cf.kind === 'hotel_mismatch'
+              ? '房间酒店与归属不符'
+              : '超员撞床冲突';
       modalsHtml += `
         <div class="rm2-modal-backdrop" data-rm2-backdrop-close="conflict">
           <div class="rm2-modal rm2-modal-sm" data-stop-prop="1">
@@ -1252,14 +1263,18 @@ function renderRoomsV2(project, board, guestMap) {
             </div>
             <div class="rm2-split-box">
               <div class="meta-caption" style="color:var(--text-2);line-height:1.6;">
-                核定 ${cf.cap} 床，当前重叠 ${cf.count} 人：<br/>
+                ${cf.kind === 'trip_mismatch'
+                  ? `该人员航班/行程在店窗口为 <strong>${formatShortYmd(cf.trip_check_in)}–${formatShortYmd(cf.trip_check_out)}</strong>，当前占房为 <strong>${formatShortYmd(cf.stay_check_in)}–${formatShortYmd(cf.stay_check_out)}</strong>（含行程外日期 ${esc((cf.mismatch_days || []).map(formatShortYmd).join('、'))}）：<br/>`
+                  : cf.kind === 'hotel_mismatch'
+                    ? `该人员当前归属「<strong>${esc(hotelNameById[cf.expected_hotel_id] || cf.expected_hotel_id || '其他酒店')}</strong>」，但占用「<strong>${esc(cf.hotel_name || '')}</strong>」房间：<br/>`
+                    : `核定 ${cf.cap} 床，当前重叠 ${cf.count} 人：<br/>`}
                 ${cfStays.map((s) => {
                   const g = guestMap[s.guest_id] || { name: s.guest_id };
                   return `• <strong>${esc(g.name)}</strong>（${esc(g.gender || '未填')} · ${formatShortYmd(s.check_in)}–${formatShortYmd(s.check_out)}）`;
                 }).join('<br/>')}
               </div>
             </div>
-            <div class="rm2-solve-list">
+            ${!canEditRooms ? '<div class="meta-caption" style="padding:8px 0;">当前为只读权限，请联系管理员或对应酒店负责人处理。</div>' : `<div class="rm2-solve-list">
               ${cf.kind === 'mixed_gender' ? `
                 <div class="rm2-solve-note-box">
                   <label class="meta-caption" for="rm2-mixed-approve-note">同住确认说明（留档便于后续核查；分开后将自动清除）</label>
@@ -1294,7 +1309,23 @@ function renderRoomsV2(project, board, guestMap) {
                   <span class="rm2-solve-tag">一键去重</span>
                 </button>
               ` : ''}
-            </div>
+              ${cf.kind === 'trip_mismatch' && targetStay ? `
+                <button type="button" class="rm2-solve-btn is-confirm-ok" data-action="rm2-align-stay-trip" data-id="${esc(project.id)}" data-sid="${esc(targetStay.stay_id)}" data-ci="${esc(cf.trip_check_in)}" data-co="${esc(cf.trip_check_out)}">
+                  <span><strong>按行程对齐入住日期（${formatShortYmd(cf.trip_check_in)}–${formatShortYmd(cf.trip_check_out)}）</strong><small>自动裁去不在店日期，保留封账已锁晚</small></span>
+                  <span class="rm2-solve-tag">一键对齐</span>
+                </button>
+                <button type="button" class="rm2-solve-btn" data-action="rm2-remove-stay" data-id="${esc(project.id)}" data-sid="${esc(targetStay.stay_id)}">
+                  <span><strong>移出当前房间</strong><small>将该人员退回待分池重新安排</small></span>
+                  <span class="rm2-solve-tag">移出房间</span>
+                </button>
+              ` : ''}
+              ${cf.kind === 'hotel_mismatch' && targetStay ? `
+                <button type="button" class="rm2-solve-btn" data-action="rm2-remove-stay" data-id="${esc(project.id)}" data-sid="${esc(targetStay.stay_id)}">
+                  <span><strong>移出「${esc(cf.hotel_name || '当前酒店')}」房间</strong><small>释放床位，人员保留在原归属酒店待分池</small></span>
+                  <span class="rm2-solve-tag">移出房间</span>
+                </button>
+              ` : ''}
+            </div>`}
           </div>
         </div>
       `;
@@ -1608,7 +1639,7 @@ function renderRoomsV2(project, board, guestMap) {
                             </div>
                           `).join('')}
                           ${Array.from({ length: emptySlots }).map(() => `<div class="rm2-slot-empty" data-rm2-empty-slot="${esc(rm.room_id)}" data-task-id="${esc(project.id)}">空床</div>`).join('')}
-                          ${dayCf ? `<button type="button" class="rm2-cf-inline-btn" data-action="rm2-open-conflict" data-id="${esc(project.id)}" data-cid="${esc(dayCf.conflict_id)}">${dayCf.kind === 'mixed_gender' ? '混住' : `撞床 ${dayCf.count}/${dayCf.cap}`} · 解决</button>` : (() => {
+                          ${dayCf ? `<button type="button" class="rm2-cf-inline-btn" data-action="rm2-open-conflict" data-id="${esc(project.id)}" data-cid="${esc(dayCf.conflict_id)}">${dayCf.kind === 'mixed_gender' ? '混住' : dayCf.kind === 'trip_mismatch' ? '行程外' : dayCf.kind === 'hotel_mismatch' ? '跨店' : dayCf.kind === 'double_booked' ? '重排' : `撞床 ${dayCf.count}/${dayCf.cap}`} · 解决</button>` : (() => {
                             if (activeStays.length < 2) return '';
                             const pk = `${rm.room_id}|${activeStays.map((s) => s.guest_id).sort().join(',')}`;
                             const mgApp = mixedApprovals[pk];
@@ -2211,6 +2242,7 @@ export function renderLogisticsSubView(project, activeTab) {
               <th>联系 / 邀请人</th>
               ${canEditTrips ? '<th>状态</th>' : ''}
               <th class="lg-th-center">备注</th>
+              ${canEditTrips ? '<th class="lg-th-center">操作</th>' : ''}
             </tr>
           </thead>
           <tbody>
@@ -2254,9 +2286,14 @@ export function renderLogisticsSubView(project, activeTab) {
                 <td class="lg-remark-ico-cell">
                   ${noteTip ? `<span class="lg-remark-ico" data-tip="${esc(noteTip)}">${icon('file')}</span>` : '<span class="meta-caption">—</span>'}
                 </td>
+                ${canEditTrips ? `
+                  <td class="lg-nowrap" style="text-align:center;">
+                    <button type="button" class="btn-ghost-xs" data-action="open-trip-edit-modal" data-id="${esc(project.id)}" data-gid="${esc(r.g.guest_id)}" data-dir="${esc(tripDir)}" data-tip="手动修正该人员的${esc(dirLabel)}信息">${icon('edit')}</button>
+                  </td>
+                ` : ''}
               </tr>
               `;
-            }).join('') : `<tr><td colspan="7" class="meta-caption" style="text-align:center;padding:16px;">当前筛选条件下暂无人员</td></tr>`}
+            }).join('') : `<tr><td colspan="${canEditTrips ? 10 : 8}" class="meta-caption" style="text-align:center;padding:16px;">当前筛选条件下暂无人员</td></tr>`}
           </tbody>
         </table>
       </div>
@@ -2324,6 +2361,52 @@ export function renderLogisticsSubView(project, activeTab) {
       ${bodyHtml}
       ${renderDomainInputBar(project, activeTab)}
       ${renderFieldReportsModal(project, board)}
+      ${renderTripEditModal(project, board)}
     </section>
+  `;
+}
+
+function renderTripEditModal(project, board) {
+  const tm = state.tripEditModal;
+  if (!tm || tm.taskId !== project.id) return '';
+  const dirLabel = tm.direction === 'departure' ? '返程' : '去程';
+  return `
+    <div class="modal-backdrop" data-lg-backdrop-close="trip-edit">
+      <div class="modal-card lg-report-modal" data-stop-prop="1">
+        <div class="modal-head">
+          <span>编辑${dirLabel}信息 · ${esc(tm.guestName || '')}</span>
+          <button type="button" class="icon-btn-sm" data-action="close-trip-edit-modal">${icon('close')}</button>
+        </div>
+        <div class="modal-body">
+          <div class="lg-worker-fields">
+            <label>
+              <span>${dirLabel}日期（YYYY-MM-DD）</span>
+              <input type="date" class="rm2-input tabular" data-te-field="trip_date" value="${esc(tm.trip_date || '')}" />
+            </label>
+            <label>
+              <span>航班 / 车次号</span>
+              <input type="text" class="rm2-input tabular" data-te-field="transport_no" value="${esc(tm.transport_no || '')}" placeholder="如 CA1234 / G123" />
+            </label>
+            <label>
+              <span>时刻（如 14:35）</span>
+              <input type="text" class="rm2-input tabular" data-te-field="trip_time" value="${esc(tm.trip_time || '')}" placeholder="如 14:35" />
+            </label>
+            <label>
+              <span>出发 - 到达</span>
+              <input type="text" class="rm2-input" data-te-field="route" value="${esc(tm.route || '')}" placeholder="如 北京首都 - 黑河" />
+            </label>
+            <label>
+              <span>备注</span>
+              <input type="text" class="rm2-input" data-te-field="remark" value="${esc(tm.remark || '')}" placeholder="可选" />
+            </label>
+          </div>
+          <div class="meta-caption" style="margin-top:8px;">手动保存后将标记为人工确认，同步总表时不会轻易覆盖，并自动联动接送机与分房日期校验。</div>
+        </div>
+        <div class="modal-foot" style="display:flex;justify-content:flex-end;gap:8px;padding:10px 16px;border-top:1px solid var(--border);">
+          <button type="button" class="btn-secondary btn-xs" data-action="close-trip-edit-modal">取消</button>
+          <button type="button" class="btn-primary btn-xs" data-action="save-trip-edit-modal" data-id="${esc(project.id)}">保存修改</button>
+        </div>
+      </div>
+    </div>
   `;
 }
