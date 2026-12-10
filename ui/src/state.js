@@ -32,6 +32,22 @@ export const state = {
   })(),
   theme: (() => { try { return localStorage.getItem('zywoo_theme_preset_v1') || 'obsidian'; } catch { return 'obsidian'; } })(),
   themeMenuOpen: false,
+  auth: {
+    loaded: false,
+    authenticated: true,
+    isLocal: true,
+    isAdmin: true,
+    lanEnabled: false,
+    lanUrls: [],
+    port: 28765,
+    account: null,
+  },
+  lanAccess: { enabled: false, accounts: [] },
+  projectHotels: {},
+  lanRuntime: { enabled: false, bind_host: '127.0.0.1', port: 28765, lan_urls: [] },
+  settingsModalTab: 'general', // 'general' | 'lan'
+  lanAccountDraft: null,
+  lanLoginForm: { username: '', password: '', error: '', submitting: false },
   manualTheme: false,
   isSyncing: false,
 
@@ -578,6 +594,18 @@ export function applySnapshot(snap) {
   if (Array.isArray(snap.templates)) {
     state.templates = snap.templates;
   }
+  if (snap.lan_access && typeof snap.lan_access === 'object') {
+    state.lanAccess = {
+      enabled: Boolean(snap.lan_access.enabled),
+      accounts: Array.isArray(snap.lan_access.accounts) ? snap.lan_access.accounts : [],
+    };
+  }
+  if (snap.project_hotels && typeof snap.project_hotels === 'object') {
+    state.projectHotels = snap.project_hotels;
+  }
+  if (snap.lan_runtime && typeof snap.lan_runtime === 'object') {
+    state.lanRuntime = snap.lan_runtime;
+  }
   if (snap.prompt_optimizer && typeof snap.prompt_optimizer === 'object') {
     state.promptOptimizer = snap.prompt_optimizer;
   }
@@ -830,4 +858,25 @@ export function renderMarkdownLite(rawText) {
   }
 
   return `<div class="md-body">${out.join('')}</div>`;
+}
+
+export function isLanGuest() {
+  return Boolean(state.isStandaloneWeb && state.auth && !state.auth.isAdmin);
+}
+
+export function getSubTabPerm(subtab) {
+  if (!isLanGuest()) return 'edit';
+  const perms = state.auth?.account?.permissions || {};
+  return String(perms[subtab] || 'none').toLowerCase();
+}
+
+export function canEditSubTab(subtab) {
+  return getSubTabPerm(subtab) === 'edit';
+}
+
+export function getAllowedHotelIds() {
+  if (!isLanGuest()) return null;
+  const list = state.auth?.account?.allowed_hotels;
+  if (!Array.isArray(list) || list.length === 0) return null;
+  return new Set(list.map((x) => String(x || '').trim()).filter(Boolean));
 }

@@ -1,5 +1,5 @@
 import { icon } from '../icons.js';
-import { calcCycleProgress, esc, getArchivedProjects, getArchivedQuickTasks, getPendingReviewCount, getProjects, getQuickTasks, getTodoTasks, state } from '../state.js';
+import { calcCycleProgress, esc, getArchivedProjects, getArchivedQuickTasks, getPendingReviewCount, getProjects, getQuickTasks, getSubTabPerm, getTodoTasks, isLanGuest, state } from '../state.js';
 
 const SUB_ICONS = {
   overview: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>`,
@@ -69,6 +69,7 @@ export function renderSidebar() {
   const pbCount = (state.playbooks || []).length;
   const onlineProjCount = projects.filter((p) => p.doorbell_online).length;
   const collapsed = Boolean(state.sidebarCollapsed);
+  const lanGuest = isLanGuest();
   const curTheme = THEME_PRESETS.find((x) => x.id === state.theme) || THEME_PRESETS[0];
 
   const projectRows = projects
@@ -100,7 +101,7 @@ export function renderSidebar() {
             <span class="nav-ico">${renderCycleRingSvg(prog, { isRunning, hasConflicts: hasConflicts || (p.timeline || []).some((n) => n.needs_dept) })}</span>
             <span class="nav-label">${esc(p.title)}</span>
           </button>
-          <button
+          ${!lanGuest ? `          <button
             type="button"
             class="icon-btn-sm nav-proj-archive"
             data-action="archive-project"
@@ -108,7 +109,7 @@ export function renderSidebar() {
             data-tip="归档此项目（可在归档库恢复）"
           >
             ${icon('archive')}
-          </button>
+          </button>` : ''}
         </div>
         ${isActive && (state.sidebarProjectExpanded?.[p.id] !== false) ? (() => {
           const curSub = state.projectSubTab?.[p.id] || 'overview';
@@ -119,7 +120,12 @@ export function renderSidebar() {
             { key: 'transfers', label: '接送机', badge: '', hasDot: false },
             { key: 'rooms', label: '住宿分房', badge: lgc && lgc.unassigned_room > 0 ? `待分 ${lgc.unassigned_room}` : '', hasDot: Boolean(lgc && lgc.unassigned_room > 0) },
             { key: 'meals', label: '用餐排桌', badge: '', hasDot: false },
-          ];
+          ].filter((it) => !lanGuest || getSubTabPerm(it.key) !== 'none').map((it) => {
+            if (lanGuest && getSubTabPerm(it.key) === 'read' && !it.badge) {
+              return { ...it, badge: '只读' };
+            }
+            return it;
+          });
           return `
             <div class="sb-proj-subnav">
               ${items.map((it) => `
@@ -169,6 +175,7 @@ export function renderSidebar() {
       </div>
 
       <div class="sb-scroll">
+        ${!lanGuest ? `
         <div class="sb-section-head first">
           <span>AI 工作台</span>
         </div>
@@ -192,18 +199,22 @@ export function renderSidebar() {
         </button>
 
         <div class="sb-rail-sep" aria-hidden="true"></div>
+        ` : ''}
 
-        <div class="sb-section-head sb-proj-head">
+        <div class="sb-section-head sb-proj-head ${lanGuest ? 'first' : ''}">
           <span>长期项目</span>
+          ${!lanGuest ? `
           <button type="button" class="icon-btn-sm sb-add-proj" data-action="open-new-project" data-tip="新建长期项目">
             ${icon('plus')}
           </button>
+          ` : ''}
         </div>
 
         <div class="sb-proj-list">
           ${projectRows || '<div class="sb-empty-hint">暂无活跃项目</div>'}
         </div>
 
+${!lanGuest ? `
         <div class="sb-group-sep" aria-hidden="true"></div>
 
         <div class="sb-personal">
@@ -296,6 +307,7 @@ export function renderSidebar() {
           <span class="telemetry-meta tabular">${onlineProjCount}/${projects.length}</span>
         </button>
       </div>
+      ` : ''}
 
       <div class="sb-footer">
         <div class="theme-menu-anchor">
@@ -356,9 +368,16 @@ export function renderSidebar() {
             ${icon('external')}
           </button>
         ` : ''}
-        <button type="button" class="icon-btn" data-action="open-modal" data-modal="settings" data-tip="工作台设置">
-          ${icon('settings')}
-        </button>
+        ${!lanGuest ? `
+          <button type="button" class="icon-btn" data-action="open-modal" data-modal="settings" data-tip="工作台设置（含局域网共享与权限）">
+            ${icon('settings')}
+          </button>
+        ` : `
+          <div class="lan-user-chip" title="${esc(state.auth?.account?.display_name || state.auth?.account?.username || '协作者')}">
+            <span class="lan-user-name">${esc(state.auth?.account?.display_name || state.auth?.account?.username || '协作者')}</span>
+            <button type="button" class="icon-btn-sm" data-action="lan-logout" data-tip="${state.auth?.isLocal ? '退出预览并返回本机管理员' : '退出登录'}">${icon('close')}</button>
+          </div>
+        `}
       </div>
       <div class="sb-resize-handle" data-sb-resize="1" title="拖拽调整侧边栏宽度（双击恢复默认）"></div>
     </aside>
@@ -366,13 +385,13 @@ export function renderSidebar() {
     <header class="mobile-topbar">
       <button type="button" class="icon-btn" data-action="toggle-mobile-nav">${icon('menu')}</button>
       <div class="mobile-tabs">
-        <button type="button" class="m-tab ${state.activeView === 'quick' ? 'active' : ''}" data-action="switch-view" data-view="quick">快捷${reviewCount > 0 ? ` (${reviewCount})` : ''}</button>
+        ${!lanGuest ? `<button type="button" class="m-tab ${state.activeView === 'quick' ? 'active' : ''}" data-action="switch-view" data-view="quick">快捷${reviewCount > 0 ? ` (${reviewCount})` : ''}</button>` : ''}
         ${projects.length > 0 ? `<button type="button" class="m-tab ${state.activeView === 'project' ? 'active' : ''}" data-action="select-project" data-id="${esc(state.activeProjectId || projects[0].id)}">项目</button>` : ''}
-        <button type="button" class="m-tab ${state.activeView === 'todo' ? 'active' : ''}" data-action="switch-view" data-view="todo">随笔</button>
+        ${!lanGuest ? `<button type="button" class="m-tab ${state.activeView === 'todo' ? 'active' : ''}" data-action="switch-view" data-view="todo">随笔</button>` : ''}
       </div>
       <div class="mobile-actions">
         ${!state.isStandaloneWeb ? `<button type="button" class="icon-btn" data-action="open-local-web" data-tip="在浏览器中全屏打开">${icon('external')}</button>` : ''}
-        <button type="button" class="icon-btn" data-action="open-modal" data-modal="settings">${icon('settings')}</button>
+        ${!lanGuest ? `<button type="button" class="icon-btn" data-action="open-modal" data-modal="settings">${icon('settings')}</button>` : `<button type="button" class="icon-btn" data-action="lan-logout" data-tip="退出登录">${icon('close')}</button>`}
       </div>
     </header>
   `;

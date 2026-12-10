@@ -1,5 +1,5 @@
 import { icon } from '../icons.js';
-import { esc, state } from '../state.js';
+import { canEditSubTab, esc, state } from '../state.js';
 
 export const TRANSFER_PALETTES = [
   {
@@ -704,7 +704,7 @@ function renderDayInspector(projectId, blk, model) {
         </div>
 
         <div class="tf-insp-actions">
-          <button type="button" class="btn-primary btn-xs" data-action="tf-save-plan" data-id="${esc(projectId)}" data-block="${esc(blk.id)}">保存此批次安排</button>
+          ${canEditSubTab('transfers') ? `<button type="button" class="btn-primary btn-xs" data-action="tf-save-plan" data-id="${esc(projectId)}" data-block="${esc(blk.id)}">保存此批次安排</button>` : '<span class="lan-ro-pill">只读模式</span>'}
           <button type="button" class="btn-secondary btn-xs" data-action="copy-text" data-copy="${esc(wxCopyText)}">复制派车通知</button>
           ${blk.plan ? `<button type="button" class="btn-ghost-xs" data-action="tf-clear-plan" data-id="${esc(projectId)}" data-block="${esc(blk.id)}">清除</button>` : ''}
         </div>

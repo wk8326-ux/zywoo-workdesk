@@ -348,5 +348,140 @@ class WorkdeskCoreTests(unittest.TestCase):
             occupier.close()
 
 
+    def test_v1139_lan_rbac_auth_hotel_visibility_and_master_download(self) -> None:
+        import urllib.request
+        from http.cookiejar import CookieJar
+        from web_bridge import LocalWebBridge, authorize_lan_tool_call, filter_lan_tool_result
+
+        # Create two projects + one quick task
+        ws1 = self.data_dir.parent / "ws_heihe"
+        ws2 = self.data_dir.parent / "ws_other"
+        ws1.mkdir(exist_ok=True)
+        ws2.mkdir(exist_ok=True)
+        p1 = self.storage.create_task("2026黑河活动", workspace_dir=str(ws1))
+        p2 = self.storage.create_task("其他内部项目", workspace_dir=str(ws2))
+        _q = self.storage.create_task("临时快办")
+
+        # Bind a fake master file to p1
+        master_file = self.data_dir.parent / "黑河总表.xlsx"
+        master_file.write_bytes(b"FAKE-XLSX-BYTES")
+        self.storage.update_task_meta(
+            p1["id"],
+            linked_tables=[{"path": str(master_file), "name": "黑河总表.xlsx", "role": "master"}],
+        )
+
+        # Configure LAN account restricted to p1, overview=read, trips=read, rooms=edit (hotel h1 only), transfers=edit
+        cfg = self.storage.save_lan_access_config(
+            enabled=True,
+            accounts=[
+                {
+                    "username": "hotel_a",
+                    "display_name": "国际大酒店",
+                    "password": "secret123",
+                    "enabled": True,
+                    "allowed_projects": [p1["id"]],
+                    "permissions": {
+                        "overview": "edit",  # must auto-cap to read
+                        "trips": "read",
+                        "rooms": "edit",
+                        "transfers": "edit",
+                        "meals": "none",
+                    },
+                    "allowed_hotels": ["h1"],
+                }
+            ],
+        )
+        self.assertTrue(cfg["enabled"])
+        self.assertEqual(len(cfg["accounts"]), 1)
+        acc = cfg["accounts"][0]
+        self.assertEqual(acc["permissions"]["overview"], "read")
+        self.assertIsNotNone(self.storage.verify_lan_account("hotel_a", "secret123"))
+        self.assertIsNone(self.storage.verify_lan_account("hotel_a", "wrong"))
+
+        # Unit check hard RBAC authorization
+        self.assertIsNotNone(authorize_lan_tool_call("app_prepare_dispatch", {"task_id": p1["id"]}, acc))
+        self.assertIsNotNone(authorize_lan_tool_call("app_save_lan_access", {}, acc))
+        self.assertIsNotNone(authorize_lan_tool_call("app_human_update_logistics", {"task_id": p1["id"]}, acc))
+        self.assertIsNotNone(authorize_lan_tool_call("app_get_logistics_board", {"task_id": p2["id"]}, acc))
+        self.assertIsNotNone(authorize_lan_tool_call("app_logistics_room_action", {"task_id": p1["id"], "action": "clear_rooms", "payload_json": json.dumps({"scope": "day_all"})}, acc))
+        self.assertIsNotNone(authorize_lan_tool_call("app_logistics_room_action", {"task_id": p1["id"], "action": "assign_hotel_batch", "payload_json": json.dumps({"hotel_id": "h2"})}, acc))
+        self.assertIsNone(authorize_lan_tool_call("app_logistics_room_action", {"task_id": p1["id"], "action": "assign_hotel_batch", "payload_json": json.dumps({"hotel_id": "h1"})}, acc))
+        self.assertIsNone(authorize_lan_tool_call("app_logistics_transfer_action", {"task_id": p1["id"], "action": "save_plan"}, acc))
+
+        # Unit check hotel visibility filter preserves all_hotel_names & other_hotel_locked_guests
+        fake_board = {
+            "hotels": [{"id": "h1", "name": "国际大酒店"}, {"id": "h2", "name": "商贸酒店"}],
+            "rooms": [{"room_id": "r1", "hotel_id": "h1"}, {"room_id": "r2", "hotel_id": "h2", "locked": True}],
+            "room_stays": [{"guest_id": "g1", "room_id": "r1"}, {"guest_id": "g2", "room_id": "r2", "locked": True}],
+            "guests": [{"guest_id": "g1"}, {"guest_id": "g2"}, {"guest_id": "g3"}],
+        }
+        filtered = filter_lan_tool_result("app_get_logistics_board", {"isError": False, "structuredContent": {"logistics_board": fake_board}}, acc)
+        fb = filtered["structuredContent"]["logistics_board"]
+        self.assertEqual([h["id"] for h in fb["hotels"]], ["h1"])
+        self.assertEqual([r["room_id"] for r in fb["rooms"]], ["r1"])
+        self.assertEqual(len(fb["guests"]), 3)
+        self.assertEqual(fb["all_hotel_names"]["h2"], "商贸酒店")
+        self.assertEqual(fb["other_hotel_locked_guests"].get("g2"), "商贸酒店")
+
+        # End-to-end HTTP login + cookie session + filtered state + master download
+        fake_html = self.data_dir.parent / "app.html"
+        fake_html.write_text("<!doctype html><html><head></head><body>ok</body></html>", encoding="utf-8")
+
+        bridge = LocalWebBridge(
+            html_path=fake_html,
+            tool_registry={
+                "app_get_state": lambda: {"isError": False, "content": [], "structuredContent": self.storage.get_snapshot()},
+                "app_prepare_dispatch": lambda task_id="": {"isError": False, "content": [], "structuredContent": {"ran": True}},
+            },
+            storage=self.storage,
+            data_dir=self.data_dir,
+            preferred_port=0,
+        )
+        base_url = bridge.start(bind_host="127.0.0.1")
+        try:
+            cj = CookieJar()
+            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+
+            # Login as hotel_a
+            login_req = urllib.request.Request(
+                f"{base_url}/api/auth/login",
+                data=json.dumps({"username": "hotel_a", "password": "secret123"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with opener.open(login_req, timeout=5) as resp:
+                lres = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(lres["ok"])
+
+            # /api/tool app_get_state only returns p1 (no p2, no quick task)
+            st_req = urllib.request.Request(
+                f"{base_url}/api/tool",
+                data=json.dumps({"name": "app_get_state", "arguments": {}}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with opener.open(st_req, timeout=5) as resp:
+                st_res = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual([t["id"] for t in st_res["structuredContent"]["tasks"]], [p1["id"]])
+
+            # AI tool hard blocked
+            ai_req = urllib.request.Request(
+                f"{base_url}/api/tool",
+                data=json.dumps({"name": "app_prepare_dispatch", "arguments": {"task_id": p1["id"]}}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with opener.open(ai_req, timeout=5) as resp:
+                ai_res = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(ai_res["isError"])
+            self.assertIn("权限不足", ai_res["content"][0]["text"])
+
+            # Download master table works for p1
+            with opener.open(f"{base_url}/api/download/master?task_id={p1['id']}&index=0", timeout=5) as resp:
+                self.assertEqual(resp.read(), b"FAKE-XLSX-BYTES")
+        finally:
+            bridge.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

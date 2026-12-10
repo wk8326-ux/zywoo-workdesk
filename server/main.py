@@ -65,6 +65,7 @@ def create_server(data_dir: Path, html_path: Path, web_port: int = DEFAULT_WEB_P
     web_bridge = LocalWebBridge(
         html_path=html_path,
         tool_registry=tool_registry,
+        storage=storage,
         data_dir=data_dir,
         preferred_port=web_port,
     )
@@ -1384,6 +1385,53 @@ def create_server(data_dir: Path, html_path: Path, web_port: int = DEFAULT_WEB_P
         return _ok_result(
             f"已在本地浏览器打开：{url}",
             {"ok": True, "url": url, "port": web_bridge.port},
+        )
+
+    @mcp.tool(name="app_save_lan_access", meta=APP_ONLY_META)
+    def app_save_lan_access(
+        enabled: bool | None = None,
+        accounts_json: str = "",
+    ) -> types.CallToolResult:
+        try:
+            accs: list[dict[str, Any]] | None = None
+            if accounts_json:
+                parsed = json.loads(accounts_json)
+                if not isinstance(parsed, list):
+                    return _error_result("accounts_json 必须为数组")
+                accs = parsed
+            cfg = storage.save_lan_access_config(enabled=enabled, accounts=accs)
+            try:
+                web_bridge.reconfigure_bind(bool(cfg.get("enabled", False)))
+            except Exception:
+                pass
+            snap = storage.get_snapshot()
+            snap["lan_runtime"] = {
+                "enabled": bool(cfg.get("enabled", False)),
+                "bind_host": web_bridge.bind_host,
+                "port": web_bridge.port,
+                "lan_urls": web_bridge.get_lan_urls(),
+            }
+            return _ok_result("局域网共享与权限配置已保存", snap)
+        except Exception as exc:
+            return _error_result(str(exc))
+
+    @mcp.tool(name="app_get_lan_runtime", meta=APP_ONLY_META)
+    def app_get_lan_runtime() -> types.CallToolResult:
+        if not web_bridge.port:
+            try:
+                web_bridge.start()
+            except Exception:
+                pass
+        return _ok_result(
+            "ok",
+            {
+                "lan_runtime": {
+                    "enabled": web_bridge.is_lan_enabled(),
+                    "bind_host": web_bridge.bind_host,
+                    "port": web_bridge.port,
+                    "lan_urls": web_bridge.get_lan_urls(),
+                }
+            },
         )
 
     return mcp, storage

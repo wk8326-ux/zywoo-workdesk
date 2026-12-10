@@ -1,7 +1,7 @@
 import { App, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
 import { icon } from './icons.js';
-import { applyDocumentTheme, applySnapshot, buildDiscussionPreview, copyText, formatElapsed, getQuickTasks, getSnapshotSig, getTask, getTaskMode, imeGuard, renderRenamePreviewLocal, resetProjectTransientViewState, saveRoomPoolWidth, saveSidebarWidth, saveTextareaHeight, showToast, state, todayIso, toggleProjSummaryDefaultExpanded, toggleSidebarCollapsed } from './state.js';
-import { ensureProjectConfigDraft, renderDrawer, renderGlobalDropOverlay, renderModal } from './views/overlays.js';
+import { applyDocumentTheme, applySnapshot, buildDiscussionPreview, copyText, formatElapsed, getProjects, getQuickTasks, getSnapshotSig, getSubTabPerm, getTask, getTaskMode, imeGuard, isLanGuest, renderRenamePreviewLocal, resetProjectTransientViewState, saveRoomPoolWidth, saveSidebarWidth, saveTextareaHeight, showToast, state, todayIso, toggleProjSummaryDefaultExpanded, toggleSidebarCollapsed } from './state.js';
+import { ensureProjectConfigDraft, renderDrawer, renderGlobalDropOverlay, renderLanLoginScreen, renderModal } from './views/overlays.js';
 import { renderProjectView } from './views/project.js';
 import { renderQuickView } from './views/quick.js';
 import { getEffectiveHotels } from './views/logistics.js';
@@ -104,6 +104,10 @@ function render() {
   hideTip();
   const root = document.getElementById('appRoot');
   if (!root) return;
+  if (state.isStandaloneWeb && state.auth?.loaded && !state.auth.authenticated) {
+    root.innerHTML = renderLanLoginScreen();
+    return;
+  }
 
   const scrollSelectors = ['.rm2-canvas', '.rm2-pool-list', '.lg-table-scroll', '.main-canvas'];
   const savedScrolls = scrollSelectors.map((sel) => {
@@ -711,6 +715,250 @@ document.addEventListener('click', async (ev) => {
       break;
     }
 
+    case 'download-master-table': {
+      const tid = target.getAttribute('data-id') || '';
+      const idx = target.getAttribute('data-idx') || '0';
+      if (!tid) return;
+      const a = document.createElement('a');
+      a.href = `/api/download/master?task_id=${encodeURIComponent(tid)}&index=${encodeURIComponent(idx)}`;
+      a.download = '';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      showToast('正在下载最新总表…', 'ok');
+      break;
+    }
+
+    case 'lan-login-submit': {
+      const lf = state.lanLoginForm || { username: '', password: '', error: '', submitting: false };
+      if (!lf.username.trim() || !lf.password) {
+        state.lanLoginForm = { ...lf, error: '请输入账号和口令' };
+        render();
+        return;
+      }
+      state.lanLoginForm = { ...lf, submitting: true, error: '' };
+      render();
+      try {
+        const resp = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: lf.username.trim(), password: lf.password }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || !data.ok) {
+          state.lanLoginForm = { ...lf, submitting: false, error: data.error || '登录失败' };
+          render();
+          return;
+        }
+        state.lanLoginForm = { username: '', password: '', error: '', submitting: false };
+        window.location.reload();
+      } catch (err) {
+        state.lanLoginForm = { ...lf, submitting: false, error: err?.message || '网络连接失败' };
+        render();
+      }
+      break;
+    }
+
+    case 'lan-logout': {
+      try {
+        await fetch('/api/auth/logout', { method: 'POST' });
+      } catch {
+        // ignore
+      }
+      window.location.href = '/';
+      break;
+    }
+
+    case 'lan-preview-account': {
+      const aid = target.getAttribute('data-aid') || '';
+      if (!aid) return;
+      try {
+        const resp = await fetch('/api/auth/preview', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ account_id: aid }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || !data.ok) {
+          showToast(data.error || '切换预览失败', 'alert');
+          return;
+        }
+        window.location.href = '/';
+      } catch (err) {
+        showToast(err?.message || '切换预览失败', 'alert');
+      }
+      break;
+    }
+
+    case 'settings-tab': {
+      state.settingsModalTab = target.getAttribute('data-tab') || 'general';
+      if (state.settingsModalTab === 'lan') {
+        callAppTool('app_get_lan_runtime', {}).then(() => render()).catch(() => {});
+      }
+      render();
+      break;
+    }
+
+    case 'lan-toggle-enabled': {
+      const next = !(state.lanAccess && state.lanAccess.enabled);
+      try {
+        await callAppTool('app_save_lan_access', { enabled: next });
+        render();
+        showToast(next ? '已开启局域网共享（监听 0.0.0.0）' : '已关闭局域网共享（仅限本机）', 'ok');
+      } catch (err) {
+        showToast(err?.message || '切换局域网共享失败', 'alert');
+      }
+      break;
+    }
+
+    case 'lan-copy-url': {
+      const u = target.getAttribute('data-url') || '';
+      if (u) {
+        await copyText(u);
+        showToast(`已复制局域网地址：${u}`, 'ok');
+      }
+      break;
+    }
+
+    case 'lan-copy-fw': {
+      const cmd = target.getAttribute('data-cmd') || '';
+      if (cmd) {
+        await copyText(cmd);
+        showToast('已复制防火墙放行命令', 'ok');
+      }
+      break;
+    }
+
+    case 'lan-new-account': {
+      const projs = getProjects();
+      state.lanAccountDraft = {
+        id: '',
+        username: '',
+        display_name: '',
+        password: '',
+        enabled: true,
+        allowed_projects: projs.length === 1 ? [projs[0].id] : [],
+        permissions: { overview: 'read', trips: 'read', rooms: 'read', transfers: 'edit', meals: 'none' },
+        allowed_hotels: [],
+      };
+      render();
+      break;
+    }
+
+    case 'lan-edit-account': {
+      const aid = target.getAttribute('data-aid') || '';
+      const acc = (state.lanAccess?.accounts || []).find((a) => a.id === aid);
+      if (!acc) return;
+      state.lanAccountDraft = {
+        id: acc.id,
+        username: acc.username || '',
+        display_name: acc.display_name || '',
+        password: '',
+        enabled: acc.enabled !== false,
+        allowed_projects: [...(acc.allowed_projects || [])],
+        permissions: { overview: 'read', trips: 'read', rooms: 'read', transfers: 'edit', meals: 'none', ...(acc.permissions || {}) },
+        allowed_hotels: [...(acc.allowed_hotels || [])],
+      };
+      render();
+      break;
+    }
+
+    case 'lan-cancel-account': {
+      state.lanAccountDraft = null;
+      render();
+      break;
+    }
+
+    case 'lan-toggle-draft-enabled': {
+      if (!state.lanAccountDraft) return;
+      state.lanAccountDraft.enabled = !(state.lanAccountDraft.enabled !== false);
+      render();
+      break;
+    }
+
+    case 'lan-toggle-draft-project': {
+      if (!state.lanAccountDraft) return;
+      const pid = target.getAttribute('data-pid') || '';
+      const arr = new Set(state.lanAccountDraft.allowed_projects || []);
+      if (arr.has(pid)) arr.delete(pid);
+      else arr.add(pid);
+      state.lanAccountDraft.allowed_projects = Array.from(arr);
+      render();
+      break;
+    }
+
+    case 'lan-toggle-draft-hotel': {
+      if (!state.lanAccountDraft) return;
+      const hid = target.getAttribute('data-hid') || '';
+      const arr = new Set(state.lanAccountDraft.allowed_hotels || []);
+      if (arr.has(hid)) arr.delete(hid);
+      else arr.add(hid);
+      state.lanAccountDraft.allowed_hotels = Array.from(arr);
+      render();
+      break;
+    }
+
+    case 'lan-set-draft-perm': {
+      if (!state.lanAccountDraft) return;
+      const k = target.getAttribute('data-key') || '';
+      const v = target.getAttribute('data-val') || 'none';
+      state.lanAccountDraft.permissions = { ...(state.lanAccountDraft.permissions || {}), [k]: v };
+      render();
+      break;
+    }
+
+    case 'lan-save-account': {
+      const d = state.lanAccountDraft;
+      if (!d) return;
+      const uname = String(d.username || '').trim();
+      if (!uname) {
+        showToast('用户名不能为空', 'alert');
+        return;
+      }
+      if (!d.id && !String(d.password || '')) {
+        showToast('新建账号必须设置登录口令', 'alert');
+        return;
+      }
+      const list = (state.lanAccess?.accounts || []).map((a) => ({ ...a }));
+      const idx = d.id ? list.findIndex((a) => a.id === d.id) : -1;
+      const nextItem = {
+        id: d.id || '',
+        username: uname,
+        display_name: String(d.display_name || uname).trim(),
+        password: String(d.password || ''),
+        enabled: d.enabled !== false,
+        allowed_projects: d.allowed_projects || [],
+        permissions: d.permissions || {},
+        allowed_hotels: d.allowed_hotels || [],
+      };
+      if (idx >= 0) list[idx] = nextItem;
+      else list.push(nextItem);
+      try {
+        await callAppTool('app_save_lan_access', { accounts_json: JSON.stringify(list) });
+        state.lanAccountDraft = null;
+        render();
+        showToast(`协作者「${nextItem.display_name}」已保存`, 'ok');
+      } catch (err) {
+        showToast(err?.message || '保存协作者失败', 'alert');
+      }
+      break;
+    }
+
+    case 'lan-delete-account': {
+      const aid = target.getAttribute('data-aid') || '';
+      if (!aid) return;
+      const list = (state.lanAccess?.accounts || []).filter((a) => a.id !== aid);
+      try {
+        await callAppTool('app_save_lan_access', { accounts_json: JSON.stringify(list) });
+        if (state.lanAccountDraft?.id === aid) state.lanAccountDraft = null;
+        render();
+        showToast('已删除该协作者账号', 'ok');
+      } catch (err) {
+        showToast(err?.message || '删除协作者失败', 'alert');
+      }
+      break;
+    }
+
     case 'open-local-web': {
       try {
         const pid = state.activeView === 'project' ? String(state.activeProjectId || '') : '';
@@ -728,6 +976,8 @@ document.addEventListener('click', async (ev) => {
       const m = target.getAttribute('data-modal');
       state.modal = m;
       if (m === 'settings') {
+        state.lanAccountDraft = null;
+        callAppTool('app_get_lan_runtime', {}).then(() => render()).catch(() => {});
         state.settingsForm = {
           base_url: state.promptOptimizer.base_url || '',
           api_key: '',
@@ -3385,6 +3635,18 @@ document.addEventListener('click', async (ev) => {
       const tid = target.getAttribute('data-id');
       const kind = target.getAttribute('data-kind') || 'all';
       if (!tid) return;
+      if (state.isStandaloneWeb) {
+        const a = document.createElement('a');
+        a.href = `/api/download/export?task_id=${encodeURIComponent(tid)}&kind=${encodeURIComponent(kind)}`;
+        a.download = '';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        state.logisticsExportMenuOpen = false;
+        render();
+        showToast('正在下载 Excel 表格…', 'check');
+        break;
+      }
       try {
         const res = await callAppTool('app_export_logistics_excel', { task_id: tid, kind });
         const paths = res?.structuredContent?.exported_paths || [];
@@ -4457,6 +4719,7 @@ setInterval(() => {
 let pollTick = 0;
 setInterval(() => {
   if (typeof document !== 'undefined' && document.hidden) return;
+  if (state.isStandaloneWeb && state.auth?.loaded && !state.auth.authenticated) return;
   pollTick += 1;
   const hasRunning = state.tasks.some((t) => t.status === 'running');
   if (hasRunning || pollTick % 2 === 0) {
@@ -4497,12 +4760,41 @@ async function bootstrap() {
   render();
   if (state.isStandaloneWeb) {
     try {
-      document.title = 'zywoo工作节点 · 本地全屏工作台';
+      const meResp = await fetch('/api/auth/me');
+      const me = await meResp.json();
+      state.auth = {
+        loaded: true,
+        authenticated: Boolean(me.authenticated),
+        isLocal: Boolean(me.is_local),
+        isAdmin: Boolean(me.is_admin),
+        lanEnabled: Boolean(me.lan_enabled),
+        lanUrls: Array.isArray(me.lan_urls) ? me.lan_urls : [],
+        port: Number(me.port || 28765),
+        account: me.account || null,
+      };
+      if (!state.auth.authenticated) {
+        document.title = 'zywoo工作节点 · 协作者登录';
+        render();
+        return;
+      }
+      document.title = state.auth.isAdmin
+        ? 'zywoo工作节点 · 本地全屏工作台'
+        : `zywoo工作节点 · ${state.auth.account?.display_name || '协作者'}`;
       state.canMessage = false;
       await refreshState(true);
       const qs = new URLSearchParams(window.location.search || '');
-      const pid = qs.get('project') || '';
-      const tab = qs.get('tab') || '';
+      let pid = qs.get('project') || '';
+      let tab = qs.get('tab') || '';
+      const projs = getProjects();
+      if (!state.auth.isAdmin) {
+        if (!pid || !getTask(pid)) {
+          pid = projs[0]?.id || '';
+        }
+        const availTabs = ['overview', 'trips', 'transfers', 'rooms', 'meals'].filter((k) => getSubTabPerm(k) !== 'none');
+        if (!tab || !availTabs.includes(tab)) {
+          tab = availTabs[0] || 'overview';
+        }
+      }
       if (pid && getTask(pid)) {
         state.activeView = 'project';
         state.activeProjectId = pid;
@@ -5543,5 +5835,26 @@ document.addEventListener('keydown', async (e) => {
     render();
   } catch (err) {
     showToast(err?.message || '撤回失败', 'alert');
+  }
+});
+
+document.addEventListener('input', (ev) => {
+  const el = ev.target;
+  if (!el || !el.getAttribute) return;
+  const lk = el.getAttribute('data-lan-login');
+  if (lk) {
+    state.lanLoginForm = { ...(state.lanLoginForm || {}), [lk]: el.value, error: '' };
+    return;
+  }
+  const dk = el.getAttribute('data-lan-draft');
+  if (dk && state.lanAccountDraft) {
+    state.lanAccountDraft[dk] = el.value;
+  }
+});
+
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter' && ev.target?.getAttribute?.('data-lan-login')) {
+    const btn = document.querySelector('[data-action="lan-login-submit"]');
+    if (btn) btn.click();
   }
 });

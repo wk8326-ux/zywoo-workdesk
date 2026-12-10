@@ -6,6 +6,8 @@ import base64
 import binascii
 from datetime import date, datetime, timedelta
 import hashlib
+import secrets
+import hmac
 import json
 import os
 from pathlib import Path
@@ -641,6 +643,196 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
             settings["engine_mode"] = "agy"
             self._save_settings(settings)
             return "agy"
+
+    # ------------------------------------------------------------------
+    # LAN Sharing & Granular RBAC Config (v1.1.39)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _default_lan_permissions() -> dict[str, str]:
+        return {
+            "overview": "read",
+            "trips": "read",
+            "rooms": "read",
+            "transfers": "edit",
+            "meals": "none",
+        }
+
+    @staticmethod
+    def _normalize_lan_permissions(raw: Any) -> dict[str, str]:
+        base = WorkdeskStorage._default_lan_permissions()
+        if not isinstance(raw, dict):
+            return base
+        valid = {"none", "read", "edit"}
+        out: dict[str, str] = {}
+        for key, default_val in base.items():
+            val = str(raw.get(key) or default_val).strip().lower()
+            if val not in valid:
+                val = default_val
+            # Overview is strictly capped at read/none for LAN collaborators (AI always blocked)
+            if key == "overview" and val == "edit":
+                val = "read"
+            out[key] = val
+        return out
+
+    @staticmethod
+    def _hash_lan_password(password: str) -> str:
+        salt = secrets.token_hex(16)
+        dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120000).hex()
+        return f"pbkdf2_sha256${salt}${dk}"
+
+    @staticmethod
+    def _verify_lan_password(password: str, stored_hash: str) -> bool:
+        try:
+            parts = str(stored_hash or "").split("$")
+            if len(parts) != 3 or parts[0] != "pbkdf2_sha256":
+                return False
+            _, salt, expected = parts
+            dk = hashlib.pbkdf2_hmac("sha256", str(password or "").encode("utf-8"), salt.encode("utf-8"), 120000).hex()
+            return hmac.compare_digest(dk, expected)
+        except Exception:
+            return False
+
+    def _sanitize_lan_account(self, acc: dict[str, Any], *, include_hash: bool = False) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "id": str(acc.get("id") or ""),
+            "username": str(acc.get("username") or "").strip(),
+            "display_name": str(acc.get("display_name") or acc.get("username") or "").strip(),
+            "enabled": bool(acc.get("enabled", True)),
+            "has_password": bool(acc.get("password_hash")),
+            "allowed_projects": [str(x).strip() for x in (acc.get("allowed_projects") or []) if str(x).strip()],
+            "permissions": self._normalize_lan_permissions(acc.get("permissions")),
+            "allowed_hotels": [str(x).strip() for x in (acc.get("allowed_hotels") or []) if str(x).strip()],
+        }
+        if include_hash:
+            out["password_hash"] = str(acc.get("password_hash") or "")
+        return out
+
+    def get_lan_access_config(self, *, include_hashes: bool = False) -> dict[str, Any]:
+        settings = self._load_settings()
+        raw = settings.get("lan_access")
+        if not isinstance(raw, dict):
+            return {"enabled": False, "accounts": []}
+        accs = raw.get("accounts") if isinstance(raw.get("accounts"), list) else []
+        return {
+            "enabled": bool(raw.get("enabled", False)),
+            "accounts": [
+                self._sanitize_lan_account(a, include_hash=include_hashes)
+                for a in accs
+                if isinstance(a, dict) and str(a.get("username") or "").strip()
+            ],
+        }
+
+    def save_lan_access_config(
+        self,
+        *,
+        enabled: bool | None = None,
+        accounts: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        with self._settings_lock():
+            settings = self._load_settings()
+            prev = settings.get("lan_access") if isinstance(settings.get("lan_access"), dict) else {}
+            prev_enabled = bool(prev.get("enabled", False))
+            prev_accs = prev.get("accounts") if isinstance(prev.get("accounts"), list) else []
+            prev_by_id = {str(a.get("id") or ""): a for a in prev_accs if isinstance(a, dict) and a.get("id")}
+            prev_by_user = {str(a.get("username") or "").strip().lower(): a for a in prev_accs if isinstance(a, dict) and a.get("username")}
+
+            next_enabled = prev_enabled if enabled is None else bool(enabled)
+            if accounts is None:
+                next_accs = prev_accs
+            else:
+                next_accs = []
+                seen_users: set[str] = set()
+                for idx, raw_a in enumerate(accounts):
+                    if not isinstance(raw_a, dict):
+                        continue
+                    uname = str(raw_a.get("username") or "").strip()
+                    if not uname:
+                        raise ValueError(f"第 {idx + 1} 个账号用户名不能为空")
+                    ukey = uname.lower()
+                    if ukey in seen_users:
+                        raise ValueError(f"用户名重复：{uname}")
+                    seen_users.add(ukey)
+
+                    aid = str(raw_a.get("id") or "").strip()
+                    old = prev_by_id.get(aid) or prev_by_user.get(ukey) or {}
+                    if not aid:
+                        aid = str(old.get("id") or f"lan_{secrets.token_hex(6)}")
+
+                    plain_pw = str(raw_a.get("password") or "")
+                    if plain_pw:
+                        pw_hash = self._hash_lan_password(plain_pw)
+                    else:
+                        pw_hash = str(old.get("password_hash") or "")
+                    if not pw_hash:
+                        raise ValueError(f"账号「{uname}」必须设置登录口令")
+
+                    next_accs.append({
+                        "id": aid,
+                        "username": uname,
+                        "display_name": str(raw_a.get("display_name") or uname).strip(),
+                        "password_hash": pw_hash,
+                        "enabled": bool(raw_a.get("enabled", True)),
+                        "allowed_projects": [str(x).strip() for x in (raw_a.get("allowed_projects") or []) if str(x).strip()],
+                        "permissions": self._normalize_lan_permissions(raw_a.get("permissions")),
+                        "allowed_hotels": [str(x).strip() for x in (raw_a.get("allowed_hotels") or []) if str(x).strip()],
+                    })
+
+            settings["lan_access"] = {
+                "enabled": next_enabled,
+                "accounts": next_accs,
+            }
+            self._save_settings(settings)
+            return self.get_lan_access_config(include_hashes=False)
+
+    def verify_lan_account(self, username: str, password: str) -> dict[str, Any] | None:
+        uname = str(username or "").strip().lower()
+        if not uname or not password:
+            return None
+        cfg = self.get_lan_access_config(include_hashes=True)
+        for acc in cfg["accounts"]:
+            if acc["username"].lower() == uname:
+                if not acc.get("enabled", True):
+                    return None
+                if self._verify_lan_password(password, acc.get("password_hash", "")):
+                    return self._sanitize_lan_account(acc, include_hash=False)
+                return None
+        return None
+
+    def get_lan_account_by_id(self, account_id: str) -> dict[str, Any] | None:
+        aid = str(account_id or "").strip()
+        if not aid:
+            return None
+        cfg = self.get_lan_access_config(include_hashes=False)
+        for acc in cfg["accounts"]:
+            if acc["id"] == aid and acc.get("enabled", True):
+                return acc
+        return None
+
+    def list_project_hotels_summary(self) -> dict[str, list[dict[str, str]]]:
+        out: dict[str, list[dict[str, str]]] = {}
+        try:
+            tasks = self._load_tasks()
+        except Exception:
+            return out
+        for t in tasks:
+            if self.classify_task_mode(t) != "dedicated" or t.get("archived"):
+                continue
+            tid = str(t.get("id") or "")
+            if not tid:
+                continue
+            try:
+                lg = self._load_logistics(tid)
+                hotels = lg.get("hotels") if isinstance(lg, dict) else []
+                if isinstance(hotels, list) and hotels:
+                    out[tid] = [
+                        {"id": str(h.get("id") or ""), "name": str(h.get("name") or "")}
+                        for h in hotels
+                        if isinstance(h, dict) and h.get("id")
+                    ]
+            except Exception:
+                pass
+        return out
 
     # ------------------------------------------------------------------
     # Prompt Optimizer (OpenAI-Compatible HTTP via stdlib urllib)
@@ -1487,6 +1679,8 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
                 "due_reminders": self.get_due_reminders(),
                 "engine_mode": "agy",
                 "data_dir": str(self.data_dir),
+                "lan_access": self.get_lan_access_config(include_hashes=False),
+                "project_hotels": self.list_project_hotels_summary(),
             }
 
     def list_tasks(self, status: str | None = None) -> list[dict[str, Any]]:

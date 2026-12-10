@@ -13,7 +13,7 @@ const CAT_LABEL_MAP = {
 };
 
 import { icon } from '../icons.js';
-import { baseName, calcCycleProgress, esc, renderMarkdownLite, formatElapsed, getMasterTables, getPlaybook, getTask, state } from '../state.js';
+import { baseName, calcCycleProgress, esc, renderMarkdownLite, formatElapsed, getMasterTables, getPlaybook, getTask, isLanGuest, state } from '../state.js';
 
 export function buildTimelineVersionMap(project) {
   const nodeIdToVersion = new Map();
@@ -153,23 +153,24 @@ export function groupTimelineIntoBatches(nodes) {
 }
 
 export function renderBatchEntry(task, n) {
+  const lanGuest = isLanGuest();
   const isMerged = Boolean(n.merged);
   if (n.kind === 'file') {
     const isEditingDept = state.editingDeptNodeId === n.id;
     const deptDraft = state.deptDrafts[n.id] || '';
     return `
       <div class="batch-entry">
-        <button type="button" class="tl-file-link" data-action="open-local-path" data-path="${esc(n.path)}" data-tip="单击用本机软件打开">
+        <button type="button" class="tl-file-link" ${lanGuest ? 'disabled' : `data-action="open-local-path" data-path="${esc(n.path)}" data-tip="单击用本机软件打开"`}>
           ${esc(n.name || baseName(n.path))}
         </button>
         ${n.row_count > 0 ? `<span class="meta-caption">${n.row_count}行</span>` : ''}
         ${n.note ? `<span class="tl-note-badge">${esc(n.note)}</span>` : ''}
-        ${!isMerged ? `
+        ${(!isMerged && !lanGuest) ? `
           <button type="button" class="tl-del-btn" style="opacity:0.7;" data-action="remove-node" data-task-id="${esc(task.id)}" data-node-id="${esc(n.id)}" data-tip="撤回此条">
             ${icon('close')}
           </button>
         ` : ''}
-        ${n.needs_dept ? (
+        ${(n.needs_dept && !lanGuest) ? (
           isEditingDept ? `
             <div class="tl-dept-edit">
               <input type="text" class="tl-dept-input" data-field="node-dept" data-task-id="${esc(task.id)}" data-node-id="${esc(n.id)}" placeholder="输入部门名称回车…" value="${esc(deptDraft)}" />
@@ -185,7 +186,7 @@ export function renderBatchEntry(task, n) {
   return `
     <div class="batch-entry">
       <span class="body-text">${esc(n.text || '')}</span>
-      ${!isMerged ? `
+      ${(!isMerged && !lanGuest) ? `
         <button type="button" class="tl-del-btn" style="opacity:0.7;" data-action="remove-node" data-task-id="${esc(task.id)}" data-node-id="${esc(n.id)}" data-tip="删除说明">
           ${icon('close')}
         </button>
@@ -207,6 +208,7 @@ export function renderProjectView() {
     `;
   }
 
+  const lanGuest = isLanGuest();
   const isRunning = project.status === 'running';
   const pb = getPlaybook(project.playbook_id);
   const prog = calcCycleProgress(project.start_at, project.due_at);
@@ -261,17 +263,17 @@ export function renderProjectView() {
       <header class="view-header">
         <div class="view-title-group">
           <h1 class="view-title">${esc(project.title)}</h1>
-          ${project.doorbell_online
+          ${!lanGuest ? `          ${project.doorbell_online
             ? `<span class="status-beacon online" data-tip="${esc(sessionTip)}">${icon('radio')}</span>`
-            : `<button type="button" class="status-beacon offline" data-action="copy-connect-doorbell" data-id="${esc(project.id)}" data-tip="${esc(sessionTip)}">${icon('radio')}</button>`}
+            : `<button type="button" class="status-beacon offline" data-action="copy-connect-doorbell" data-id="${esc(project.id)}" data-tip="${esc(sessionTip)}">${icon('radio')}</button>`}` : '<span class="lan-ro-pill">协作者视图</span>'}
           ${prog ? `
-            <span class="proj-cycle-pill tabular" data-action="open-project-drawer" data-id="${esc(project.id)}" data-tab="config" data-tip="${esc(prog.rangeText)} · 点击修改起止周期">
+            <span class="proj-cycle-pill tabular" ${lanGuest ? "" : `data-action="open-project-drawer" data-id="${esc(project.id)}" data-tab="config"`} data-tip="${esc(prog.rangeText)}">
               <span class="cycle-bar-mini"><span class="cycle-bar-fill ${prog.overdue ? 'overdue' : ''}" style="width:${prog.pct}%"></span></span>
               <span>${esc(prog.label)}</span>
             </span>
           ` : ''}
           <div class="proj-stage-wrap">
-            <button type="button" class="proj-stage-pill stage-${stageCode.toLowerCase()}" data-action="toggle-stage-menu" data-id="${esc(project.id)}" data-tip="${esc(stageMeta.desc)} · 点击切换阶段">
+            <button type="button" class="proj-stage-pill stage-${stageCode.toLowerCase()}" ${lanGuest ? "disabled" : `data-action="toggle-stage-menu" data-id="${esc(project.id)}"`} data-tip="${esc(stageMeta.desc)}">
               <span>${esc(stageMeta.label)}</span>
             </button>
             ${isStageMenuOpen ? `
@@ -309,15 +311,22 @@ export function renderProjectView() {
         </div>
 
         <div class="proj-header-right">
-          ${isRunning ? `
+          ${(!lanGuest && isRunning) ? `
             <span class="run-ack-label ${isWaitingLong ? 'is-slow' : ''}">${isWaitingLong ? '等待较久' : (isWaitingAck ? '等待接单' : '处理中')}</span>
             <span class="run-clock tabular" data-run-timer="${esc(project.running_started_at || project.updated_at)}">${formatElapsed(project.running_started_at || project.updated_at)}</span>
             <button type="button" class="btn-ghost-danger btn-xs" data-action="cancel-running" data-id="${esc(project.id)}">${icon('stop')} <span>中止</span></button>
           ` : ''}
-          <button type="button" class="btn-secondary btn-xs ${isDrawerOpenHere ? 'active' : ''}" data-action="open-project-drawer" data-id="${esc(project.id)}" data-tab="report" data-tip="打开审计与配置抽屉">
-            ${icon('sliders')} <span>详情</span>
-            ${allLinkedCount > 1 ? `<span class="btn-badge tabular">${allLinkedCount}</span>` : ''}
-          </button>
+          ${(lanGuest && primaryMaster) ? `
+            <button type="button" class="btn-secondary btn-xs" data-action="download-master-table" data-id="${esc(project.id)}" data-idx="0" data-tip="下载最新总表到本机">
+              ${icon('sheet')} <span>下载最新总表</span>
+            </button>
+          ` : ''}
+          ${!lanGuest ? `
+            <button type="button" class="btn-secondary btn-xs ${isDrawerOpenHere ? 'active' : ''}" data-action="open-project-drawer" data-id="${esc(project.id)}" data-tab="report" data-tip="打开审计与配置抽屉">
+              ${icon('sliders')} <span>详情</span>
+              ${allLinkedCount > 1 ? `<span class="btn-badge tabular">${allLinkedCount}</span>` : ''}
+            </button>
+          ` : ''}
         </div>
       </header>
 
@@ -334,10 +343,10 @@ export function renderProjectView() {
           </div>
         ` : (!activeSummary.text ? `
           <div class="proj-assets-strip">
-            ${masterTables.map((tbl) => `
-              <button type="button" class="asset-pill" data-action="open-local-path" data-path="${esc(tbl.path)}">
+            ${masterTables.map((tbl, idx) => `
+              <button type="button" class="asset-pill" data-action="${lanGuest ? 'download-master-table' : 'open-local-path'}" data-id="${esc(project.id)}" data-idx="${idx}" data-path="${esc(tbl.path)}">
                 <span class="chip-ico">${icon('sheet')}</span>
-                <span>${esc(tbl.name || baseName(tbl.path))}</span>
+                <span>${lanGuest ? '下载最新总表 · ' : ''}${esc(tbl.name || baseName(tbl.path))}</span>
                 ${tbl.stats_delta ? `<span class="asset-pill-delta">${esc(tbl.stats_delta)}</span>` : ''}
                 <span class="chip-ext">${icon('external')}</span>
               </button>
@@ -345,7 +354,7 @@ export function renderProjectView() {
           </div>
         ` : '')}
 
-        ${conflicts.length > 0 ? `
+        ${(!lanGuest && conflicts.length > 0) ? `
           <div class="conflicts-panel">
             <div class="conflicts-head">${icon('alert')} <span>待拍板收件箱 · ${conflicts.length} 项需要你的决定</span></div>
             <div class="conflicts-list">
@@ -379,7 +388,7 @@ export function renderProjectView() {
           </div>
         ` : ''}
 
-        ${pendingRes.length > 0 && conflicts.length === 0 ? `
+        ${(!lanGuest && pendingRes.length > 0 && conflicts.length === 0) ? `
           <div class="pending-res-strip">
             <span>有 ${pendingRes.length} 条已拍板决议，将在下次发送时自动带入</span>
           </div>
@@ -425,21 +434,23 @@ export function renderProjectView() {
 
             ${primaryMaster ? `
               <div class="hero-cta-row">
-                <button type="button" class="hero-output-chip" data-action="open-local-path" data-path="${esc(primaryMaster.path)}">
+                <button type="button" class="hero-output-chip" data-action="${lanGuest ? 'download-master-table' : 'open-local-path'}" data-id="${esc(project.id)}" data-idx="0" data-path="${esc(primaryMaster.path)}">
                   <span class="chip-ico">${icon('sheet')}</span>
-                  <span>${esc(primaryMaster.name || baseName(primaryMaster.path))}</span>
+                  <span>${lanGuest ? '下载最新总表 · ' : ''}${esc(primaryMaster.name || baseName(primaryMaster.path))}</span>
                   <span class="chip-ext">${icon('external')}</span>
                 </button>
-                <button type="button" class="hero-corner-ico" data-action="open-project-drawer" data-id="${esc(project.id)}" data-tab="report" data-tip="查看轮次变更总账">
-                  ${icon('history')}
-                </button>
+                ${!lanGuest ? `
+                  <button type="button" class="hero-corner-ico" data-action="open-project-drawer" data-id="${esc(project.id)}" data-tab="report" data-tip="查看轮次变更总账">
+                    ${icon('history')}
+                  </button>
+                ` : ''}
               </div>
             ` : ''}
           </article>
         ` : ''}
       </section>
 
-      <!-- L3: Unified Seamless Composer -->
+      ${!lanGuest ? `<!-- L3: Unified Seamless Composer -->
       <section class="unified-composer ${Boolean(state.composerExpanded?.[`proj_${project.id}`]) || hasDraftOrFiles || optFiles.length > 0 || Boolean(state.drafts.projectOriginalPrompts?.[project.id]) ? 'is-expanded' : ''}" data-drop-zone="project" data-task-id="${esc(project.id)}" data-composer-key="proj_${esc(project.id)}">
           ${(() => {
             const hasProjOpt = Boolean(state.drafts.projectOriginalPrompts?.[project.id]);
@@ -505,7 +516,7 @@ export function renderProjectView() {
             </button>
           </div>
         </div></div>
-      </section>
+      </section>` : ''}
 
       <!-- L4: Batch-Grouped Flat Ledger (No Solid Vertical Rail) -->
       <section class="batch-ledger">

@@ -1240,19 +1240,244 @@ export function renderDrawer() {
 }
 
 
+export function renderLanLoginScreen() {
+  const lf = state.lanLoginForm || { username: '', password: '', error: '', submitting: false };
+  return `
+    <div class="lan-login-page">
+      <div class="lan-login-card" role="dialog" aria-label="协作者登录">
+        <div class="lan-login-brand">
+          <span class="brand-dot">${icon('nodeLogo')}</span>
+          <div>
+            <h2>zywoo工作节点</h2>
+            <p>局域网协作入口 · 仅限已授权项目与板块</p>
+          </div>
+        </div>
+        <div class="lan-login-fields">
+          <label class="lan-field">
+            <span>账号</span>
+            <input type="text" class="form-input" data-lan-login="username" placeholder="请输入分配的用户名" value="${esc(lf.username)}" autocomplete="username" />
+          </label>
+          <label class="lan-field">
+            <span>口令</span>
+            <input type="password" class="form-input" data-lan-login="password" placeholder="请输入登录口令" value="${esc(lf.password)}" autocomplete="current-password" />
+          </label>
+          ${lf.error ? `<div class="lan-login-err">${icon('alert')} <span>${esc(lf.error)}</span></div>` : ''}
+          <button type="button" class="btn-primary lan-login-btn" data-action="lan-login-submit" ${lf.submitting ? 'disabled' : ''}>
+            ${lf.submitting ? icon('loader') : icon('check')} <span>${lf.submitting ? '验证中…' : '登录工作台'}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderLanSettingsTab() {
+  const cfg = state.lanAccess || { enabled: false, accounts: [] };
+  const rt = state.lanRuntime || { enabled: cfg.enabled, port: 28765, lan_urls: [] };
+  const lanUrls = Array.isArray(rt.lan_urls) ? rt.lan_urls : [];
+  const port = rt.port || 28765;
+  const fwCmd = `netsh advfirewall firewall add rule name="zywoo-workdesk-lan" dir=in action=allow protocol=TCP localport=${port}`;
+  const projects = getProjects();
+  const projectMap = Object.fromEntries(projects.map((p) => [p.id, p.title]));
+  const projectHotels = state.projectHotels || {};
+  const accounts = Array.isArray(cfg.accounts) ? cfg.accounts : [];
+  const draft = state.lanAccountDraft;
+
+  const PERM_ROWS = [
+    { key: 'overview', label: '总览与对话（含下载总表）', opts: [['none', '隐藏'], ['read', '只读']] },
+    { key: 'trips', label: '航班信息', opts: [['none', '隐藏'], ['read', '只读'], ['edit', '可编辑']] },
+    { key: 'rooms', label: '住宿分房', opts: [['none', '隐藏'], ['read', '只读'], ['edit', '可编辑']] },
+    { key: 'transfers', label: '接送机', opts: [['none', '隐藏'], ['read', '只读'], ['edit', '可编辑']] },
+    { key: 'meals', label: '用餐排桌', opts: [['none', '隐藏'], ['read', '只读'], ['edit', '可编辑']] },
+  ];
+  const PERM_TXT = { none: '隐藏', read: '只读', edit: '可编辑' };
+
+  const draftHotels = [];
+  if (draft) {
+    const seenH = new Set();
+    for (const pid of (draft.allowed_projects || [])) {
+      for (const h of (projectHotels[pid] || [])) {
+        if (h.id && !seenH.has(h.id)) {
+          seenH.add(h.id);
+          draftHotels.push({ id: h.id, name: h.name, proj: projectMap[pid] || '' });
+        }
+      }
+    }
+  }
+
+  return `
+    <div class="lan-settings-wrap">
+      <div class="lan-switch-card">
+        <div class="lan-switch-info">
+          <div class="lan-switch-title">局域网共享开关</div>
+          <div class="meta-caption">开启后同 Wi-Fi 电脑可通过账号口令访问授权板块；AI 入口、随笔与系统设置对局域网始终屏蔽。</div>
+        </div>
+        <button type="button" class="lan-toggle-btn ${cfg.enabled ? 'is-on' : ''}" data-action="lan-toggle-enabled">
+          <span>${cfg.enabled ? '已开启' : '已关闭'}</span>
+        </button>
+      </div>
+
+      ${cfg.enabled ? `
+        <div class="lan-url-box">
+          <div class="lan-url-row">
+            <span class="meta-caption">局域网访问地址</span>
+            ${lanUrls.length ? lanUrls.map((u) => `
+              <div class="lan-url-chip">
+                <code class="mono">${esc(u)}</code>
+                <button type="button" class="btn-ghost-xs" data-action="lan-copy-url" data-url="${esc(u)}">复制</button>
+              </div>
+            `).join('') : `<span class="meta-caption">http://&lt;本机IP&gt;:${port}/</span>`}
+          </div>
+          <div class="lan-fw-row">
+            <span class="meta-caption">若其他电脑打不开，在管理员 PowerShell 运行一次放行端口：</span>
+            <div class="lan-url-chip">
+              <code class="mono" style="font-size:11px;word-break:break-all;">${esc(fwCmd)}</code>
+              <button type="button" class="btn-ghost-xs" data-action="lan-copy-fw" data-cmd="${esc(fwCmd)}">复制命令</button>
+            </div>
+          </div>
+        </div>
+      ` : ''}
+
+      <div class="lan-acc-head">
+        <span class="lan-sec-title">协作者账号与权限（${accounts.length}）</span>
+        ${!draft ? `<button type="button" class="btn-primary btn-xs" data-action="lan-new-account">${icon('plus')} <span>新增协作者</span></button>` : ''}
+      </div>
+
+      ${draft ? `
+        <div class="lan-draft-card">
+          <div class="lan-draft-grid">
+            <label class="lan-field">
+              <span>用户名（登录用）</span>
+              <input type="text" class="form-input" data-lan-draft="username" placeholder="如：hotel_a" value="${esc(draft.username || '')}" />
+            </label>
+            <label class="lan-field">
+              <span>显示名称</span>
+              <input type="text" class="form-input" data-lan-draft="display_name" placeholder="如：国际大酒店负责人" value="${esc(draft.display_name || '')}" />
+            </label>
+            <label class="lan-field">
+              <span>登录口令${draft.id ? '（留空则不修改）' : '（必填）'}</span>
+              <input type="password" class="form-input" data-lan-draft="password" placeholder="${draft.id ? '不修改请留空' : '设置登录口令'}" value="${esc(draft.password || '')}" />
+            </label>
+            <label class="lan-field lan-field-inline">
+              <span>账号状态</span>
+              <button type="button" class="btn-secondary btn-xs" data-action="lan-toggle-draft-enabled">${draft.enabled !== false ? '启用中' : '已停用'}</button>
+            </label>
+          </div>
+
+          <div class="lan-draft-sec">
+            <div class="lan-draft-lbl">可见长期项目（仅勾选的项目对TA可见）</div>
+            <div class="lan-check-grid">
+              ${projects.length ? projects.map((p) => {
+                const checked = (draft.allowed_projects || []).includes(p.id);
+                return `
+                  <button type="button" class="lan-chk-pill ${checked ? 'is-checked' : ''}" data-action="lan-toggle-draft-project" data-pid="${esc(p.id)}">
+                    <span>${checked ? '✓' : '+'}</span>
+                    <span>${esc(p.title)}</span>
+                  </button>
+                `;
+              }).join('') : '<span class="meta-caption">暂无活跃长期项目</span>'}
+            </div>
+          </div>
+
+          <div class="lan-draft-sec">
+            <div class="lan-draft-lbl">板块权限（AI 入口默认彻底屏蔽）</div>
+            <div class="lan-perm-grid">
+              ${PERM_ROWS.map((row) => {
+                const cur = (draft.permissions && draft.permissions[row.key]) || 'none';
+                return `
+                  <div class="lan-perm-row">
+                    <span class="lan-perm-name">${row.label}</span>
+                    <div class="lan-perm-seg">
+                      ${row.opts.map(([val, lbl]) => `
+                        <button type="button" class="lan-seg-btn ${cur === val ? 'is-active' : ''}" data-action="lan-set-draft-perm" data-key="${row.key}" data-val="${val}">${lbl}</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          </div>
+
+          ${(draft.permissions?.rooms || 'none') !== 'none' ? `
+            <div class="lan-draft-sec">
+              <div class="lan-draft-lbl">分房酒店可见性（不勾选 = 全部酒店可见；勾选指定酒店 = 仅管辖本店 + 共享「未分店」全员 + 「他店」冲突调配）</div>
+              <div class="lan-check-grid">
+                ${draftHotels.length ? draftHotels.map((h) => {
+                  const checked = (draft.allowed_hotels || []).includes(h.id);
+                  return `
+                    <button type="button" class="lan-chk-pill ${checked ? 'is-checked' : ''}" data-action="lan-toggle-draft-hotel" data-hid="${esc(h.id)}">
+                      <span>${checked ? '✓' : '+'}</span>
+                      <span>${esc(h.name)}</span>
+                    </button>
+                  `;
+                }).join('') : '<span class="meta-caption">所选项目尚未配置酒店（留空即默认全部酒店可见）</span>'}
+              </div>
+            </div>
+          ` : ''}
+
+          <div class="modal-actions-row">
+            <button type="button" class="btn-secondary btn-xs" data-action="lan-cancel-account">取消</button>
+            <button type="button" class="btn-primary btn-xs" data-action="lan-save-account">${icon('check')} <span>保存账号</span></button>
+          </div>
+        </div>
+      ` : ''}
+
+      <div class="lan-acc-list">
+        ${accounts.length ? accounts.map((a) => {
+          const projNames = (a.allowed_projects || []).map((pid) => projectMap[pid] || pid);
+          const hotelIds = a.allowed_hotels || [];
+          const p = a.permissions || {};
+          const permSummary = ['overview', 'trips', 'rooms', 'transfers', 'meals']
+            .filter((k) => p[k] && p[k] !== 'none')
+            .map((k) => {
+              const nm = { overview: '总览', trips: '航班', rooms: '分房', transfers: '接送机', meals: '用餐' }[k];
+              return `${nm}:${PERM_TXT[p[k]] || p[k]}`;
+            });
+          return `
+            <div class="lan-acc-card ${a.enabled === false ? 'is-disabled' : ''}">
+              <div class="lan-acc-main">
+                <div class="lan-acc-title-row">
+                  <strong>${esc(a.display_name || a.username)}</strong>
+                  <span class="meta-caption mono">@${esc(a.username)}</span>
+                  ${a.enabled === false ? '<span class="lan-lock-pill">已停用</span>' : ''}
+                </div>
+                <div class="lan-acc-meta">项目：${projNames.length ? esc(projNames.join('、')) : '未分配'}</div>
+                <div class="lan-acc-meta">权限：${permSummary.length ? esc(permSummary.join(' · ')) : '全部隐藏'}${hotelIds.length ? ` · 限定 ${hotelIds.length} 家酒店` : ''}</div>
+              </div>
+              <div class="lan-acc-ops">
+                ${state.isStandaloneWeb && a.enabled !== false ? `<button type="button" class="btn-ghost-xs" data-action="lan-preview-account" data-aid="${esc(a.id)}" title="在本机浏览器直接预览此账号看到的受限界面">预览</button>` : ''}
+                <button type="button" class="btn-ghost-xs" data-action="lan-edit-account" data-aid="${esc(a.id)}">编辑</button>
+                <button type="button" class="btn-ghost-xs" style="color:var(--danger,#ef4444);" data-action="lan-delete-account" data-aid="${esc(a.id)}">删除</button>
+              </div>
+            </div>
+          `;
+        }).join('') : '<div class="meta-caption" style="text-align:center;padding:12px 0;">尚未创建协作者账号，点击右上角「新增协作者」开始配置。</div>'}
+      </div>
+    </div>
+  `;
+}
+
 export function renderSettingsModal() {
   const sf = state.settingsForm;
   const po = state.promptOptimizer || {};
   const tr = sf.testResult;
+  const tab = state.settingsModalTab || 'general';
 
   return `
     <div class="modal-backdrop" data-action="close-modal"></div>
-    <div class="modal-card" role="dialog" aria-label="工作台设置">
+    <div class="modal-card ${tab === 'lan' ? 'modal-card-wide' : ''}" role="dialog" aria-label="工作台设置">
       <div class="modal-head">
-        <h3>工作台设置</h3>
+        <div class="lan-settings-head">
+          <h3>工作台设置</h3>
+          <div class="lan-settings-tabs">
+            <button type="button" class="lan-stab ${tab === 'general' ? 'is-active' : ''}" data-action="settings-tab" data-tab="general">常规与模型</button>
+            <button type="button" class="lan-stab ${tab === 'lan' ? 'is-active' : ''}" data-action="settings-tab" data-tab="lan">局域网共享与权限</button>
+          </div>
+        </div>
         <button type="button" class="icon-btn-sm" data-action="close-modal">${icon('close')}</button>
       </div>
       <div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">
+        ${tab === 'lan' ? renderLanSettingsTab() : `
         <div class="prop-list">
           <div class="prop-row">
             <span class="prop-key">API URL</span>
@@ -1312,6 +1537,7 @@ export function renderSettingsModal() {
           <button type="button" class="btn-secondary" data-action="test-optimizer-conn" ${sf.testing ? 'disabled' : ''}>${sf.testing ? icon('loader') : icon('radio')} <span>测试</span></button>
           <button type="button" class="btn-primary" data-action="save-optimizer-settings">${icon('check')} <span>保存</span></button>
         </div>
+        `}
       </div>
     </div>
   `;
