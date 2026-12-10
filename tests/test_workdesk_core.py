@@ -494,3 +494,64 @@ class WorkdeskCoreTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_transfers_v1_1_41_vehicle_edit_delete_and_excel_export(tmp_path):
+    from openpyxl import load_workbook
+    from server.domains.logistics import LogisticsStore
+
+    dom = LogisticsStore(tmp_path)
+    tid = "proj_tf_41"
+    with dom._connect(tid) as conn:
+        conn.execute(
+            "INSERT INTO guests (guest_id, name, dept, mobile, is_staff, inviter, inviter_phone, attendance_status, status, updated_at) "
+            "VALUES ('g1', '王总', '客户部', '13800001111', 0, '李四', '13900002222', 'confirmed', 'active', '2026-12-10')"
+        )
+        conn.execute(
+            "INSERT INTO guests (guest_id, name, dept, mobile, is_staff, inviter, inviter_phone, attendance_status, status, updated_at) "
+            "VALUES ('g2', '赵经理', '市场部', '13700003333', 1, '', '', 'confirmed', 'active', '2026-12-10')"
+        )
+        conn.execute(
+            "INSERT INTO trips (trip_id, guest_id, direction, transport_no, trip_date, trip_time, route, updated_at) "
+            "VALUES ('t1', 'g1', 'arrival', 'CA1234', '2026-12-24', '14:30', '北京-黑河瑷珲机场', '2026-12-10')"
+        )
+        conn.execute(
+            "INSERT INTO trips (trip_id, guest_id, direction, transport_no, trip_date, trip_time, route, updated_at) "
+            "VALUES ('t2', 'g2', 'arrival', 'CA1234', '2026-12-24', '14:30', '北京-黑河瑷珲机场', '2026-12-10')"
+        )
+        conn.execute(
+            "INSERT INTO rooms (room_id, hotel_name, room_type, room_no, capacity, slots_json, updated_at) "
+            'VALUES ("r1", "黑河国际饭店", "标间", "801", 2, \'[{"type":"guest","guest_id":"g1"}]\', "2026-12-10")'
+        )
+
+    added = dom.transfer_action(tid, "add_vehicle", {
+        "name": "1号大巴", "seats": 45, "plate": "黑N·11111", "driver": "张师傅", "phone": "13611112222"
+    })
+    vid = added["vehicle"]["id"]
+    upd = dom.transfer_action(tid, "update_vehicle", {
+        "id": vid, "name": "1号主大巴", "seats": 49, "plate": "黑N·99999", "driver": "张师傅", "phone": "13699998888"
+    })
+    assert upd["vehicle"]["seats"] == 49
+    assert upd["vehicle"]["phone"] == "13699998888"
+
+    bid = "2026-12-24|arrival|黑河瑷珲机场|CA1234"
+    dom.transfer_action(tid, "save_block_plan", {
+        "block_id": bid, "mode": "bus", "bus_ids": [vid], "depart_time": "15:00", "leader": "小陈"
+    })
+
+    out_files = dom.export_excel(tid, kind="transfers", out_dir=tmp_path / "exports")
+    assert len(out_files) == 1
+    wb = load_workbook(out_files[0])
+    ws_batch = wb["大巴批次派车单"]
+    ws_scatter = wb["零散及特殊接送明细表"]
+    batch_headers = [c.value for c in ws_batch[1]]
+    assert "司机及电话" in batch_headers
+    assert "涉及酒店" in batch_headers
+    batch_row = [c.value for c in ws_batch[2]]
+    assert "13699998888" in str(batch_row[batch_headers.index("司机及电话")])
+    assert "黑河国际饭店" in str(batch_row[batch_headers.index("涉及酒店")])
+    # <6 person block explicitly assigned to bus must NOT appear in scatter sheet
+    assert ws_scatter.max_row == 1
+
+    deleted = dom.transfer_action(tid, "delete_vehicle", {"id": vid})
+    assert deleted["affected_blocks"] == [bid]

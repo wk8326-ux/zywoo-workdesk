@@ -5654,6 +5654,35 @@ class LogisticsStore:
                 self._save_meta_json(conn, "transfer_fleet", fleet)
                 return {"status": "added", "vehicle": veh, "count": len(fleet)}
 
+            if act == "update_vehicle":
+                vid = str(data.get("id") or "").strip()
+                if not vid:
+                    raise ValueError("缺少车辆标识 id")
+                fleet = self._load_meta_json(conn, "transfer_fleet", [])
+                if not isinstance(fleet, list):
+                    fleet = []
+                name = str(data.get("name") or "").strip()
+                if not name:
+                    raise ValueError("请输入车辆名称（如 1号大巴）")
+                try:
+                    seats = max(1, min(99, int(data.get("seats") or 45)))
+                except Exception:
+                    seats = 45
+                updated_veh = None
+                for v in fleet:
+                    if isinstance(v, dict) and str(v.get("id") or "") == vid:
+                        v["name"] = name
+                        v["seats"] = seats
+                        v["plate"] = str(data.get("plate") or "").strip()
+                        v["driver"] = str(data.get("driver") or "").strip()
+                        v["phone"] = str(data.get("phone") or "").strip()
+                        updated_veh = v
+                        break
+                if updated_veh is None:
+                    raise ValueError("未找到要修改的车辆")
+                self._save_meta_json(conn, "transfer_fleet", fleet)
+                return {"status": "updated", "vehicle": updated_veh, "count": len(fleet)}
+
             if act == "delete_vehicle":
                 vid = str(data.get("id") or "").strip()
                 fleet = self._load_meta_json(conn, "transfer_fleet", [])
@@ -5662,15 +5691,17 @@ class LogisticsStore:
                 next_fleet = [v for v in fleet if str(v.get("id") or "") != vid]
                 self._save_meta_json(conn, "transfer_fleet", next_fleet)
                 plans = self._load_meta_json(conn, "transfer_plans", {})
+                affected_blocks: list[str] = []
                 if isinstance(plans, dict):
                     changed = False
                     for bid, pl in plans.items():
                         if isinstance(pl, dict) and isinstance(pl.get("bus_ids"), list) and vid in pl["bus_ids"]:
                             pl["bus_ids"] = [x for x in pl["bus_ids"] if x != vid]
+                            affected_blocks.append(bid)
                             changed = True
                     if changed:
                         self._save_meta_json(conn, "transfer_plans", plans)
-                return {"status": "deleted", "id": vid, "count": len(next_fleet)}
+                return {"status": "deleted", "id": vid, "count": len(next_fleet), "affected_blocks": affected_blocks}
 
             if act == "save_block_plan":
                 bid = str(data.get("block_id") or "").strip()
@@ -6016,8 +6047,36 @@ class LogisticsStore:
                     if tr["guest_id"] not in blk["guest_ids"]:
                         blk["guest_ids"].append(tr["guest_id"])
 
-                batch_rows = [["日期", "方向", "站点/机场", "航班/车次", "时刻", "总人数", "随车人数", "安排方式", "大巴/车辆", "核定座位", "发车时间", "跟车人", "备注", "随车人员名单"]]
-                scatter_rows = [["日期", "方向", "站点/机场", "航班/车次", "姓名", "部门", "身份", "邀请人", "邀请人电话", "归类原因", "处理方式", "备注"]]
+                room_hotel_by_id = {str(rm.get("room_id") or ""): str(rm.get("hotel_name") or "").strip() for rm in (board.get("rooms") or []) if isinstance(rm, dict)}
+                guest_stays_map: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+                for st in (board.get("room_stays") or []):
+                    if not isinstance(st, dict):
+                        continue
+                    gid_st = str(st.get("guest_id") or "")
+                    hname = room_hotel_by_id.get(str(st.get("room_id") or ""), "")
+                    if gid_st and hname:
+                        guest_stays_map[gid_st].append((str(st.get("check_in") or ""), str(st.get("check_out") or ""), hname))
+                guest_slot_hotel: dict[str, str] = {}
+                for rm in (board.get("rooms") or []):
+                    if not isinstance(rm, dict):
+                        continue
+                    hname = str(rm.get("hotel_name") or "").strip()
+                    for sl in (rm.get("slots") or []):
+                        if isinstance(sl, dict) and sl.get("type") == "guest" and sl.get("guest_id") and hname:
+                            guest_slot_hotel.setdefault(str(sl["guest_id"]), hname)
+
+                def _guest_hotel_for_dir(gid_x: str, direction_x: str) -> str:
+                    stays_x = guest_stays_map.get(gid_x)
+                    if stays_x:
+                        ordered = sorted(stays_x, key=lambda t: t[0] if direction_x == "arrival" else t[1])
+                        return ordered[0][2] if direction_x == "arrival" else ordered[-1][2]
+                    if gid_x in guest_slot_hotel:
+                        return guest_slot_hotel[gid_x]
+                    gx = guest_map.get(gid_x) or {}
+                    return str(gx.get("hotel_name") or gx.get("hotel") or "").strip() or "未分店"
+
+                batch_rows = [["日期", "方向", "站点/机场", "航班/车次", "时刻", "总人数", "随车人数", "安排方式", "大巴/车辆", "司机及电话", "核定座位", "发车时间", "跟车人", "涉及酒店", "备注", "随车人员名单(含手机/酒店)"]]
+                scatter_rows = [["日期", "方向", "站点/机场", "航班/车次", "姓名", "本人手机", "部门", "身份", "入住酒店", "邀请人", "邀请人电话", "归类原因", "处理方式", "备注"]]
                 for blk in sorted(blocks_map.values(), key=lambda x: (x["day"], 0 if x["direction"] == "arrival" else 1, x["time"] or "99:99", x["station"], x["code"])):
                     bid = blk["block_id"]
                     pl = tf_plans.get(bid) if isinstance(tf_plans.get(bid), dict) else {}
@@ -6028,11 +6087,19 @@ class LogisticsStore:
                     veh_parts = [f"{v.get('name', '')}({v.get('plate', '')})" if v.get("plate") else str(v.get("name", "")) for v in bus_objs]
                     if pl.get("custom_vehicle"):
                         veh_parts.append(str(pl["custom_vehicle"]))
+                    driver_parts = [
+                        " ".join(x for x in [str(v.get("driver") or "").strip(), str(v.get("phone") or "").strip()] if x)
+                        for v in bus_objs
+                    ]
+                    driver_parts = [x for x in driver_parts if x]
                     riders = []
+                    hotel_counts: dict[str, int] = defaultdict(int)
                     for gid in blk["guest_ids"]:
                         ov = tf_overrides.get(f"{bid}::{gid}")
                         g = guest_map.get(gid) or {}
                         role_s = "员工" if int(g.get("is_staff") or 0) == 1 else "客户"
+                        h_lbl = _guest_hotel_for_dir(gid, blk["direction"])
+                        mob_s = str(g.get("mobile") or "").strip()
                         if isinstance(ov, dict) and ov.get("mode"):
                             scatter_rows.append([
                                 blk["day"],
@@ -6040,8 +6107,10 @@ class LogisticsStore:
                                 blk["station"],
                                 blk["code"],
                                 g.get("name") or gid,
+                                mob_s,
                                 g.get("dept") or "",
                                 role_s,
+                                h_lbl,
                                 g.get("inviter") or "",
                                 g.get("inviter_phone") or "",
                                 "批次内例外",
@@ -6049,27 +6118,33 @@ class LogisticsStore:
                                 ov.get("note") or "",
                             ])
                         else:
-                            riders.append(g.get("name") or gid)
-                    if len(blk["guest_ids"]) < 6 or mode in ("car", "self", "host"):
+                            hotel_counts[h_lbl] += 1
+                            extra = "/".join(x for x in [mob_s, h_lbl if h_lbl != "未分店" else ""] if x)
+                            riders.append(f"{g.get('name') or gid}({extra})" if extra else (g.get("name") or gid))
+                    if mode in ("car", "self", "host") or (len(blk["guest_ids"]) < 6 and mode != "bus"):
                         for gid in blk["guest_ids"]:
                             if f"{bid}::{gid}" in tf_overrides:
                                 continue
                             g = guest_map.get(gid) or {}
                             role_s = "员工" if int(g.get("is_staff") or 0) == 1 else "客户"
+                            h_lbl = _guest_hotel_for_dir(gid, blk["direction"])
                             scatter_rows.append([
                                 blk["day"],
                                 "接机" if blk["direction"] == "arrival" else "送机",
                                 blk["station"],
                                 blk["code"],
                                 g.get("name") or gid,
+                                str(g.get("mobile") or "").strip(),
                                 g.get("dept") or "",
                                 role_s,
+                                h_lbl,
                                 g.get("inviter") or "",
                                 g.get("inviter_phone") or "",
                                 "零散小批次" if len(blk["guest_ids"]) < 6 else "非大巴批次",
                                 mode_lbl.get(mode, "待安排") if mode else "待安排",
                                 pl.get("note") or "",
                             ])
+                    hotel_summary = "、".join(f"{h}({c}人)" for h, c in sorted(hotel_counts.items(), key=lambda kv: (-kv[1], kv[0])))
                     batch_rows.append([
                         blk["day"],
                         "接机" if blk["direction"] == "arrival" else "送机",
@@ -6080,9 +6155,11 @@ class LogisticsStore:
                         str(len(riders)),
                         mode_lbl.get(mode, "待安排") if mode else "待安排",
                         "、".join(veh_parts),
+                        "、".join(driver_parts),
                         str(seats_sum) if seats_sum else "",
                         pl.get("depart_time") or "",
                         pl.get("leader") or "",
+                        hotel_summary,
                         pl.get("note") or "",
                         "、".join(riders),
                     ])

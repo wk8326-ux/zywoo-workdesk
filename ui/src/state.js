@@ -156,6 +156,9 @@ export const state = {
   transferScatterOpenByTask: {},
   transferDraftByBlock: {},
   transferFleetDraft: { name: '', seats: '45', plate: '', driver: '', phone: '' },
+  transferFleetEditId: null,
+  transferFleetDeleteConfirmId: null,
+  transferMissingModalOpen: false,
   deptDrafts: {},
   editingDeptNodeId: '',
 

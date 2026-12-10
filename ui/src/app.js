@@ -5,7 +5,7 @@ import { ensureProjectConfigDraft, renderDrawer, renderGlobalDropOverlay, render
 import { renderProjectView } from './views/project.js';
 import { renderQuickView } from './views/quick.js';
 import { getEffectiveHotels } from './views/logistics.js';
-import { buildTransferModel } from './views/transfers.js';
+import { buildDispatchWechatText, buildTransferModel, getBlockDraft } from './views/transfers.js';
 import { renderSidebar } from './views/sidebar.js';
 import { renderTodoListHtml, renderTodoView } from './views/todo.js';
 
@@ -2373,6 +2373,68 @@ document.addEventListener('click', async (ev) => {
 
     case 'tf-toggle-fleet-modal': {
       state.transferFleetModalOpen = !state.transferFleetModalOpen;
+      if (!state.transferFleetModalOpen) {
+        state.transferFleetEditId = null;
+        state.transferFleetDeleteConfirmId = null;
+      }
+      render();
+      break;
+    }
+
+    case 'tf-toggle-missing-modal': {
+      state.transferMissingModalOpen = !state.transferMissingModalOpen;
+      render();
+      break;
+    }
+
+    case 'tf-goto-trips': {
+      const tid = target.getAttribute('data-id');
+      state.transferMissingModalOpen = false;
+      if (tid) state.projectSubTabByTask[tid] = 'trips';
+      render();
+      break;
+    }
+
+    case 'tf-copy-dispatch': {
+      const tid = target.getAttribute('data-id');
+      const bid = target.getAttribute('data-block');
+      if (!tid || !bid) return;
+      const board = state.logisticsBoards?.[tid];
+      if (!board) return;
+      const model = buildTransferModel(board);
+      const blk = model.blockById[bid];
+      if (!blk) return;
+      const text = buildDispatchWechatText(blk, getBlockDraft(blk), model);
+      let copied = false;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+          copied = true;
+        }
+      } catch {}
+      if (!copied) {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          ta.style.left = '-9999px';
+          document.body.appendChild(ta);
+          ta.select();
+          ta.setSelectionRange(0, text.length);
+          copied = document.execCommand('copy');
+          document.body.removeChild(ta);
+        } catch {}
+      }
+      showToast(copied ? '已复制派车通知，可直接粘贴到微信群' : '复制受限，请检查浏览器剪贴板权限');
+      break;
+    }
+
+    case 'tf-reset-draft': {
+      const bid = target.getAttribute('data-block');
+      if (!bid) return;
+      delete state.transferDraftByBlock[bid];
       render();
       break;
     }
@@ -2511,7 +2573,84 @@ document.addEventListener('click', async (ev) => {
       break;
     }
 
+    case 'tf-edit-vehicle': {
+      const tid = target.getAttribute('data-id');
+      const busId = target.getAttribute('data-bus');
+      if (!tid || !busId) return;
+      const fleet = state.logisticsBoards?.[tid]?.transfer_fleet || [];
+      const v = fleet.find((x) => x.id === busId);
+      if (!v) return;
+      state.transferFleetEditId = busId;
+      state.transferFleetDeleteConfirmId = null;
+      state.transferFleetDraft = {
+        name: v.name || '',
+        seats: String(v.seats || 45),
+        plate: v.plate || '',
+        driver: v.driver || '',
+        phone: v.phone || '',
+      };
+      render();
+      break;
+    }
+
+    case 'tf-cancel-edit-vehicle': {
+      state.transferFleetEditId = null;
+      state.transferFleetDraft = { name: '', seats: '45', plate: '', driver: '', phone: '' };
+      render();
+      break;
+    }
+
+    case 'tf-save-edit-vehicle': {
+      const tid = target.getAttribute('data-id');
+      const editId = state.transferFleetEditId;
+      if (!tid || !editId) return;
+      const fd = state.transferFleetDraft || {};
+      const name = String(fd.name || '').trim();
+      if (!name) {
+        showToast('请先输入车号名称（如 1号大巴）');
+        return;
+      }
+      try {
+        const res = await callAppTool('app_logistics_transfer_action', {
+          task_id: tid,
+          action: 'update_vehicle',
+          payload: {
+            id: editId,
+            name,
+            seats: Number(fd.seats || 45),
+            plate: String(fd.plate || '').trim(),
+            driver: String(fd.driver || '').trim(),
+            phone: String(fd.phone || '').trim(),
+          },
+        });
+        const nb = res?.structuredContent?.logistics_board || res?.logistics_board;
+        if (nb) state.logisticsBoards[tid] = nb;
+        state.transferFleetEditId = null;
+        state.transferFleetDraft = { name: '', seats: '45', plate: '', driver: '', phone: '' };
+        showToast(`已更新车辆：${name}`);
+        render();
+      } catch (err) {
+        showToast(`更新失败：${err.message || err}`);
+      }
+      break;
+    }
+
     case 'tf-delete-vehicle': {
+      const busId = target.getAttribute('data-bus');
+      if (!busId) return;
+      state.transferFleetDeleteConfirmId = busId;
+      state.transferFleetEditId = null;
+      render();
+      break;
+    }
+
+    case 'tf-cancel-delete-vehicle': {
+      state.transferFleetDeleteConfirmId = null;
+      render();
+      break;
+    }
+
+    case 'tf-confirm-delete-vehicle': {
       const tid = target.getAttribute('data-id');
       const busId = target.getAttribute('data-bus');
       if (!tid || !busId) return;
@@ -2523,7 +2662,9 @@ document.addEventListener('click', async (ev) => {
         });
         const nb = res?.structuredContent?.logistics_board || res?.logistics_board;
         if (nb) state.logisticsBoards[tid] = nb;
-        showToast('已删除车辆');
+        const aff = res?.structuredContent?.result?.affected_blocks || [];
+        state.transferFleetDeleteConfirmId = null;
+        showToast(aff.length > 0 ? `已删除车辆（已从 ${aff.length} 个批次中移除）` : '已删除车辆');
         render();
       } catch (err) {
         showToast(`删除失败：${err.message || err}`);
@@ -2541,7 +2682,7 @@ document.addEventListener('click', async (ev) => {
       const blk = model.blockById[bid];
       if (!blk) return;
       const items = blk.guests
-        .filter((g) => Number(g.is_staff || 0) === 1)
+        .filter((g) => Number(g.is_staff || 0) === 1 && model.overrides[`${bid}::${g.guest_id}`]?.mode !== 'self')
         .map((g) => ({ block_id: bid, guest_id: g.guest_id, mode: 'self', note: '员工自行安排' }));
       if (!items.length) return;
       try {
@@ -5020,6 +5161,13 @@ window.addEventListener('focus', () => {
       if (k) state.logisticsNoteDrafts[k] = el.value;
     }
   });
+  document.addEventListener('keydown', (ev) => {
+    const el = ev.target;
+    if (ev.key === 'Enter' && el && el.matches && el.matches('input[data-tf-guest-note]')) {
+      ev.preventDefault();
+      el.blur();
+    }
+  });
 
 // v1.1.3 Logistics & Rooms v2 interactive delegated listeners
 (() => {
@@ -5150,8 +5298,16 @@ window.addEventListener('focus', () => {
     }
   const tfBd = e.target.closest?.('[data-tf-backdrop-close]');
   if (tfBd && e.target === tfBd) {
-    if (tfBd.getAttribute('data-tf-backdrop-close') === 'fleet') {
+    const bdKind = tfBd.getAttribute('data-tf-backdrop-close');
+    if (bdKind === 'fleet') {
       state.transferFleetModalOpen = false;
+      state.transferFleetEditId = null;
+      state.transferFleetDeleteConfirmId = null;
+      render();
+      return;
+    }
+    if (bdKind === 'missing') {
+      state.transferMissingModalOpen = false;
       render();
       return;
     }
@@ -5362,15 +5518,50 @@ window.addEventListener('focus', () => {
       const gid = el.getAttribute('data-gid');
       const mode = el.value;
       if (tid && bid && gid) {
+        if (mode === 'clear_block') {
+          callAppTool('app_logistics_transfer_action', {
+            task_id: tid,
+            action: 'save_block_plan',
+            payload: { block_id: bid, clear: true },
+          }).then((res) => {
+            const nb = res?.structuredContent?.logistics_board || res?.logistics_board;
+            if (nb) state.logisticsBoards[tid] = nb;
+            delete state.transferDraftByBlock[bid];
+            showToast('已恢复为待安排');
+            render();
+          }).catch((err) => showToast(`更新失败：${err.message || err}`));
+          return;
+        }
+        const existingNote = state.logisticsBoards?.[tid]?.transfer_guest_overrides?.[`${bid}::${gid}`]?.note || '';
         callAppTool('app_logistics_transfer_action', {
           task_id: tid,
           action: 'set_guest_override',
-          payload: { block_id: bid, guest_id: gid, mode, note: '' },
+          payload: { block_id: bid, guest_id: gid, mode, note: mode === 'follow' ? '' : existingNote },
         }).then((res) => {
           const nb = res?.structuredContent?.logistics_board || res?.logistics_board;
-        if (nb) state.logisticsBoards[tid] = nb;
+          if (nb) state.logisticsBoards[tid] = nb;
           render();
         }).catch((err) => showToast(`更新失败：${err.message || err}`));
+      }
+      return;
+    }
+    if (el.matches('input[data-tf-guest-note]')) {
+      const tid = el.getAttribute('data-id');
+      const bid = el.getAttribute('data-block');
+      const gid = el.getAttribute('data-gid');
+      const mode = el.getAttribute('data-mode') || 'car';
+      const note = String(el.value || '').trim();
+      if (tid && bid && gid) {
+        callAppTool('app_logistics_transfer_action', {
+          task_id: tid,
+          action: 'set_guest_override',
+          payload: { block_id: bid, guest_id: gid, mode, note },
+        }).then((res) => {
+          const nb = res?.structuredContent?.logistics_board || res?.logistics_board;
+          if (nb) state.logisticsBoards[tid] = nb;
+          showToast('已保存单人备注');
+          render();
+        }).catch((err) => showToast(`保存备注失败：${err.message || err}`));
       }
       return;
     }
