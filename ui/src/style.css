@@ -8865,3 +8865,86 @@ html.theme-animating * {
 .rm2-transfer-btn:hover {
   background: rgba(234, 179, 8, 0.20) !important;
 }
+
+
+/* v1.1.33: Multi-select Department Checklist inside Rooms Pool Filter Popover */
+.rm2-pop-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.rm2-pop-mini-btn {
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 0 2px;
+}
+.rm2-pop-mini-btn:hover { text-decoration: underline; }
+.rm2-dept-checklist {
+  max-height: 168px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+}
+.rm2-dept-opt {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 110ms, color 110ms;
+}
+.rm2-dept-opt:hover {
+  background: var(--bg-hover);
+  color: var(--text-1);
+}
+.rm2-dept-opt.is-checked {
+  background: rgba(94, 106, 210, 0.16);
+  border-color: rgba(94, 106, 210, 0.35);
+  color: var(--text-1);
+  font-weight: 500;
+}
+.rm2-dept-chk {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  border: 1px solid var(--border-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 700;
+  flex-shrink: 0;
+  color: #fff;
+}
+.rm2-dept-opt.is-checked .rm2-dept-chk {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.rm2-dept-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rm2-dept-cnt {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text-3);
+}

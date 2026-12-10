@@ -1976,7 +1976,7 @@ document.addEventListener('click', async (ev) => {
       if (!tid) return;
       state.roomSexFilterByTask[tid] = '';
       state.roomRoleFilterByTask[tid] = '';
-      state.roomDeptFilterByTask[tid] = '';
+      state.roomDeptFilterByTask[tid] = [];
       render();
       break;
     }
@@ -1994,7 +1994,21 @@ document.addEventListener('click', async (ev) => {
     case 'rm2-clear-dept-filter': {
       const tid = target.getAttribute('data-id');
       if (!tid) return;
-      state.roomDeptFilterByTask[tid] = '';
+      state.roomDeptFilterByTask[tid] = [];
+      render();
+      break;
+    }
+
+    case 'rm2-toggle-dept-filter': {
+      const tid = target.getAttribute('data-id');
+      const dept = target.getAttribute('data-dept') || '';
+      if (!tid || !dept) return;
+      const prevRaw = state.roomDeptFilterByTask[tid];
+      const prev = Array.isArray(prevRaw) ? prevRaw.slice() : (prevRaw ? [prevRaw] : []);
+      const idx = prev.indexOf(dept);
+      if (idx >= 0) prev.splice(idx, 1);
+      else prev.push(dept);
+      state.roomDeptFilterByTask[tid] = prev;
       render();
       break;
     }
@@ -4053,6 +4067,46 @@ window.addEventListener('drop', async (ev) => {
   } else {
     if (state.activeView === 'todo') state.activeView = 'quick';
     await stageFilesToQuick(ev.dataTransfer.files);
+  }
+});
+
+/* v1.1.33: Global Ctrl+V clipboard image/file paste into AI composer */
+window.addEventListener('paste', async (ev) => {
+  const cd = ev.clipboardData;
+  if (!cd) return;
+  const rawFiles = [];
+  if (cd.items && cd.items.length) {
+    for (const item of Array.from(cd.items)) {
+      if (item.kind === 'file') {
+        const f = item.getAsFile();
+        if (f) rawFiles.push(f);
+      }
+    }
+  } else if (cd.files && cd.files.length) {
+    rawFiles.push(...Array.from(cd.files));
+  }
+  if (!rawFiles.length) return;
+  ev.preventDefault();
+  const stamp = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(0, 14);
+  const namedFiles = rawFiles.map((f, idx) => {
+    const ext = (f.type && f.type.includes('/')) ? f.type.split('/')[1].replace('jpeg', 'jpg') : 'png';
+    const isGeneric = !f.name || /^image\.(png|jpe?g|webp|gif)$/i.test(f.name);
+    if (!isGeneric) return f;
+    try {
+      return new File([f], `paste_${stamp}_${idx + 1}.${ext}`, { type: f.type || 'image/png' });
+    } catch {
+      return f;
+    }
+  });
+  const zone = ev.target?.closest?.('[data-drop-zone="project"][data-task-id]');
+  const zoneTid = zone?.getAttribute('data-task-id') || '';
+  if (zoneTid) {
+    await stageFilesToProject(zoneTid, namedFiles);
+  } else if (state.activeView === 'project' && state.activeProjectId) {
+    await stageFilesToProject(state.activeProjectId, namedFiles);
+  } else {
+    if (state.activeView === 'todo') state.activeView = 'quick';
+    await stageFilesToQuick(namedFiles);
   }
 });
 
