@@ -127,6 +127,7 @@ export const state = {
   transferSelectedBlockByTask: {},
   transferPalette: (() => { try { return localStorage.getItem('zywoo_transfer_palette_v1') || 'violet'; } catch { return 'violet'; } })(),
   transferFleetModalOpen: false,
+  transferPaletteMenuOpen: false,
   transferScatterOpenByTask: {},
   transferDraftByBlock: {},
   transferFleetDraft: { name: '', seats: '45', plate: '', driver: '', phone: '' },

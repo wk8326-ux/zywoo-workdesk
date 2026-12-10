@@ -2062,10 +2062,35 @@ document.addEventListener('click', async (ev) => {
       break;
     }
 
+    case 'tf-toggle-palette-menu': {
+      state.transferPaletteMenuOpen = !state.transferPaletteMenuOpen;
+      render();
+      break;
+    }
+
     case 'tf-set-palette': {
       const pal = target.getAttribute('data-palette') || 'violet';
       state.transferPalette = pal;
+      state.transferPaletteMenuOpen = false;
       try { localStorage.setItem('zywoo_transfer_palette_v1', pal); } catch {}
+      render();
+      break;
+    }
+
+    case 'tf-step-day': {
+      const tid = target.getAttribute('data-id');
+      const dir = Number(target.getAttribute('data-dir') || 0);
+      if (!tid || !dir) return;
+      const board = state.logisticsBoards?.[tid];
+      if (!board) return;
+      const model = buildTransferModel(board);
+      if (!model.days.length) return;
+      const curDay = state.transferSelectedDayByTask?.[tid] || model.days[0].day;
+      const curIdx = Math.max(0, model.days.findIndex((d) => d.day === curDay));
+      const nextIdx = Math.max(0, Math.min(model.days.length - 1, curIdx + dir));
+      state.transferSelectedDayByTask[tid] = model.days[nextIdx].day;
+      state.transferSelectedBlockByTask[tid] = '';
+      state.transferViewModeByTask[tid] = 'day';
       render();
       break;
     }
@@ -2146,7 +2171,8 @@ document.addEventListener('click', async (ev) => {
             note: draft.note || '',
           },
         });
-        if (res?.logistics_board) state.logisticsBoards[tid] = res.logistics_board;
+        const nb = res?.structuredContent?.logistics_board || res?.logistics_board;
+        if (nb) state.logisticsBoards[tid] = nb;
         delete state.transferDraftByBlock[bid];
         showToast('批次接送安排已保存');
         render();
@@ -2166,7 +2192,8 @@ document.addEventListener('click', async (ev) => {
           action: 'save_block_plan',
           payload: { block_id: bid, clear: true },
         });
-        if (res?.logistics_board) state.logisticsBoards[tid] = res.logistics_board;
+        const nb = res?.structuredContent?.logistics_board || res?.logistics_board;
+        if (nb) state.logisticsBoards[tid] = nb;
         delete state.transferDraftByBlock[bid];
         showToast('已清除该批次安排');
         render();
@@ -2197,7 +2224,8 @@ document.addEventListener('click', async (ev) => {
             phone: String(fd.phone || '').trim(),
           },
         });
-        if (res?.logistics_board) state.logisticsBoards[tid] = res.logistics_board;
+        const nb = res?.structuredContent?.logistics_board || res?.logistics_board;
+        if (nb) state.logisticsBoards[tid] = nb;
         state.transferFleetDraft = { name: '', seats: '45', plate: '', driver: '', phone: '' };
         showToast(`已添加车辆：${name}`);
         render();
@@ -2217,7 +2245,8 @@ document.addEventListener('click', async (ev) => {
           action: 'delete_vehicle',
           payload: { id: busId },
         });
-        if (res?.logistics_board) state.logisticsBoards[tid] = res.logistics_board;
+        const nb = res?.structuredContent?.logistics_board || res?.logistics_board;
+        if (nb) state.logisticsBoards[tid] = nb;
         showToast('已删除车辆');
         render();
       } catch (err) {
@@ -2245,7 +2274,8 @@ document.addEventListener('click', async (ev) => {
           action: 'batch_guest_override',
           payload: { items },
         });
-        if (res?.logistics_board) state.logisticsBoards[tid] = res.logistics_board;
+        const nb = res?.structuredContent?.logistics_board || res?.logistics_board;
+        if (nb) state.logisticsBoards[tid] = nb;
         showToast(`已将 ${items.length} 位员工设为自行安排`);
         render();
       } catch (err) {
@@ -2270,7 +2300,8 @@ document.addEventListener('click', async (ev) => {
           action: 'batch_guest_override',
           payload: { items },
         });
-        if (res?.logistics_board) state.logisticsBoards[tid] = res.logistics_board;
+        const nb = res?.structuredContent?.logistics_board || res?.logistics_board;
+        if (nb) state.logisticsBoards[tid] = nb;
         showToast(`已将 ${items.length} 位零散员工设为自行安排`);
         render();
       } catch (err) {
@@ -4764,6 +4795,18 @@ window.addEventListener('focus', () => {
       state.roomPoolFilterOpen = false;
       render();
     }
+  const tfBd = e.target.closest?.('[data-tf-backdrop-close]');
+  if (tfBd && e.target === tfBd) {
+    if (tfBd.getAttribute('data-tf-backdrop-close') === 'fleet') {
+      state.transferFleetModalOpen = false;
+      render();
+      return;
+    }
+  }
+  if (state.transferPaletteMenuOpen && !e.target.closest?.('.tf-pal-wrap')) {
+    state.transferPaletteMenuOpen = false;
+    render();
+  }
     if (t.hasAttribute && t.hasAttribute('data-rm2-backdrop-close')) {
       const kind = t.getAttribute('data-rm2-backdrop-close');
       if (kind === 'hotel') state.hotelConfigModal = null;
@@ -4971,7 +5014,8 @@ window.addEventListener('focus', () => {
           action: 'set_guest_override',
           payload: { block_id: bid, guest_id: gid, mode, note: '' },
         }).then((res) => {
-          if (res?.logistics_board) state.logisticsBoards[tid] = res.logistics_board;
+          const nb = res?.structuredContent?.logistics_board || res?.logistics_board;
+        if (nb) state.logisticsBoards[tid] = nb;
           render();
         }).catch((err) => showToast(`更新失败：${err.message || err}`));
       }

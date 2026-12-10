@@ -843,27 +843,66 @@ def _write_xlsx_sheets(path: Path, sheets: list[tuple[str, list[list[str]]]]) ->
     _write_xlsx_table(path, sheets[0][0], sheets[0][1])
 
 
-def _extract_transfer_station(tr: dict[str, Any]) -> str:
-    """Derive a clean arrival/departure hub label from trip route/terminal/transport_no."""
-    no = str(tr.get("transport_no") or "").strip().upper()
+def _extract_transfer_leg_info(tr: dict[str, Any]) -> tuple[str, str, str, str]:
+    """Resolve (day, code, effective_time, station) for pickup/dropoff, collapsing connecting flights to primary leg."""
+    direction = "departure" if tr.get("direction") == "departure" else "arrival"
+    day = str(tr.get("trip_date") or "").strip()
+    raw_no = str(tr.get("transport_no") or "").strip().upper()
+    legs = tr.get("legs") if isinstance(tr.get("legs"), list) else _parse_legs_json(tr.get("legs_json"))
+
+    # 1. Primary code & day from legs (or connecting chain split by '/')
+    code = raw_no
+    if legs:
+        prim = next((lg for lg in legs if lg.get("is_primary")), legs[0] if direction == "departure" else legs[-1])
+        if prim.get("code"):
+            code = str(prim["code"]).strip().upper()
+        if prim.get("date"):
+            day = str(prim["date"]).strip()
+    elif any(sep in raw_no for sep in ("/", "、", ",", "，")):
+        segs = [s.strip() for s in re.split(r"[/、,，]+", raw_no) if s.strip()]
+        if segs:
+            code = segs[0] if direction == "departure" else segs[-1]
+
+    # 2. Effective time: landing time (last HH:MM) for arrival; takeoff time (first HH:MM) for departure
+    raw_time = str(tr.get("trip_time") or "").strip()
+    eff_time = ""
+    if raw_time:
+        t_segs = [s.strip() for s in re.split(r"[/；;]+", raw_time) if s.strip()]
+        pick_tseg = (t_segs[0] if direction == "departure" else t_segs[-1]) if t_segs else raw_time
+        hhmms = re.findall(r"(\d{1,2})[:：](\d{2})", pick_tseg)
+        if hhmms:
+            h, m = hhmms[0] if direction == "departure" else hhmms[-1]
+            eff_time = f"{int(h):02d}:{m}"
+        else:
+            eff_time = pick_tseg
+
+    # 3. Station: last segment's destination for arrival; first segment's origin for departure
     route = str(tr.get("route") or "").strip()
     term = str(tr.get("terminal") or "").strip()
-    direction = str(tr.get("direction") or "arrival").strip()
+    station = ""
     if route:
-        parts = [x.strip() for x in re.split(r"[-—–→>至到]+", route) if x.strip()]
+        r_segs = [s.strip() for s in re.split(r"[/；;]+", route) if s.strip()]
+        pick_rseg = (r_segs[0] if direction == "departure" else r_segs[-1]) if r_segs else route
+        parts = [x.strip() for x in re.split(r"[-—–→>至到]+", pick_rseg) if x.strip()]
         if len(parts) >= 2:
-            pick = parts[-1] if direction != "departure" else parts[0]
-            if pick:
-                return pick[:18]
-        elif len(parts) == 1 and parts[0]:
-            return parts[0][:18]
-    if term:
-        return term[:18]
-    if re.match(r"^[GDCZTK]\d+", no):
-        return "高铁/火车站"
-    if no:
-        return "机场"
-    return "待定站点"
+            station = (parts[0] if direction == "departure" else parts[-1])[:18]
+        elif len(parts) == 1:
+            station = parts[0][:18]
+    if not station and term:
+        station = term[:18]
+    if not station:
+        if re.match(r"^[GDCZTK]\d+", code):
+            station = "高铁/火车站"
+        elif code:
+            station = "机场"
+        else:
+            station = "待定站点"
+
+    return day, (code or "未填车次"), eff_time, station
+
+
+def _extract_transfer_station(tr: dict[str, Any]) -> str:
+    return _extract_transfer_leg_info(tr)[3]
 
 def _split_transport_codes(raw_no: str) -> list[tuple[str, str]]:
     """Split raw transport_no (including connecting legs like 'CA1643 / EU2795' or 'G213/G108') into (kind, code)."""
@@ -1741,6 +1780,10 @@ class LogisticsStore:
             conn.execute("ALTER TABLE guests ADD COLUMN attendance_status TEXT DEFAULT 'confirmed'")
         if "assigned_hotel_id" not in guest_cols:
             conn.execute("ALTER TABLE guests ADD COLUMN assigned_hotel_id TEXT DEFAULT ''")
+        if "inviter" not in guest_cols:
+            conn.execute("ALTER TABLE guests ADD COLUMN inviter TEXT DEFAULT ''")
+        if "inviter_phone" not in guest_cols:
+            conn.execute("ALTER TABLE guests ADD COLUMN inviter_phone TEXT DEFAULT ''")
 
         room_cols = {r[1] for r in conn.execute("PRAGMA table_info(rooms)").fetchall()}
         for col_name, col_def in (
@@ -1800,7 +1843,13 @@ class LogisticsStore:
             raise ValueError("主表中未找到「姓名」列，无法同步嘉宾主档。")
         dept_col = _find_col(headers, ("部门", "部局"))
         sex_col = _find_col(headers, ("性别",))
-        mob_col = _find_col(headers, ("手机", "电话", "联系方式"))
+        inviter_phone_col = _find_col(headers, ("邀请人电话", "邀请人手机", "对接人电话", "联络人电话", "邀请人联系方式"))
+        mob_candidates = [h for h in headers if h != inviter_phone_col and not any(k in h for k in ("邀请人", "对接人", "联络人"))]
+        mob_col = _find_col(mob_candidates, ("手机", "电话", "联系方式")) or _find_col(headers, ("手机", "电话", "联系方式"))
+        inviter_col = _find_col(
+            [h for h in headers if h != inviter_phone_col and not any(k in h for k in ("电话", "手机"))],
+            ("邀请人", "对接人", "联络人", "联系人", "接待人", "负责员工", "邀请方"),
+        )
         id_col = _find_col(headers, ("身份证", "证件号"))
         # Exclude ID-card / room / ticket / meal columns so "身份" never hijacks "身份证号"!
         _staff_exclude = ("身份证", "证件", "房型", "房间", "航班", "车次", "票", "餐")
@@ -1835,6 +1884,8 @@ class LogisticsStore:
                     or any(k in staff_raw.lower() for k in ("工作", "领队", "带队", "员工", "staff", "组委", "会务", "内部", "陪同", "执行"))
                 ) else 0
                 diet = str(r.get(diet_col, "")).strip() if diet_col else ""
+                inviter = str(r.get(inviter_col, "")).strip() if inviter_col else ""
+                inviter_phone = str(r.get(inviter_phone_col, "")).strip() if inviter_phone_col else ""
 
                 cur = None
                 if len(idv) >= 10:
@@ -1851,10 +1902,10 @@ class LogisticsStore:
                         """
                         INSERT INTO guests(
                             guest_id, name, dept, gender, mobile, id_card,
-                            is_staff, diet_note, status, review_state, source_note, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', 'confirmed', '主表同步', ?)
+                            is_staff, diet_note, inviter, inviter_phone, status, review_state, source_note, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 'confirmed', '主表同步', ?)
                         """,
-                        (gid, nm, dp, sex, mob, idv, is_staff, diet, now),
+                        (gid, nm, dp, sex, mob, idv, is_staff, diet, inviter, inviter_phone, now),
                     )
                     added += 1
                 elif cur["review_state"] == "human_edited":
@@ -1868,10 +1919,12 @@ class LogisticsStore:
                             id_card = CASE WHEN ? != '' THEN ? ELSE id_card END,
                             is_staff = CASE WHEN ? = 1 THEN ? ELSE is_staff END,
                             diet_note = CASE WHEN ? != '' THEN ? ELSE diet_note END,
+                            inviter = CASE WHEN ? != '' THEN ? ELSE inviter END,
+                            inviter_phone = CASE WHEN ? != '' THEN ? ELSE inviter_phone END,
                             updated_at = ?
                         WHERE guest_id = ?
                         """,
-                        (sex, sex, mob, mob, idv, idv, 1 if staff_col else 0, is_staff, diet, diet, now, gid),
+                        (sex, sex, mob, mob, idv, idv, 1 if staff_col else 0, is_staff, diet, diet, inviter, inviter, inviter_phone, inviter_phone, now, gid),
                     )
                     updated += 1
             conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('last_synced_at', ?)", (now,))
@@ -1980,8 +2033,8 @@ class LogisticsStore:
                         continue
                     conn.execute(
                         """
-                        INSERT INTO guests(guest_id, name, dept, gender, mobile, id_card, is_staff, vip_level, diet_note, status, review_state, source_note, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        INSERT INTO guests(guest_id, name, dept, gender, mobile, id_card, is_staff, vip_level, diet_note, inviter, inviter_phone, status, review_state, source_note, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(guest_id) DO UPDATE SET
                             name=COALESCE(NULLIF(excluded.name,''), guests.name),
                             dept=COALESCE(NULLIF(excluded.dept,''), guests.dept),
@@ -1990,6 +2043,8 @@ class LogisticsStore:
                             id_card=COALESCE(NULLIF(excluded.id_card,''), guests.id_card),
                             vip_level=COALESCE(NULLIF(excluded.vip_level,''), guests.vip_level),
                             diet_note=COALESCE(NULLIF(excluded.diet_note,''), guests.diet_note),
+                            inviter=COALESCE(NULLIF(excluded.inviter,''), guests.inviter),
+                            inviter_phone=COALESCE(NULLIF(excluded.inviter_phone,''), guests.inviter_phone),
                             status=excluded.status,
                             review_state=excluded.review_state,
                             source_note=excluded.source_note,
@@ -2005,6 +2060,8 @@ class LogisticsStore:
                             1 if item.get("is_staff") else 0,
                             str(item.get("vip_level") or "").strip(),
                             str(item.get("diet_note") or "").strip(),
+                            str(item.get("inviter") or "").strip(),
+                            str(item.get("inviter_phone") or "").strip(),
                             str(item.get("status") or "active").strip(),
                             state_val,
                             str(item.get("source_note") or "").strip(),
@@ -5940,10 +5997,10 @@ class LogisticsStore:
                 mode_lbl = {"bus": "大巴批次", "car": "单独派车", "self": "自行安排", "host": "交由邀请人"}
                 blocks_map: dict[str, dict[str, Any]] = {}
                 for tr in dated_trips:
-                    day = str(tr.get("trip_date") or "").strip()
+                    day, code, eff_time, station = _extract_transfer_leg_info(tr)
+                    if not day:
+                        continue
                     direction = "departure" if tr.get("direction") == "departure" else "arrival"
-                    station = _extract_transfer_station(tr)
-                    code = str(tr.get("transport_no") or "").strip() or "未填车次"
                     bid = f"{day}|{direction}|{station}|{code}"
                     blk = blocks_map.setdefault(bid, {
                         "block_id": bid,
@@ -5951,16 +6008,16 @@ class LogisticsStore:
                         "direction": direction,
                         "station": station,
                         "code": code,
-                        "time": str(tr.get("trip_time") or "").strip(),
+                        "time": eff_time,
                         "guest_ids": [],
                     })
-                    if not blk["time"] and tr.get("trip_time"):
-                        blk["time"] = str(tr.get("trip_time")).strip()
+                    if not blk["time"] and eff_time:
+                        blk["time"] = eff_time
                     if tr["guest_id"] not in blk["guest_ids"]:
                         blk["guest_ids"].append(tr["guest_id"])
 
                 batch_rows = [["日期", "方向", "站点/机场", "航班/车次", "时刻", "总人数", "随车人数", "安排方式", "大巴/车辆", "核定座位", "发车时间", "跟车人", "备注", "随车人员名单"]]
-                scatter_rows = [["日期", "方向", "站点/机场", "航班/车次", "姓名", "部门", "身份", "归类原因", "处理方式", "备注"]]
+                scatter_rows = [["日期", "方向", "站点/机场", "航班/车次", "姓名", "部门", "身份", "邀请人", "邀请人电话", "归类原因", "处理方式", "备注"]]
                 for blk in sorted(blocks_map.values(), key=lambda x: (x["day"], 0 if x["direction"] == "arrival" else 1, x["time"] or "99:99", x["station"], x["code"])):
                     bid = blk["block_id"]
                     pl = tf_plans.get(bid) if isinstance(tf_plans.get(bid), dict) else {}
@@ -5985,6 +6042,8 @@ class LogisticsStore:
                                 g.get("name") or gid,
                                 g.get("dept") or "",
                                 role_s,
+                                g.get("inviter") or "",
+                                g.get("inviter_phone") or "",
                                 "批次内例外",
                                 mode_lbl.get(ov.get("mode"), ov.get("mode")),
                                 ov.get("note") or "",
@@ -6005,6 +6064,8 @@ class LogisticsStore:
                                 g.get("name") or gid,
                                 g.get("dept") or "",
                                 role_s,
+                                g.get("inviter") or "",
+                                g.get("inviter_phone") or "",
                                 "零散小批次" if len(blk["guest_ids"]) < 6 else "非大巴批次",
                                 mode_lbl.get(mode, "待安排") if mode else "待安排",
                                 pl.get("note") or "",

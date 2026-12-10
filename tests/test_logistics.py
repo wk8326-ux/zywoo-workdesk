@@ -1679,5 +1679,59 @@ class LogisticsEngineTests(unittest.TestCase):
         b3 = store.get_board(tid)
         self.assertEqual(b3["mixed_gender_approvals"], {})
 
+
+    def test_v1136_connecting_flight_transfer_leg_and_inviter_sync(self) -> None:
+        """v1.1.36: Connecting flight primary leg (landing/takeoff time & station) + inviter sync & export."""
+        import domains.logistics as lg_mod
+
+        # 1. Connecting arrival flight: CA1643 / EU2795 -> primary leg EU2795, landing time 13:45, station 瑷珲机场
+        tr_arr = {
+            "direction": "arrival",
+            "trip_date": "2026-12-24",
+            "transport_no": "CA1643 / EU2795",
+            "trip_time": "08:15-10:15 / 12:30-13:45",
+            "route": "首都T3-太平T2 / 太平T2-瑷珲机场",
+            "legs": [
+                {"date": "2026-12-24", "code": "CA1643", "is_primary": False},
+                {"date": "2026-12-24", "code": "EU2795", "is_primary": True},
+            ],
+        }
+        day_a, code_a, time_a, st_a = lg_mod._extract_transfer_leg_info(tr_arr)
+        self.assertEqual((day_a, code_a, time_a, st_a), ("2026-12-24", "EU2795", "13:45", "瑷珲机场"))
+
+        # 2. Connecting departure flight: EU2796 / CA1644 -> primary leg EU2796, takeoff time 10:00, station 瑷珲机场
+        tr_dep = {
+            "direction": "departure",
+            "trip_date": "2026-12-27",
+            "transport_no": "EU2796 / CA1644",
+            "trip_time": "10:00-11:15 / 13:00-15:10",
+            "route": "瑷珲机场-太平T2 / 太平T2-首都T3",
+            "legs": [
+                {"date": "2026-12-27", "code": "EU2796", "is_primary": True},
+                {"date": "2026-12-27", "code": "CA1644", "is_primary": False},
+            ],
+        }
+        day_d, code_d, time_d, st_d = lg_mod._extract_transfer_leg_info(tr_dep)
+        self.assertEqual((day_d, code_d, time_d, st_d), ("2026-12-27", "EU2796", "10:00", "瑷珲机场"))
+
+        # 3. Sync inviter & inviter_phone from master Excel without colliding with guest mobile
+        master_inv = self.ws / "邀请人测试_v1136.xlsx"
+        _write_minimal_xlsx(
+            master_inv,
+            [
+                ["姓名", "部门", "性别", "手机号", "邀请人", "邀请人电话"],
+                ["王淑勤", "客户一部", "女", "13900001111", "张对接", "13800009999"],
+            ],
+        )
+        t_inv = self.storage.create_task(title="2026黑河邀请人测试", workspace_dir=str(self.ws))
+        tid = t_inv["id"]
+        self.storage.update_task_meta(tid, master_file=str(master_inv))
+        self.storage.sync_logistics_guests(tid)
+        b = self.storage.logistics.get_board(tid)
+        g = b["guests"][0]
+        self.assertEqual(g["mobile"], "13900001111")
+        self.assertEqual(g["inviter"], "张对接")
+        self.assertEqual(g["inviter_phone"], "13800009999")
+
 if __name__ == "__main__":
     unittest.main()

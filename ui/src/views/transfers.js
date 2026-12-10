@@ -77,24 +77,86 @@ export function getActiveTransferPalette() {
   return TRANSFER_PALETTES.find((p) => p.id === id) || TRANSFER_PALETTES[0];
 }
 
-function extractStation(tr) {
-  const no = String(tr?.transport_no || '').trim().toUpperCase();
-  const route = String(tr?.route || '').trim();
-  const term = String(tr?.terminal || '').trim();
-  const dir = String(tr?.direction || 'arrival').trim();
-  if (route) {
-    const parts = route.split(/[-—–→>至到]+/).map((s) => s.trim()).filter(Boolean);
-    if (parts.length >= 2) {
-      const pick = dir !== 'departure' ? parts[parts.length - 1] : parts[0];
-      if (pick) return pick.slice(0, 18);
-    } else if (parts.length === 1) {
-      return parts[0].slice(0, 18);
+/**
+ * Collapse connecting/multi-leg trips to the actual pickup/dropoff leg:
+ * - arrival: primary leg (or last code), landing time (last HH:MM), destination airport
+ * - departure: primary leg (or first code), takeoff time (first HH:MM), origin airport
+ */
+function resolvePrimaryTransferLeg(tr) {
+  const direction = tr?.direction === 'departure' ? 'departure' : 'arrival';
+  let day = String(tr?.trip_date || '').trim();
+  const rawNo = String(tr?.transport_no || '').trim().toUpperCase();
+  const legs = Array.isArray(tr?.legs) ? tr.legs : [];
+
+  let code = rawNo;
+  let isConnecting = false;
+  if (legs.length > 0) {
+    const prim = legs.find((lg) => lg?.is_primary) || (direction === 'departure' ? legs[0] : legs[legs.length - 1]);
+    if (prim?.code) code = String(prim.code).trim().toUpperCase();
+    if (prim?.date) day = String(prim.date).trim();
+    if (legs.length > 1) isConnecting = true;
+  } else if (/[/、,，]/.test(rawNo)) {
+    const segs = rawNo.split(/[/、,，]+/).map((s) => s.trim()).filter(Boolean);
+    if (segs.length > 1) {
+      code = direction === 'departure' ? segs[0] : segs[segs.length - 1];
+      isConnecting = true;
     }
   }
-  if (term) return term.slice(0, 18);
-  if (/^[GDCZTK]\d+/.test(no)) return '高铁/火车站';
-  if (no) return '机场';
-  return '待定站点';
+
+  // Effective time: landing time for arrival, takeoff time for departure
+  const rawTime = String(tr?.trip_time || '').trim();
+  let effTime = '';
+  if (rawTime) {
+    const tSegs = rawTime.split(/[/；;]+/).map((s) => s.trim()).filter(Boolean);
+    const pickSeg = tSegs.length ? (direction === 'departure' ? tSegs[0] : tSegs[tSegs.length - 1]) : rawTime;
+    const matches = Array.from(pickSeg.matchAll(/(\d{1,2})[:：](\d{2})/g));
+    if (matches.length > 0) {
+      const m = direction === 'departure' ? matches[0] : matches[matches.length - 1];
+      effTime = `${String(parseInt(m[1], 10)).padStart(2, '0')}:${m[2]}`;
+    } else {
+      effTime = pickSeg;
+    }
+  }
+
+  // Station: destination of last segment for arrival; origin of first segment for departure
+  const route = String(tr?.route || '').trim();
+  const term = String(tr?.terminal || '').trim();
+  let station = '';
+  if (route) {
+    const rSegs = route.split(/[/；;]+/).map((s) => s.trim()).filter(Boolean);
+    const pickR = rSegs.length ? (direction === 'departure' ? rSegs[0] : rSegs[rSegs.length - 1]) : route;
+    const parts = pickR.split(/[-—–→>至到]+/).map((s) => s.trim()).filter(Boolean);
+    if (parts.length >= 2) {
+      station = (direction === 'departure' ? parts[0] : parts[parts.length - 1]).slice(0, 18);
+    } else if (parts.length === 1) {
+      station = parts[0].slice(0, 18);
+    }
+  }
+  if (!station && term) station = term.slice(0, 18);
+  if (!station) {
+    if (/^[GDCZTK]\d+/.test(code)) station = '高铁/火车站';
+    else if (code) station = '机场';
+    else station = '待定站点';
+  }
+
+  return {
+    day,
+    direction,
+    code: code || '未填车次',
+    effTime,
+    station,
+    isConnecting,
+    connectingRaw: isConnecting ? (legs.length > 1 ? legs.map((l) => l.code).filter(Boolean).join(' → ') : rawNo) : '',
+  };
+}
+
+function parseHhmmToMin(timeStr) {
+  const m = String(timeStr || '').match(/(\d{1,2})[:：](\d{2})/);
+  if (!m) return null;
+  const h = parseInt(m[1], 10);
+  const mm = parseInt(m[2], 10);
+  if (Number.isNaN(h) || Number.isNaN(mm)) return null;
+  return h * 60 + mm;
 }
 
 function getTimeSlotKey(timeStr) {
@@ -111,6 +173,15 @@ function getTimeSlotKey(timeStr) {
   return '20';
 }
 
+function suggestDepartTime(direction, effTime) {
+  const mins = parseHhmmToMin(effTime);
+  if (mins === null) return direction === 'arrival' ? '如：落地后+30分' : '如：起飞前2小时';
+  const target = direction === 'arrival' ? Math.min(23 * 60 + 55, mins + 30) : Math.max(0, mins - 120);
+  const hh = String(Math.floor(target / 60)).padStart(2, '0');
+  const mm = String(target % 60).padStart(2, '0');
+  return `建议 ${hh}:${mm}`;
+}
+
 function fmtShortDay(iso) {
   const m = String(iso || '').match(/^\d{4}-(\d{2})-(\d{2})$/);
   if (!m) return iso || '—';
@@ -123,6 +194,33 @@ function fmtWeekday(iso) {
   const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
   const names = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
   return names[dt.getDay()] || '';
+}
+
+function fmtInviterText(g) {
+  const inv = String(g?.inviter || '').trim();
+  const ph = String(g?.inviter_phone || '').trim();
+  if (!inv && !ph) return '';
+  return ph ? `${inv || '邀请人'} (${ph})` : inv;
+}
+
+function buildDispatchWechatText(blk, draft, fleetMap, overrides) {
+  const dirLbl = blk.direction === 'arrival' ? '接机' : '送机';
+  const busLabels = (draft.bus_ids || [])
+    .map((id) => fleetMap[id])
+    .filter(Boolean)
+    .map((v) => `${v.name}${v.plate ? `(${v.plate})` : ''}${v.driver ? ` ${v.driver}` : ''}`);
+  if (draft.custom_vehicle) busLabels.push(draft.custom_vehicle);
+  const riders = blk.guests.filter((g) => !(overrides[`${blk.id}::${g.guest_id}`]?.mode));
+  const lines = [
+    `【${fmtShortDay(blk.day)} ${dirLbl}派车通知】`,
+    `航班/车次：${blk.code}（${blk.station}${blk.time ? ` · ${blk.time}` : ''}）`,
+    `安排方式：${MODE_META[draft.mode]?.label || '大巴批次'}${busLabels.length ? ` · ${busLabels.join('、')}` : ''}`,
+    draft.depart_time ? `集合/发车：${draft.depart_time}` : '',
+    draft.leader ? `跟车/负责人：${draft.leader}` : '',
+    draft.note ? `备注：${draft.note}` : '',
+    `随车名单（${riders.length}人）：${riders.map((g) => g.name).join('、') || '无'}`,
+  ].filter(Boolean);
+  return lines.join('\n');
 }
 
 export function buildTransferModel(board) {
@@ -140,43 +238,51 @@ export function buildTransferModel(board) {
 
   const blockMap = new Map();
   const stationCount = new Map();
+  const arrCoveredGids = new Set();
+  const depCoveredGids = new Set();
 
   for (const tr of trips) {
     const g = guestMap[tr.guest_id];
     if (!g) continue;
-    const day = String(tr.trip_date || '').trim();
-    if (!day) continue;
-    const direction = tr.direction === 'departure' ? 'departure' : 'arrival';
-    const station = extractStation(tr);
-    const code = String(tr.transport_no || '').trim() || '未填车次';
-    const bid = `${day}|${direction}|${station}|${code}`;
+    const leg = resolvePrimaryTransferLeg(tr);
+    if (!leg.day) continue;
+    if (leg.direction === 'arrival') arrCoveredGids.add(g.guest_id);
+    else depCoveredGids.add(g.guest_id);
+
+    const bid = `${leg.day}|${leg.direction}|${leg.station}|${leg.code}`;
     let blk = blockMap.get(bid);
     if (!blk) {
       blk = {
         id: bid,
-        day,
-        direction,
-        station,
-        code,
-        time: String(tr.trip_time || '').trim(),
-        slotKey: getTimeSlotKey(tr.trip_time),
+        day: leg.day,
+        direction: leg.direction,
+        station: leg.station,
+        code: leg.code,
+        time: leg.effTime,
+        slotKey: getTimeSlotKey(leg.effTime),
         guests: [],
         guestIds: new Set(),
+        guestConnecting: {},
       };
       blockMap.set(bid, blk);
     }
-    if (!blk.time && tr.trip_time) {
-      blk.time = String(tr.trip_time).trim();
+    if (!blk.time && leg.effTime) {
+      blk.time = leg.effTime;
       blk.slotKey = getTimeSlotKey(blk.time);
     }
     if (!blk.guestIds.has(g.guest_id)) {
       blk.guestIds.add(g.guest_id);
       blk.guests.push(g);
-      stationCount.set(station, (stationCount.get(station) || 0) + 1);
+      if (leg.isConnecting && leg.connectingRaw) {
+        blk.guestConnecting[g.guest_id] = leg.connectingRaw;
+      }
+      stationCount.set(leg.station, (stationCount.get(leg.station) || 0) + 1);
     }
   }
 
-  // Rank stations by headcount desc: index 0 = darkest closest to 0-axis, 3 = lightest at tips
+  const missingArrCount = activeGuests.filter((g) => !arrCoveredGids.has(g.guest_id)).length;
+  const missingDepCount = activeGuests.filter((g) => !depCoveredGids.has(g.guest_id)).length;
+
   const rankedStations = Array.from(stationCount.entries())
     .sort((a, b) => b[1] - a[1])
     .map(([name]) => name);
@@ -231,7 +337,27 @@ export function buildTransferModel(board) {
     };
   });
 
-  // Sort blocks so darkest (tier 0) is placed first -> closest to 0 axis in both top (column-reverse) and bottom (column)
+  // Detect same-day bus conflicts (same bus assigned to 2+ blocks within 90min or same slot)
+  const busConflictsByBlock = {};
+  for (let i = 0; i < blocks.length; i += 1) {
+    const a = blocks[i];
+    if (!a.busIds.length) continue;
+    const aMin = parseHhmmToMin(a.plan?.depart_time || a.time);
+    for (let j = i + 1; j < blocks.length; j += 1) {
+      const b = blocks[j];
+      if (a.day !== b.day || !b.busIds.length) continue;
+      const shared = a.busIds.filter((id) => b.busIds.includes(id));
+      if (!shared.length) continue;
+      const bMin = parseHhmmToMin(b.plan?.depart_time || b.time);
+      const close = (aMin !== null && bMin !== null) ? Math.abs(aMin - bMin) <= 90 : (a.slotKey === b.slotKey);
+      if (close) {
+        const names = shared.map((id) => fleetMap[id]?.name || id).join('、');
+        (busConflictsByBlock[a.id] ||= []).push(`${names} 与同日 ${b.code} 时段冲突`);
+        (busConflictsByBlock[b.id] ||= []).push(`${names} 与同日 ${a.code} 时段冲突`);
+      }
+    }
+  }
+
   blocks.sort((a, b) => {
     if (a.day !== b.day) return a.day.localeCompare(b.day);
     if (a.tier !== b.tier) return a.tier - b.tier;
@@ -256,7 +382,6 @@ export function buildTransferModel(board) {
     };
   });
 
-  // Scatter / exception items (< 6 guests blocks + per-guest overrides + non-bus blocks)
   const scatterItems = [];
   for (const blk of blocks) {
     for (const g of blk.guests) {
@@ -305,6 +430,7 @@ export function buildTransferModel(board) {
     days,
     blocks,
     blockById: Object.fromEntries(blocks.map((b) => [b.id, b])),
+    busConflictsByBlock,
     rankedStations: rankedStations.slice(0, 4),
     stationTierMap,
     fleet,
@@ -320,6 +446,8 @@ export function buildTransferModel(board) {
       overcapBlocks: blocks.filter((b) => b.isOvercap).length,
       scatterTotal: scatterItems.length,
       pendingScatter,
+      missingArrCount,
+      missingDepCount,
     },
   };
 }
@@ -332,7 +460,7 @@ function getBlockDraft(blk) {
     mode: pl.mode || 'bus',
     bus_ids: Array.isArray(pl.bus_ids) ? pl.bus_ids.slice() : [],
     custom_vehicle: pl.custom_vehicle || '',
-    depart_time: pl.depart_time || blk.time || '',
+    depart_time: pl.depart_time || '',
     leader: pl.leader || '',
     note: pl.note || '',
   };
@@ -388,7 +516,7 @@ function renderOverviewChart(projectId, model, palette) {
       <div class="tf-chart-head">
         <div class="tf-chart-title">
           <span>接送机总视图</span>
-          <span class="tf-chart-hint">横轴上方为接机、下方为送机 · 点击任意日期柱或批次体块进入分视图派车</span>
+          <span class="tf-chart-hint">横轴上方接机、下方送机 · 点击日期柱或体块进入分视图派车</span>
         </div>
         <div class="tf-legend">
           ${model.rankedStations.map((st, idx) => {
@@ -468,6 +596,9 @@ function renderDayInspector(projectId, blk, model) {
   const needSeats = blk.ridersCount;
   const seatDiff = selectedSeats - needSeats;
   const staffGuests = blk.guests.filter((g) => Number(g.is_staff || 0) === 1);
+  const busConflicts = model.busConflictsByBlock?.[blk.id] || [];
+  const blockInviters = Array.from(new Set(blk.guests.map((g) => fmtInviterText(g)).filter(Boolean)));
+  const wxCopyText = buildDispatchWechatText(blk, draft, model.fleetMap, model.overrides);
 
   return `
     <div class="tf-inspector">
@@ -503,6 +634,15 @@ function renderDayInspector(projectId, blk, model) {
           </div>
         </div>
 
+        ${draft.mode === 'host' ? `
+          <div class="tf-host-box">
+            <span class="tf-label">本批次关联邀请人</span>
+            ${blockInviters.length > 0
+              ? `<div class="tf-host-list">${blockInviters.map((txt) => `<span class="tf-host-chip">${esc(txt)}</span>`).join('')}</div>`
+              : `<div class="meta-caption">当前主表未同步到本批次人员的邀请人字段（如主表含「邀请人/对接人」列，请先重新同步主表）</div>`}
+          </div>
+        ` : ''}
+
         ${draft.mode === 'bus' ? `
           <div class="tf-field">
             <div class="tf-label-row">
@@ -537,6 +677,7 @@ function renderDayInspector(projectId, blk, model) {
             ` : `
               <div class="tf-cap-bar">尚未维护车队，可直接手填车号，或点右上角「管理车队」预建大巴</div>
             `}
+            ${busConflicts.length > 0 ? `<div class="tf-cap-bar is-over">⚠ ${esc(busConflicts.join('；'))}</div>` : ''}
           </div>
         ` : ''}
 
@@ -547,7 +688,7 @@ function renderDayInspector(projectId, blk, model) {
           </div>
           <div class="tf-field">
             <label class="tf-label">发车 / 集合时间</label>
-            <input type="text" class="tf-input tabular" data-tf-field="depart_time" data-block="${esc(blk.id)}" value="${esc(draft.depart_time || '')}" placeholder="如：14:30" />
+            <input type="text" class="tf-input tabular" data-tf-field="depart_time" data-block="${esc(blk.id)}" value="${esc(draft.depart_time || '')}" placeholder="${esc(suggestDepartTime(blk.direction, blk.time))}" />
           </div>
         </div>
 
@@ -564,7 +705,8 @@ function renderDayInspector(projectId, blk, model) {
 
         <div class="tf-insp-actions">
           <button type="button" class="btn-primary btn-xs" data-action="tf-save-plan" data-id="${esc(projectId)}" data-block="${esc(blk.id)}">保存此批次安排</button>
-          ${blk.plan ? `<button type="button" class="btn-ghost-xs" data-action="tf-clear-plan" data-id="${esc(projectId)}" data-block="${esc(blk.id)}">清除安排</button>` : ''}
+          <button type="button" class="btn-secondary btn-xs" data-action="copy-text" data-copy="${esc(wxCopyText)}">复制派车通知</button>
+          ${blk.plan ? `<button type="button" class="btn-ghost-xs" data-action="tf-clear-plan" data-id="${esc(projectId)}" data-block="${esc(blk.id)}">清除</button>` : ''}
         </div>
 
         <div class="tf-guest-sec">
@@ -579,12 +721,19 @@ function renderDayInspector(projectId, blk, model) {
               const ov = model.overrides[`${blk.id}::${g.guest_id}`];
               const ovMode = ov?.mode || 'follow';
               const isStaff = Number(g.is_staff || 0) === 1;
+              const invTxt = fmtInviterText(g);
+              const connTxt = blk.guestConnecting?.[g.guest_id] || '';
+              const showHostWarn = (ovMode === 'host' || (ovMode === 'follow' && draft.mode === 'host')) && !invTxt;
               return `
                 <div class="tf-guest-row ${ovMode !== 'follow' ? 'is-override' : ''}">
-                  <div class="tf-guest-info">
-                    <span class="tf-guest-name">${esc(g.name)}</span>
-                    ${isStaff ? '<span class="tf-role-tag">员工</span>' : ''}
-                    <span class="tf-guest-dept">${esc(g.dept || '')}</span>
+                  <div class="tf-guest-col">
+                    <div class="tf-guest-info">
+                      <span class="tf-guest-name">${esc(g.name)}</span>
+                      ${isStaff ? '<span class="tf-role-tag">员工</span>' : ''}
+                      <span class="tf-guest-dept">${esc(g.dept || '')}</span>
+                      ${connTxt ? `<span class="tf-conn-tag" data-tip="联程/接续：${esc(connTxt)}">接续</span>` : ''}
+                    </div>
+                    ${invTxt ? `<div class="tf-guest-inv">邀请人：${esc(invTxt)}</div>` : (showHostWarn ? `<div class="tf-guest-inv is-miss">未填邀请人</div>` : '')}
                   </div>
                   <select class="tf-guest-sel" data-tf-guest-ov="1" data-id="${esc(projectId)}" data-block="${esc(blk.id)}" data-gid="${esc(g.guest_id)}">
                     <option value="follow" ${ovMode === 'follow' ? 'selected' : ''}>随本批次</option>
@@ -602,10 +751,12 @@ function renderDayInspector(projectId, blk, model) {
   `;
 }
 
-function renderDaySplitView(projectId, dayObj, model, palette) {
+function renderDaySplitView(projectId, dayObj, dayIdx, model, palette) {
   const selectedBlockId = state.transferSelectedBlockByTask?.[projectId] || '';
   const allDayBlocks = [...dayObj.arrBlocks, ...dayObj.depBlocks];
   const activeBlk = allDayBlocks.find((b) => b.id === selectedBlockId) || allDayBlocks[0] || null;
+  const hasPrev = dayIdx > 0;
+  const hasNext = dayIdx < model.days.length - 1;
 
   const slotCols = TIME_SLOTS.map((sl) => {
     const arr = dayObj.arrBlocks.filter((b) => b.slotKey === sl.key);
@@ -629,7 +780,11 @@ function renderDaySplitView(projectId, dayObj, model, palette) {
         <div class="tf-chart-head">
           <div class="tf-chart-title">
             <button type="button" class="btn-ghost-xs" data-action="tf-set-view" data-id="${esc(projectId)}" data-view="overview">← 返回总视图</button>
-            <span class="tabular">${esc(dayObj.day)} ${esc(dayObj.weekday)} · 分时段接送视图</span>
+            <div class="tf-day-stepper">
+              <button type="button" class="tf-step-btn" ${!hasPrev ? 'disabled' : ''} data-action="tf-step-day" data-id="${esc(projectId)}" data-dir="-1" title="前一天">‹</button>
+              <span class="tf-step-label tabular">${esc(dayObj.day)} ${esc(dayObj.weekday)} <small>${dayIdx + 1}/${model.days.length}</small></span>
+              <button type="button" class="tf-step-btn" ${!hasNext ? 'disabled' : ''} data-action="tf-step-day" data-id="${esc(projectId)}" data-dir="1" title="后一天">›</button>
+            </div>
           </div>
           <span class="tf-chart-hint tabular">接机 +${dayObj.arrTotal} 人 · 送机 -${dayObj.depTotal} 人</span>
         </div>
@@ -708,19 +863,24 @@ function renderScatterTable(projectId, model) {
                 <th>航班/车次</th>
                 <th>姓名</th>
                 <th>部门</th>
+                <th>邀请人 / 联系</th>
                 <th>归类</th>
                 <th>处理方式</th>
               </tr>
             </thead>
             <tbody>
-              ${model.scatterItems.map((it) => `
+              ${model.scatterItems.map((it) => {
+                const invTxt = fmtInviterText(it.guest);
+                const mob = String(it.guest.mobile || '').trim();
+                return `
                 <tr>
                   <td class="tabular lg-nowrap">${esc(fmtShortDay(it.day))}</td>
                   <td class="lg-nowrap">${it.direction === 'arrival' ? '接机' : '送机'}</td>
                   <td class="lg-nowrap">${esc(it.station)}</td>
                   <td class="tabular lg-nowrap">${esc(it.code)}</td>
-                  <td class="lg-nowrap"><strong>${esc(it.guest.name)}</strong>${Number(it.guest.is_staff || 0) === 1 ? ' <span class="tf-role-tag">员工</span>' : ''}</td>
+                  <td class="lg-nowrap" ${mob ? `data-tip="本人手机：${esc(mob)}"` : ''}><strong>${esc(it.guest.name)}</strong>${Number(it.guest.is_staff || 0) === 1 ? ' <span class="tf-role-tag">员工</span>' : ''}</td>
                   <td class="lg-nowrap">${esc(it.guest.dept || '—')}</td>
+                  <td class="lg-nowrap">${invTxt ? `<span class="tf-host-inline">${esc(invTxt)}</span>` : '<span class="meta-caption">—</span>'}</td>
                   <td class="lg-nowrap"><span class="meta-caption">${esc(it.reason)}</span></td>
                   <td class="lg-nowrap">
                     <select class="tf-guest-sel" data-tf-guest-ov="1" data-id="${esc(projectId)}" data-block="${esc(it.blockId)}" data-gid="${esc(it.guestId)}">
@@ -731,7 +891,8 @@ function renderScatterTable(projectId, model) {
                     </select>
                   </td>
                 </tr>
-              `).join('')}
+              `;
+              }).join('')}
             </tbody>
           </table>
         </div>
@@ -743,8 +904,8 @@ function renderScatterTable(projectId, model) {
 function renderFleetModal(projectId, fleet) {
   const fd = state.transferFleetDraft || { name: '', seats: '45', plate: '', driver: '', phone: '' };
   return `
-    <div class="modal-backdrop" data-action="tf-toggle-fleet-modal">
-      <div class="modal-card tf-fleet-modal" onclick="event.stopPropagation()">
+    <div class="modal-backdrop" data-tf-backdrop-close="fleet">
+      <div class="modal-card tf-fleet-modal" data-stop-prop="1">
         <div class="modal-head">
           <h3>车队信息管理</h3>
           <button type="button" class="icon-btn-sm" data-action="tf-toggle-fleet-modal">${icon('close')}</button>
@@ -782,8 +943,11 @@ export function renderTransfersSubView(project, board) {
   const palette = getActiveTransferPalette();
   const viewMode = state.transferViewModeByTask?.[projectId] || 'overview';
   const savedDay = state.transferSelectedDayByTask?.[projectId] || '';
-  const activeDayObj = model.days.find((d) => d.day === savedDay) || model.days[0] || null;
+  const foundIdx = model.days.findIndex((d) => d.day === savedDay);
+  const activeDayIdx = foundIdx >= 0 ? foundIdx : 0;
+  const activeDayObj = model.days[activeDayIdx] || null;
   const scatterOpen = Boolean(state.transferScatterOpenByTask?.[projectId]);
+  const palMenuOpen = Boolean(state.transferPaletteMenuOpen);
 
   if (model.days.length === 0) {
     return `
@@ -793,7 +957,7 @@ export function renderTransfersSubView(project, board) {
             <span class="meta-caption">接送机调度台</span>
           </div>
           <div class="tf-subbar-right">
-            <button type="button" class="btn-secondary btn-xs" data-action="tf-toggle-fleet-modal">车队管理 (${model.fleet.length})</button>
+            <button type="button" class="btn-secondary btn-xs" data-action="tf-toggle-fleet-modal">车队 (${model.fleet.length})</button>
             <button type="button" class="btn-secondary btn-xs" data-action="set-project-subtab" data-id="${esc(projectId)}" data-subtab="trips">前往航班信息</button>
           </div>
         </div>
@@ -813,42 +977,31 @@ export function renderTransfersSubView(project, board) {
             <button type="button" class="tf-seg-btn ${viewMode === 'overview' ? 'is-active' : ''}" data-action="tf-set-view" data-id="${esc(projectId)}" data-view="overview">总视图</button>
             <button type="button" class="tf-seg-btn ${viewMode === 'day' ? 'is-active' : ''}" data-action="tf-set-view" data-id="${esc(projectId)}" data-view="day">分视图</button>
           </div>
-          <div class="tf-date-rail">
-            ${model.days.map((d) => `
-              <button
-                type="button"
-                class="tf-date-pill ${viewMode === 'day' && activeDayObj?.day === d.day ? 'is-active' : ''}"
-                data-action="tf-select-day"
-                data-id="${esc(projectId)}"
-                data-day="${esc(d.day)}"
-              >
-                <span class="tabular">${esc(d.short)}</span>
-                <span class="tf-date-sub tabular">+${d.arrTotal}/-${d.depTotal}</span>
-              </button>
-            `).join('')}
-          </div>
+          ${(model.stats.missingArrCount > 0 || model.stats.missingDepCount > 0) ? `
+            <button type="button" class="tf-gap-pill tabular" data-action="set-project-subtab" data-id="${esc(projectId)}" data-subtab="trips" data-tip="存在未识别或无日期行程的在会人员，点击前往「航班信息」核对">
+              缺行程：去程 ${model.stats.missingArrCount} / 返程 ${model.stats.missingDepCount}
+            </button>
+          ` : ''}
         </div>
         <div class="tf-subbar-right">
+          <div class="tf-pal-wrap">
+            <button type="button" class="btn-secondary btn-xs tf-pal-ico-btn ${palMenuOpen ? 'is-active' : ''}" data-action="tf-toggle-palette-menu" data-tip="切换图表配色（当前：${palette.name}）">
+              <span class="tf-pal-dots">${palette.stops.map((s) => `<i style="background:${s.solid}"></i>`).join('')}</span>
+            </button>
+            ${palMenuOpen ? `
+              <div class="tf-pal-popover" data-stop-prop="1">
+                ${TRANSFER_PALETTES.map((p) => `
+                  <button type="button" class="tf-pal-opt ${palette.id === p.id ? 'is-active' : ''}" data-action="tf-set-palette" data-palette="${p.id}">
+                    <span class="tf-pal-dots">${p.stops.map((s) => `<i style="background:${s.solid}"></i>`).join('')}</span>
+                    <span>${p.name}</span>
+                  </button>
+                `).join('')}
+              </div>
+            ` : ''}
+          </div>
           <button type="button" class="btn-secondary btn-xs" data-action="tf-toggle-fleet-modal">车队 (${model.fleet.length})</button>
           <button type="button" class="btn-secondary btn-xs ${scatterOpen ? 'is-active' : ''}" data-action="tf-toggle-scatter" data-id="${esc(projectId)}">零散表 (${model.stats.scatterTotal})</button>
           <button type="button" class="btn-secondary btn-xs" data-action="export-logistics-excel" data-id="${esc(projectId)}" data-kind="transfers">${icon('external')} <span>导出派车单</span></button>
-        </div>
-      </div>
-
-      <div class="tf-pal-strip">
-        <span class="meta-caption">配色方案</span>
-        <div class="tf-pal-bar">
-          ${TRANSFER_PALETTES.map((p) => `
-            <button
-              type="button"
-              class="tf-pal-pill ${palette.id === p.id ? 'is-active' : ''}"
-              data-action="tf-set-palette"
-              data-palette="${p.id}"
-            >
-              <span class="tf-pal-dots">${p.stops.map((s) => `<i style="background:${s.solid}"></i>`).join('')}</span>
-              <span>${p.name}</span>
-            </button>
-          `).join('')}
         </div>
       </div>
 
@@ -872,7 +1025,7 @@ export function renderTransfersSubView(project, board) {
       </div>
 
       ${viewMode === 'day' && activeDayObj
-        ? renderDaySplitView(projectId, activeDayObj, model, palette)
+        ? renderDaySplitView(projectId, activeDayObj, activeDayIdx, model, palette)
         : renderOverviewChart(projectId, model, palette)}
 
       ${scatterOpen ? renderScatterTable(projectId, model) : ''}

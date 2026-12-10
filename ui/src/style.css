@@ -9086,3 +9086,30 @@ html.theme-animating * {
 [data-scheme="light"] .rm2-hotel-overcap-badge { color: #b91c1c; background: rgba(239,68,68,0.12); }
 .rm2-hotel-cap-alert { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 12px; border-radius: 8px; border: 1px solid rgba(239,68,68,0.35); background: rgba(239,68,68,0.09); color: var(--text); font-size: 12px; flex-wrap: wrap; margin-bottom: 8px; }
 .rm2-hotel-cap-alert-txt { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+/* ==================== v1.1.36 Transfers Polish & Inviter ==================== */
+.tf-pal-wrap { position: relative; }
+.tf-pal-ico-btn { padding: 0 8px !important; height: 26px; display: inline-flex; align-items: center; justify-content: center; }
+.tf-pal-popover { position: absolute; right: 0; top: calc(100% + 6px); z-index: 60; min-width: 148px; padding: 6px; border-radius: 8px; border: 1px solid var(--border-strong, rgba(255,255,255,0.16)); background: var(--bg-panel); box-shadow: 0 10px 28px rgba(0,0,0,0.35); display: flex; flex-direction: column; gap: 3px; }
+.tf-pal-opt { display: flex; align-items: center; gap: 8px; width: 100%; height: 28px; padding: 0 8px; border: none; border-radius: 5px; background: transparent; color: var(--text-secondary); font-size: 12px; cursor: pointer; text-align: left; }
+.tf-pal-opt:hover { background: var(--bg-hover, rgba(255,255,255,0.06)); color: var(--text); }
+.tf-pal-opt.is-active { background: rgba(94,106,210,0.16); color: var(--text); font-weight: 600; }
+
+.tf-day-stepper { display: inline-flex; align-items: center; gap: 6px; }
+.tf-step-btn { width: 24px; height: 24px; border-radius: 5px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 15px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.tf-step-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.tf-step-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.tf-step-label { font-size: 13px; font-weight: 600; color: var(--text); display: inline-flex; align-items: baseline; gap: 5px; }
+.tf-step-label small { font-size: 11px; font-weight: 400; color: var(--text-muted); }
+
+.tf-gap-pill { height: 26px; padding: 0 9px; border-radius: 6px; border: 1px dashed rgba(245,158,11,0.45); background: rgba(245,158,11,0.08); color: #fbbf24; font-size: 11.5px; cursor: pointer; }
+[data-scheme="light"] .tf-gap-pill { color: #b45309; }
+.tf-host-box { padding: 8px 10px; border-radius: 7px; border: 1px solid rgba(94,106,210,0.3); background: rgba(94,106,210,0.08); display: flex; flex-direction: column; gap: 5px; }
+.tf-host-list { display: flex; flex-wrap: wrap; gap: 5px; }
+.tf-host-chip { font-size: 11.5px; padding: 2px 7px; border-radius: 5px; background: var(--bg-panel); border: 1px solid var(--border); color: var(--text); }
+.tf-host-inline { font-size: 11.5px; color: var(--text-secondary); }
+.tf-guest-col { display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow: hidden; }
+.tf-guest-inv { font-size: 10.5px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tf-guest-inv.is-miss { color: #f59e0b; }
+.tf-conn-tag { font-size: 10px; padding: 0 4px; border-radius: 3px; background: rgba(56,189,248,0.16); color: #38bdf8; white-space: nowrap; }
+[data-scheme="light"] .tf-conn-tag { color: #0369a1; }
