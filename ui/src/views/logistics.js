@@ -7,6 +7,9 @@ const ICON_PLUS_SM = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none
 const ICON_FILTER = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>';
 const ICON_FILTER_X = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M13.013 3H2l8 9.46V19l4 2v-8.54l.9-1.055"/><path d="m22 3-5 5"/><path d="m17 3 5 5"/></svg>';
 const ICON_MORE = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>';
+const ICON_FOLD_LEFT = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="11 17 6 12 11 7"/><polyline points="18 17 13 12 18 7"/></svg>';
+const ICON_VIEW_CARDS = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.2"/><rect x="14" y="3" width="7" height="7" rx="1.2"/><rect x="3" y="14" width="7" height="7" rx="1.2"/><rect x="14" y="14" width="7" height="7" rx="1.2"/></svg>';
+const ICON_VIEW_GANTT = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="14" y2="6"/><line x1="8" y1="12" x2="20" y2="12"/><line x1="6" y1="18" x2="16" y2="18"/></svg>';
 const ICON_CHECK_SM = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
 const ICON_UNDO = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>`;
 const ICON_CALC = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="2" width="16" height="20" rx="2"/><line x1="8" y1="6" x2="16" y2="6"/><line x1="8" y1="10" x2="8.01" y2="10"/><line x1="12" y1="10" x2="12.01" y2="10"/><line x1="16" y1="10" x2="16.01" y2="10"/><line x1="8" y1="14" x2="8.01" y2="14"/><line x1="12" y1="14" x2="12.01" y2="14"/><line x1="16" y1="14" x2="16.01" y2="14"/><line x1="8" y1="18" x2="16" y2="18"/></svg>`;
@@ -350,16 +353,30 @@ function renderRoomsV2(project, board, guestMap) {
   }
 
   const activeGuests = guests.filter((g) => g.attendance_status !== 'cancelled');
-  // Unassigned guests for 'all' scope (no stay at all) vs 'day' scope (needs bed on selectedDay and not covered on selectedDay)
-  const unassignedAllCycle = activeGuests.filter((g) => !(staysByGuest[g.guest_id] && staysByGuest[g.guest_id].length > 0));
-  const unassignedForDay = activeGuests.filter((g) => {
+  const validHotelIdSet = new Set(hotels.map((h) => h.id));
+  const hotelNameById = {};
+  for (const h of hotels) hotelNameById[h.id] = h.name;
+  const getGuestHotelId = (g) => {
+    const h = String(g.assigned_hotel_id || '').trim();
+    return h && validHotelIdSet.has(h) ? h : '';
+  };
+
+  // Global unassigned hotel pool (assigned_hotel_id === '') vs Current hotel unassigned-for-day pool
+  const unassignedHotelPool = activeGuests.filter((g) => !getGuestHotelId(g));
+  const currentHotelPool = activeGuests.filter((g) => {
+    if (!activeHotelId || getGuestHotelId(g) !== activeHotelId) return false;
     const w = tripWindows[g.guest_id];
     const needsDay = !w || (w.check_in <= selectedDay && selectedDay < w.check_out);
     if (!needsDay) return false;
     const gStays = staysByGuest[g.guest_id] || [];
     return !gStays.some((st) => st.check_in <= selectedDay && selectedDay < st.check_out);
   });
-  const poolBase = (poolScope === 'day' ? unassignedForDay : unassignedAllCycle)
+  const savedScope = state.roomPoolScopeByTask?.[project.id];
+  const effectivePoolScope = (savedScope === 'hotel' || savedScope === 'unassigned')
+    ? savedScope
+    : (currentHotelPool.length > 0 || unassignedHotelPool.length === 0 ? 'hotel' : 'unassigned');
+
+  const poolBase = (effectivePoolScope === 'unassigned' ? unassignedHotelPool : currentHotelPool)
     .slice()
     .sort((a, b) => {
       const wa = tripWindows[a.guest_id]?.check_in || '';
@@ -387,7 +404,19 @@ function renderRoomsV2(project, board, guestMap) {
 
   const matchedSeatedGuests = searchQ
     ? activeGuests.filter((g) => {
-        if (!locMap[g.guest_id]) return false;
+        const loc = locMap[g.guest_id];
+        if (!loc) return false;
+        if (activeHotelId && loc.hotelId && loc.hotelId !== activeHotelId) return false;
+        const hay = `${g.name}${getIdLast4(g)} ${g.dept || ''}`.toLowerCase();
+        return hay.includes(searchQ);
+      })
+    : [];
+  const matchedOtherHotelGuests = searchQ && activeHotelId
+    ? activeGuests.filter((g) => {
+        const ghid = getGuestHotelId(g);
+        const loc = locMap[g.guest_id];
+        const inOtherHotel = (ghid && ghid !== activeHotelId) || (loc && loc.hotelId && loc.hotelId !== activeHotelId);
+        if (!inOtherHotel) return false;
         const hay = `${g.name}${getIdLast4(g)} ${g.dept || ''}`.toLowerCase();
         return hay.includes(searchQ);
       })
@@ -467,17 +496,18 @@ function renderRoomsV2(project, board, guestMap) {
           const clearSubOpen = Boolean(state.roomClearMenuOpen);
           const confirmAll = Boolean(state.roomClearConfirmAll);
           const roughCnt = unassignedFiltered.length;
-          const roughDisabled = roughCnt === 0 || (poolScope === 'day' && isSelectedDayClosed);
-          const roughLbl = hasPoolFilter
-            ? `粗排筛选 (${roughCnt}人)`
-            : poolScope === 'day'
-              ? `粗排当日 (${roughCnt}人)`
-              : `粗排全期 (${roughCnt}人)`;
-          const roughTip = roughDisabled
-            ? (isSelectedDayClosed && poolScope === 'day' ? `${formatShortYmd(selectedDay)} 已封账，不可粗排` : '当前待分列表暂无可排人员')
-            : `将左侧可见的 ${roughCnt} 人按「男女分开 · 部门/身份优先 · 区间复住」粗排进「${esc(activeHotel.name)}」`;
+          const isAssignMode = effectivePoolScope === 'unassigned';
+          const roughDisabled = isAssignMode ? (roughCnt === 0) : (roughCnt === 0 || isSelectedDayClosed);
+          const roughLbl = isAssignMode
+            ? `归入本店 (${roughCnt}人)`
+            : (hasPoolFilter ? `粗排筛选 (${roughCnt}人)` : `粗排当日 (${roughCnt}人)`);
+          const roughTip = isAssignMode
+            ? (roughCnt === 0 ? '未分店池暂无可归入人员' : `将左侧筛选出的 ${roughCnt} 人归属到「${esc(activeHotel.name)}」专属池`)
+            : (roughDisabled
+              ? (isSelectedDayClosed ? `${formatShortYmd(selectedDay)} 已封账，不可粗排` : '本店当日待分池已清零')
+              : `对「${esc(activeHotel.name)}」池内可见的 ${roughCnt} 人执行粗排（优先原房续住 · 男女分开 · 同部门优先）`);
           return `
-            <button type="button" class="lg-act-btn is-primary" ${roughDisabled ? 'disabled' : ''} data-action="rm2-rough-assign" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-tip="${roughTip}"><span>${roughLbl}</span></button>
+            <button type="button" class="lg-act-btn is-primary" ${roughDisabled ? 'disabled' : ''} data-action="${isAssignMode ? 'rm2-assign-hotel-batch' : 'rm2-rough-assign'}" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-tip="${roughTip}"><span>${roughLbl}</span></button>
             <button type="button" class="lg-act-btn is-secondary" ${undoDepth === 0 ? 'disabled' : ''} data-action="rm2-undo" data-id="${esc(project.id)}" data-tip="${undoDepth > 0 ? `撤销上一步排房操作（可撤 ${undoDepth} 步 · Ctrl+Z）` : '暂无可撤销的排房操作'}">${ICON_UNDO}<span>撤回</span></button>
             <button type="button" class="lg-act-btn is-secondary" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="rooms" data-tip="导出分房表">${icon('external')}<span>导出</span></button>
             <div class="rm2-more-wrap">
@@ -629,7 +659,7 @@ function renderRoomsV2(project, board, guestMap) {
       <div class="rm2-cal-days">
         ${timelineSegments.map((seg) => {
           if (seg.type === 'fold_btn') {
-            return `<button type="button" class="rm2-cal-fold-btn" data-action="rm2-toggle-tl-group" data-gkey="${esc(seg.gKey)}">${esc(seg.label)}</button>`;
+            return `<button type="button" class="lg-ico-step rm2-cal-fold-ico" data-action="rm2-toggle-tl-group" data-gkey="${esc(seg.gKey)}" data-tip="${esc(seg.label)}">${ICON_FOLD_LEFT}</button>`;
           }
           if (seg.type === 'capsule') {
             const rangeTxt = `${formatShortYmd(seg.days[0])}–${formatShortYmd(seg.days[seg.days.length - 1])}`;
@@ -680,9 +710,9 @@ function renderRoomsV2(project, board, guestMap) {
             <span class="rm2-cf-dot-inline"></span>${stayConflicts.length} 冲突
           </button>
         ` : ''}
-        <div class="rm2-view-seg">
-          <button type="button" class="rm2-view-btn ${viewMode === 'cards' ? 'is-active' : ''}" data-action="rm2-set-view" data-id="${esc(project.id)}" data-mode="cards">按日卡片</button>
-          <button type="button" class="rm2-view-btn ${viewMode === 'gantt' ? 'is-active' : ''}" data-action="rm2-set-view" data-id="${esc(project.id)}" data-mode="gantt">房态甘特</button>
+        <div class="rm2-view-seg rm2-view-seg-ico">
+          <button type="button" class="rm2-view-btn rm2-view-ico ${viewMode === 'cards' ? 'is-active' : ''}" data-action="rm2-set-view" data-id="${esc(project.id)}" data-mode="cards" data-tip="按日卡片">${ICON_VIEW_CARDS}</button>
+          <button type="button" class="rm2-view-btn rm2-view-ico ${viewMode === 'gantt' ? 'is-active' : ''}" data-action="rm2-set-view" data-id="${esc(project.id)}" data-mode="gantt" data-tip="房态甘特（只读总览）">${ICON_VIEW_GANTT}</button>
         </div>
         ${viewMode === 'gantt' ? `
           ${timelineDays.length > 7 ? `
@@ -1355,7 +1385,7 @@ function renderRoomsV2(project, board, guestMap) {
                         </div>
                         <div class="rm2-head-btns">
                           <button type="button" class="rm2-ico-btn ${isLocked ? 'is-locked' : ''}" data-action="rm2-room-op" data-id="${esc(project.id)}" data-op="toggle_lock" data-rid="${esc(rm.room_id)}" data-tip="${isLocked ? '已锁定（粗排跳过）' : '锁定房间'}">${isLocked ? ICON_LOCK_CLOSED : ICON_LOCK_OPEN}</button>
-                          ${!isSelectedDayClosed ? `<button type="button" class="rm2-ico-btn" data-action="rm2-open-picker" data-id="${esc(project.id)}" data-rid="${esc(rm.room_id)}" data-tip="全局搜人调入本房">${ICON_PLUS_SM}</button>` : ''}
+
                         </div>
                       </div>
                       <div
@@ -1432,8 +1462,8 @@ function renderRoomsV2(project, board, guestMap) {
         <aside class="rm2-pool" style="width:${state.roomPoolWidth || 216}px">
           <div class="rm2-pool-head">
             <div class="rm2-pool-scope-tabs">
-              <button type="button" class="rm2-scope-tab ${poolScope === 'day' ? 'is-active' : ''}" data-action="rm2-pool-scope" data-id="${esc(project.id)}" data-scope="day">${formatShortYmd(selectedDay)}待分 <strong class="tabular">${unassignedForDay.length}</strong></button>
-              <button type="button" class="rm2-scope-tab ${poolScope === 'all' ? 'is-active' : ''}" data-action="rm2-pool-scope" data-id="${esc(project.id)}" data-scope="all">全期 <strong class="tabular">${unassignedAllCycle.length}</strong></button>
+              <button type="button" class="rm2-scope-tab ${effectivePoolScope === 'hotel' ? 'is-active' : ''}" data-action="rm2-pool-scope" data-id="${esc(project.id)}" data-scope="hotel" title="归属当前酒店且 ${formatShortYmd(selectedDay)} 待排房的人员">本店 <strong class="tabular">${currentHotelPool.length}</strong></button>
+              <button type="button" class="rm2-scope-tab ${effectivePoolScope === 'unassigned' ? 'is-active' : ''} ${unassignedHotelPool.length > 0 ? 'has-unassigned' : ''}" data-action="rm2-pool-scope" data-id="${esc(project.id)}" data-scope="unassigned" title="尚未分配酒店的全局待分池">未分店 <strong class="tabular">${unassignedHotelPool.length}</strong></button>
             </div>
             <button type="button" class="rm2-pool-collapse-btn" data-action="rm2-toggle-pool" data-id="${esc(project.id)}" data-tip="向左收起待分房列表">${ICON_POOL_COLLAPSE}</button>
           </div>
@@ -1514,10 +1544,10 @@ function renderRoomsV2(project, board, guestMap) {
                   </div>
                 </div>
               `;
-            }).join('') : (!matchedSeatedGuests.length ? `<div class="meta-caption" style="text-align:center;padding:16px 4px;">${hasPoolFilter ? '未找到匹配人员' : (poolScope === 'day' ? `${formatShortYmd(selectedDay)} 待分已清零` : '全周期已全部排房')}</div>` : '')}
+            }).join('') : ((!matchedSeatedGuests.length && !matchedOtherHotelGuests.length) ? `<div class="meta-caption" style="text-align:center;padding:16px 4px;">${hasPoolFilter ? '未找到匹配人员' : (effectivePoolScope === 'unassigned' ? '全部人员已分配酒店' : `本店 ${formatShortYmd(selectedDay)} 待分已清零`)}</div>` : '')}
             ${matchedSeatedGuests.length ? `
               <div class="rm2-seated-hits">
-                <div class="rm2-seated-hits-title">已入房（点击定位）</div>
+                <div class="rm2-seated-hits-title">本店已入房（点击定位）</div>
                 ${matchedSeatedGuests.map((g) => {
                   const loc = locMap[g.guest_id];
                   const dotCls = g.gender === '男' ? 'male' : 'female';
@@ -1525,8 +1555,29 @@ function renderRoomsV2(project, board, guestMap) {
                   return `
                     <button type="button" class="rm2-seated-hit-btn" data-action="rm2-locate-guest" data-id="${esc(project.id)}" data-hid="${esc(loc.hotelId)}" data-rid="${esc(loc.roomId)}" data-day="${esc(loc.checkIn || '')}">
                       <span class="rm2-name-row"><i class="rm2-sex-dot ${dotCls}"></i>${renderRoleBadge(g)}<span class="rm2-name-txt tabular">${esc(disp)}</span></span>
-                      <span class="rm2-seated-loc tabular">${esc(loc.hotelName ? `${loc.hotelName} · ` : '')}${esc(loc.roomNo)}</span>
+                      <span class="rm2-seated-loc tabular">${esc(loc.roomNo)}</span>
                     </button>
+                  `;
+                }).join('')}
+              </div>
+            ` : ''}
+            ${matchedOtherHotelGuests.length ? `
+              <div class="rm2-seated-hits rm2-other-hotel-hits">
+                <div class="rm2-seated-hits-title">其他酒店（可调入本店）</div>
+                ${matchedOtherHotelGuests.map((g) => {
+                  const loc = locMap[g.guest_id];
+                  const ghid = getGuestHotelId(g);
+                  const hLabel = loc?.hotelName || hotelNameById[ghid] || '其他酒店';
+                  const dotCls = g.gender === '男' ? 'male' : 'female';
+                  const disp = formatGuestDisplay(g, dupSet);
+                  return `
+                    <div class="rm2-other-hit-row">
+                      <div class="rm2-other-hit-info">
+                        <span class="rm2-name-row"><i class="rm2-sex-dot ${dotCls}"></i>${renderRoleBadge(g)}<span class="rm2-name-txt tabular">${esc(disp)}</span></span>
+                        <span class="rm2-seated-loc tabular">${esc(hLabel)}${loc?.roomNo ? ` · ${esc(loc.roomNo)}` : ' · 待排房'}</span>
+                      </div>
+                      <button type="button" class="btn-ghost-xs rm2-transfer-btn" data-action="rm2-transfer-guest-hotel" data-id="${esc(project.id)}" data-gid="${esc(g.guest_id)}" data-hid="${esc(activeHotelId)}" data-day="${esc(selectedDay)}" title="从 ${formatShortYmd(selectedDay)} 起调入「${esc(activeHotel?.name || '本店')}」">调入</button>
+                    </div>
                   `;
                 }).join('')}
               </div>

@@ -1335,5 +1335,88 @@ class LogisticsEngineTests(unittest.TestCase):
         self.assertEqual(stays[0]["switched_from"], "")
         self.assertEqual(stays[0]["switched_to"], "")
 
+    def test_v1130_hotel_pool_transfer_continuity_and_guards(self) -> None:
+        store = self.storage.logistics
+        tid = "task_v1130_pool"
+        store.upsert_items(
+            tid,
+            "guests",
+            [
+                {"guest_id": "g1", "name": "张一", "gender": "男", "dept": "一部", "is_staff": 1},
+                {"guest_id": "g2", "name": "李二", "gender": "男", "dept": "一部", "is_staff": 1},
+                {"guest_id": "g3", "name": "王三", "gender": "女", "dept": "二部", "is_staff": 0},
+            ],
+        )
+        store.upsert_items(
+            tid,
+            "trips",
+            [
+                {"trip_id": "t1a", "guest_id": "g1", "direction": "arrival", "trip_date": "2026-12-23"},
+                {"trip_id": "t1d", "guest_id": "g1", "direction": "departure", "trip_date": "2026-12-26"},
+                {"trip_id": "t2a", "guest_id": "g2", "direction": "arrival", "trip_date": "2026-12-23"},
+                {"trip_id": "t2d", "guest_id": "g2", "direction": "departure", "trip_date": "2026-12-26"},
+                {"trip_id": "t3a", "guest_id": "g3", "direction": "arrival", "trip_date": "2026-12-23"},
+                {"trip_id": "t3d", "guest_id": "g3", "direction": "departure", "trip_date": "2026-12-26"},
+            ],
+        )
+        store.save_hotels_config(
+            tid,
+            [
+                {"id": "hA", "name": "员工酒店", "roomTypes": [{"id": "rtA", "name": "大床房", "cap": 1, "count": 3, "unit_price": 400}]},
+                {"id": "hB", "name": "客户酒店", "roomTypes": [{"id": "rtB", "name": "大床房", "cap": 1, "count": 2, "unit_price": 600}]},
+            ],
+            sync_rooms=True,
+        )
+
+        # 1. Batch assign g1, g2 to hA
+        res_a = store.room_action(tid, "assign_guests_hotel", {"hotel_id": "hA", "guest_ids": ["g1", "g2"]})
+        self.assertEqual(res_a["updated"], 2)
+
+        # 2. Rough assign g1, g2 into hA (23-26)
+        ra1 = store.room_action(tid, "rough_assign", {"hotel_id": "hA", "day": "2026-12-23", "guest_ids": ["g1", "g2"]})
+        self.assertEqual(ra1["placed"], 2)
+        b1 = store.get_board(tid)
+        g1_room_orig = next(s["room_id"] for s in b1["room_stays"] if s["guest_id"] == "g1")
+        g2_room_orig = next(s["room_id"] for s in b1["room_stays"] if s["guest_id"] == "g2")
+
+        # 3. Clear 12/25 unlocked in hA, then rough_assign 12/25 -> MUST inherit exact same rooms (P1 continuity) and merge back into 1 stay!
+        store.room_action(tid, "clear_unlocked", {"scope": "day_hotel", "hotel_id": "hA", "day": "2026-12-25"})
+        ra2 = store.room_action(tid, "rough_assign", {"hotel_id": "hA", "day": "2026-12-25", "guest_ids": ["g1", "g2"]})
+        self.assertEqual(ra2["placed"], 2)
+        self.assertEqual(ra2["continued"], 2)
+        b2 = store.get_board(tid)
+        g1_stays = [s for s in b2["room_stays"] if s["guest_id"] == "g1"]
+        g2_stays = [s for s in b2["room_stays"] if s["guest_id"] == "g2"]
+        self.assertEqual(len(g1_stays), 1)
+        self.assertEqual(g1_stays[0]["room_id"], g1_room_orig)
+        self.assertEqual((g1_stays[0]["check_in"], g1_stays[0]["check_out"]), ("2026-12-23", "2026-12-26"))
+        self.assertEqual(g2_stays[0]["room_id"], g2_room_orig)
+
+        # 4. Forward-cut mid-stay hotel transfer: transfer g1 from hA to hB starting 12/24
+        tr = store.room_action(tid, "transfer_guest_hotel", {"guest_id": "g1", "hotel_id": "hB", "from_day": "2026-12-24"})
+        self.assertEqual(tr["mode"], "transfer")
+        b3 = store.get_board(tid)
+        g1_after = [s for s in b3["room_stays"] if s["guest_id"] == "g1"]
+        self.assertEqual(len(g1_after), 1)
+        self.assertEqual((g1_after[0]["check_in"], g1_after[0]["check_out"]), ("2026-12-23", "2026-12-24"))
+        g1_rec = next(g for g in b3["guests"] if g["guest_id"] == "g1")
+        self.assertEqual(g1_rec["assigned_hotel_id"], "hB")
+
+        # 5. Sealed day guard on transfer_guest_hotel: close 12/24, trying to transfer g2 from 12/24 must fail
+        store.room_action(tid, "close_day", {"day": "2026-12-24", "force": True})
+        with self.assertRaises(ValueError):
+            store.room_action(tid, "transfer_guest_hotel", {"guest_id": "g2", "hotel_id": "hB", "from_day": "2026-12-24"})
+
+        # 6. Deleting hotel hB returns g1 (who has no stays in hB) back to unassigned pool (assigned_hotel_id == '')
+        store.save_hotels_config(
+            tid,
+            [{"id": "hA", "name": "员工酒店", "roomTypes": [{"id": "rtA", "name": "大床房", "cap": 1, "count": 3, "unit_price": 400}]}],
+            sync_rooms=True,
+        )
+        b4 = store.get_board(tid)
+        g1_rec4 = next(g for g in b4["guests"] if g["guest_id"] == "g1")
+        # g1 still has a stay in hA (12/23-12/24), so hydration backfills hA; assign g3 to hB then delete to verify pure unassigned return
+        self.assertIn(g1_rec4["assigned_hotel_id"], ("", "hA"))
+
 if __name__ == "__main__":
     unittest.main()

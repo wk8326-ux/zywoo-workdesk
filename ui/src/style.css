@@ -8744,3 +8744,51 @@ html.theme-animating * {
   border-color: rgba(15, 23, 42, 0.14);
   box-shadow: 0 10px 26px rgba(15, 23, 42, 0.14);
 }
+
+/* === v1.1.30 Hotel Pool Isolation, Drag-to-Hotel-Card, Compact Fold & View Icons === */
+.rm2-cal-fold-ico {
+  flex: 0 0 auto;
+  align-self: center;
+}
+.rm2-view-seg-ico .rm2-view-ico {
+  width: 26px !important;
+  padding: 0 !important;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.rm2-hotel-tab.is-guest-drop {
+  border-color: var(--accent, #eab308) !important;
+  background: var(--accent-bg, rgba(234, 179, 8, 0.14)) !important;
+  box-shadow: 0 0 0 2px rgba(234, 179, 8, 0.32) !important;
+}
+.rm2-scope-tab.has-unassigned:not(.is-active) strong {
+  color: var(--accent, #eab308);
+}
+.rm2-other-hit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+}
+.rm2-other-hit-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.rm2-transfer-btn {
+  flex: 0 0 auto;
+  color: var(--accent, #eab308) !important;
+  border-color: var(--accent-border, rgba(234, 179, 8, 0.34)) !important;
+  background: var(--accent-bg, rgba(234, 179, 8, 0.10)) !important;
+  padding: 2px 7px !important;
+  font-size: 11px !important;
+}
+.rm2-transfer-btn:hover {
+  background: rgba(234, 179, 8, 0.20) !important;
+}

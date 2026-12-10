@@ -1475,6 +1475,8 @@ class LogisticsStore:
         guest_cols = {r[1] for r in conn.execute("PRAGMA table_info(guests)").fetchall()}
         if "attendance_status" not in guest_cols:
             conn.execute("ALTER TABLE guests ADD COLUMN attendance_status TEXT DEFAULT 'confirmed'")
+        if "assigned_hotel_id" not in guest_cols:
+            conn.execute("ALTER TABLE guests ADD COLUMN assigned_hotel_id TEXT DEFAULT ''")
 
         room_cols = {r[1] for r in conn.execute("PRAGMA table_info(rooms)").fetchall()}
         for col_name, col_def in (
@@ -2881,6 +2883,16 @@ class LogisticsStore:
                         conn.execute("DELETE FROM room_stays WHERE room_id = ?", (rm["room_id"],))
                         conn.execute("DELETE FROM rooms WHERE room_id = ?", (rm["room_id"],))
 
+                # Clear assigned_hotel_id for guests whose assigned hotel was deleted
+                if valid_hotel_ids:
+                    placeholders = ",".join("?" for _ in valid_hotel_ids)
+                    conn.execute(
+                        f"UPDATE guests SET assigned_hotel_id = '', updated_at = ? WHERE COALESCE(assigned_hotel_id, '') != '' AND assigned_hotel_id NOT IN ({placeholders})",
+                        (now, *sorted(valid_hotel_ids)),
+                    )
+                else:
+                    conn.execute("UPDATE guests SET assigned_hotel_id = '', updated_at = ? WHERE COALESCE(assigned_hotel_id, '') != ''", (now,))
+
                 for h in normalized:
                     hid = h["id"]
                     hname = h["name"]
@@ -3122,6 +3134,34 @@ class LogisticsStore:
                 healed = True
         if healed:
             stays = [dict(r) for r in conn.execute("SELECT * FROM room_stays ORDER BY check_in, rowid").fetchall()]
+        # Backfill assigned_hotel_id for legacy guests who already have stays, and clean stale hotel ids
+        rm_to_hid = {r["room_id"]: str(r.get("hotel_id") or "") for r in rooms}
+        valid_hids = {hid for hid in rm_to_hid.values() if hid}
+        cfg_h_row = conn.execute("SELECT value FROM meta WHERE key = 'hotels_config'").fetchone()
+        if cfg_h_row and cfg_h_row["value"]:
+            try:
+                for hc in json.loads(cfg_h_row["value"]):
+                    if hc.get("id"):
+                        valid_hids.add(str(hc["id"]))
+            except Exception:
+                pass
+        latest_hid_by_guest: dict[str, str] = {}
+        for st_bf in sorted(stays, key=lambda x: (x["check_out"], x["check_in"])):
+            h_bf = rm_to_hid.get(st_bf["room_id"], "")
+            if h_bf:
+                latest_hid_by_guest[st_bf["guest_id"]] = h_bf
+        for g_bf in guests:
+            gid_bf = g_bf["guest_id"]
+            cur_hid = str(g_bf.get("assigned_hotel_id") or "").strip()
+            if cur_hid and valid_hids and cur_hid not in valid_hids:
+                conn.execute("UPDATE guests SET assigned_hotel_id = '', updated_at = ? WHERE guest_id = ?", (now, gid_bf))
+                g_bf["assigned_hotel_id"] = ""
+                cur_hid = ""
+            if not cur_hid and gid_bf in latest_hid_by_guest:
+                bf_hid = latest_hid_by_guest[gid_bf]
+                conn.execute("UPDATE guests SET assigned_hotel_id = ?, updated_at = ? WHERE guest_id = ?", (bf_hid, now, gid_bf))
+                g_bf["assigned_hotel_id"] = bf_hid
+
         for s in stays:
             try:
                 parsed = json.loads(s.get("checked_in_days_json") or "[]")
@@ -3684,7 +3724,7 @@ class LogisticsStore:
             if act in (
                 "place_guest", "remove_slot", "remove_guest_from_all", "add_placeholder",
                 "extra_bed", "reduce_bed", "toggle_lock", "toggle_checkin",
-                "delete_room", "add_room", "clear_unlocked", "rough_assign", "repack_room_type", "batch_set_lock", "batch_checkin", "batch_delete",
+                "delete_room", "add_room", "clear_unlocked", "rough_assign", "repack_room_type", "batch_set_lock", "batch_checkin", "batch_delete", "transfer_guest_hotel",
                 "place_guest_stay", "update_stay_dates", "split_stay", "remove_stay",
                 "toggle_stay_day_checkin", "resolve_stay_conflict", "close_day", "reopen_day",
             ):
@@ -4067,6 +4107,104 @@ class LogisticsStore:
                             cleared += 1
                 return {"status": "ok", "cleared": cleared, "day": day}
 
+            if act == "assign_guests_hotel":
+                hid = str(data.get("hotel_id") or "").strip()
+                gids = [str(x).strip() for x in (data.get("guest_ids") or []) if str(x).strip()]
+                if not gids:
+                    return {"status": "ok", "updated": 0}
+                for gid_a in gids:
+                    conn.execute(
+                        "UPDATE guests SET assigned_hotel_id = ?, updated_at = ? WHERE guest_id = ?",
+                        (hid, now, gid_a),
+                    )
+                return {"status": "ok", "updated": len(gids), "hotel_id": hid}
+
+            if act == "transfer_guest_hotel":
+                gid_t = str(data.get("guest_id") or "").strip()
+                target_hid = str(data.get("hotel_id") or "").strip()
+                from_day = str(data.get("from_day") or "").strip()
+                if not gid_t:
+                    raise ValueError("缺少 guest_id")
+                closed_set = {str(r["close_date"]) for r in conn.execute("SELECT close_date FROM room_day_closes").fetchall()}
+                all_rooms = [dict(r) for r in conn.execute("SELECT * FROM rooms ORDER BY rowid").fetchall()]
+                rm_by_id = {r["room_id"]: r for r in all_rooms}
+                # Resolve target hotel name for switched_to label
+                target_hname = ""
+                cfg_row = conn.execute("SELECT value FROM meta WHERE key = 'hotels_config'").fetchone()
+                if cfg_row and cfg_row["value"]:
+                    try:
+                        for hc in json.loads(cfg_row["value"]):
+                            if str(hc.get("id") or "") == target_hid:
+                                target_hname = str(hc.get("name") or "").strip()
+                                break
+                    except Exception:
+                        pass
+                if not target_hname:
+                    for rm_x in all_rooms:
+                        if str(rm_x.get("hotel_id") or "") == target_hid:
+                            target_hname = str(rm_x.get("hotel_name") or "").strip()
+                            break
+
+                g_stays = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM room_stays WHERE guest_id = ? ORDER BY check_in, rowid",
+                        (gid_t,),
+                    ).fetchall()
+                ]
+                eff_day = from_day if (from_day and _parse_iso_ymd(from_day)) else ""
+                affected_stays = []
+                for st in g_stays:
+                    st_rm = rm_by_id.get(st["room_id"]) or {}
+                    st_hid = str(st_rm.get("hotel_id") or "")
+                    if target_hid and st_hid == target_hid:
+                        continue
+                    if not eff_day or st["check_out"] > eff_day:
+                        affected_stays.append(st)
+
+                # Guard: cannot cut/delete stays on sealed days
+                if affected_stays:
+                    for st in affected_stays:
+                        cut_start = max(st["check_in"], eff_day) if eff_day else st["check_in"]
+                        for d_chk in _iter_iso_dates(cut_start, st["check_out"]):
+                            if d_chk in closed_set:
+                                raise ValueError(f"{d_chk} 已封账锁定，无法从该日起换店；请切到次日再换店或先解锁")
+
+                touched_rids: set[str] = set()
+                cut_count = 0
+                for st in affected_stays:
+                    touched_rids.add(st["room_id"])
+                    if eff_day and st["check_in"] < eff_day < st["check_out"]:
+                        try:
+                            old_ci = json.loads(st.get("checked_in_days_json") or "[]")
+                        except Exception:
+                            old_ci = []
+                        kept_ci = [d for d in old_ci if d < eff_day]
+                        conn.execute(
+                            "UPDATE room_stays SET check_out = ?, checked_in_days_json = ?, switched_to = ?, updated_at = ? WHERE stay_id = ?",
+                            (eff_day, json.dumps(kept_ci, ensure_ascii=False), target_hname or target_hid, now, st["stay_id"]),
+                        )
+                        cut_count += 1
+                    else:
+                        conn.execute("DELETE FROM room_stays WHERE stay_id = ?", (st["stay_id"],))
+                        cut_count += 1
+
+                for rid_t in touched_rids:
+                    self._sync_room_slots_from_stays(conn, rid_t, now)
+                conn.execute(
+                    "UPDATE guests SET assigned_hotel_id = ?, updated_at = ? WHERE guest_id = ?",
+                    (target_hid, now, gid_t),
+                )
+                return {
+                    "status": "ok",
+                    "guest_id": gid_t,
+                    "hotel_id": target_hid,
+                    "hotel_name": target_hname,
+                    "mode": "transfer" if cut_count > 0 else "assign",
+                    "from_day": eff_day,
+                    "cut_stays": cut_count,
+                }
+
             if act == "rough_assign":
                 hid = str(data.get("hotel_id") or "").strip()
                 day_filter = str(data.get("day") or "").strip()
@@ -4224,10 +4362,38 @@ class LogisticsStore:
                         str(g_obj.get("dept") or ""),
                         int(g_obj.get("is_staff") or 0),
                     ))
+                    if hid and not str(g_obj.get("assigned_hotel_id") or "").strip():
+                        conn.execute("UPDATE guests SET assigned_hotel_id = ?, updated_at = ? WHERE guest_id = ?", (hid, now, gid_x))
+                        g_obj["assigned_hotel_id"] = hid
                     touched_rids.add(rid_x)
                     placed += 1
 
                 remaining = list(unassigned)
+                continued = 0
+                target_rm_by_id = {rm["room_id"]: rm for rm in target_rooms}
+
+                # Step 0 (P1): Inherit exact same room from adjacent stay (check_out == ci preferred, else check_in == co)
+                for g in list(remaining):
+                    gid_c = g["guest_id"]
+                    ci_c, co_c = cand_intervals[gid_c]
+                    g_sex = "男" if g.get("gender") == "男" else "女"
+                    g_st_list = stays_by_guest.get(gid_c) or []
+                    adj_rids: list[str] = []
+                    for st_adj in g_st_list:
+                        if st_adj["room_id"] in target_rm_by_id and st_adj["check_out"] == ci_c:
+                            adj_rids.append(st_adj["room_id"])
+                    for st_adj in g_st_list:
+                        if st_adj["room_id"] in target_rm_by_id and st_adj["check_in"] == co_c and st_adj["room_id"] not in adj_rids:
+                            adj_rids.append(st_adj["room_id"])
+                    for adj_rid in adj_rids:
+                        rm_adj = target_rm_by_id[adj_rid]
+                        ok_adj, _, _, _ = _can_fit_interval(rm_adj, ci_c, co_c, g_sex)
+                        if ok_adj:
+                            _assign_guest_to_room(g, rm_adj)
+                            self._merge_adjacent_stays(conn, gid_c, now)
+                            remaining.remove(g)
+                            continued += 1
+                            break
 
                 # Step 1: Top up partially-occupied rooms (overlapping interval, same gender)
                 for rm in target_rooms:
@@ -4401,7 +4567,7 @@ class LogisticsStore:
                     self._sync_room_slots_from_stays(conn, rid_t, now)
                 return {
                     "status": "ok",
-                    "placed": placed,
+                    "placed": placed, "continued": continued,
                     "remaining": rem_cnt,
                     "gender_blocked": gender_blocked,
                     "locked_skipped": locked_skipped,

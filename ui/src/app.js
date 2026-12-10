@@ -2696,83 +2696,112 @@ document.addEventListener('click', async (ev) => {
       break;
     }
 
+    case 'rm2-assign-hotel-batch': {
+      const tid = target.getAttribute('data-id');
+      const hid = target.getAttribute('data-hid') || '';
+      if (!tid || !hid) return;
+      const visibleIds = Array.from(document.querySelectorAll('.rm2-pool-list [data-rm2-drag-guest]'))
+        .map((el) => el.getAttribute('data-rm2-drag-guest'))
+        .filter(Boolean);
+      if (visibleIds.length === 0) {
+        showToast('未分店池中暂无可归入人员', 'alert');
+        return;
+      }
+      try {
+        const res = await callAppTool('app_logistics_room_action', {
+          task_id: tid,
+          action: 'assign_guests_hotel',
+          payload: { hotel_id: hid, guest_ids: visibleIds },
+        });
+        const sc = res?.structuredContent;
+        if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
+        state.roomPoolScopeByTask[tid] = 'hotel';
+        showToast(`已将 ${visibleIds.length} 人归入当前酒店池`, 'check');
+        render();
+      } catch (err) {
+        showToast(err?.message || '归入酒店失败', 'alert');
+      }
+      break;
+    }
+
+    case 'rm2-transfer-guest-hotel': {
+      const tid = target.getAttribute('data-id');
+      const gid = target.getAttribute('data-gid') || '';
+      const hid = target.getAttribute('data-hid') || '';
+      const day = target.getAttribute('data-day') || '';
+      if (!tid || !gid || !hid) return;
+      try {
+        const res = await callAppTool('app_logistics_room_action', {
+          task_id: tid,
+          action: 'transfer_guest_hotel',
+          payload: { guest_id: gid, hotel_id: hid, from_day: day },
+        });
+        const sc = res?.structuredContent;
+        if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
+        const ar = sc?.action_result || {};
+        const hName = ar.hotel_name || '当前酒店';
+        showToast(
+          ar.mode === 'transfer' && day
+            ? `已自 ${day.slice(5)} 起转入「${hName}」（此前住宿已保留）`
+            : `已归入「${hName}」池`,
+          'check',
+        );
+        render();
+      } catch (err) {
+        showToast(err?.message || '跨店调入失败', 'alert');
+      }
+      break;
+    }
+
     case 'rm2-rough-assign': {
       const tid = target.getAttribute('data-id');
       const hid = target.getAttribute('data-hid') || '';
       const board = state.logisticsBoards?.[tid];
       if (!tid || !board) return;
-      const searchQ = (state.roomSearchByTask?.[tid] || '').trim().toLowerCase();
-      const sexFilter = state.roomSexFilterByTask?.[tid] || '';
-      const deptFilter = state.roomDeptFilterByTask?.[tid] || '';
-      const roleFilter = state.roomRoleFilterByTask?.[tid] || '';
-      const poolScope = state.roomPoolScopeByTask?.[tid] || 'day';
       const tlDays = Array.isArray(board.timeline_days) && board.timeline_days.length ? board.timeline_days : [];
       const closedSet = new Set(Array.isArray(board.closed_days) ? board.closed_days : []);
       const defaultDay = tlDays.find((d) => !closedSet.has(d)) || tlDays[0] || '';
       const selDay = state.roomSelectedDayByTask?.[tid] && tlDays.includes(state.roomSelectedDayByTask[tid])
         ? state.roomSelectedDayByTask[tid]
         : defaultDay;
-      if (poolScope === 'day' && selDay && closedSet.has(selDay)) {
+      if (selDay && closedSet.has(selDay)) {
         showToast(`${selDay.slice(5)} 已封账锁定，不可粗排`, 'alert');
         return;
       }
-      const stays = Array.isArray(board.room_stays) ? board.room_stays : [];
-      const tripWindows = board.guest_trip_windows || {};
-      const staysByGuest = {};
-      for (const st of stays) (staysByGuest[st.guest_id] ||= []).push(st);
-      const activeGuests = (board.guests || []).filter((g) => g.attendance_status !== 'cancelled');
-      const poolBase = poolScope === 'day'
-        ? activeGuests.filter((g) => {
-            const w = tripWindows[g.guest_id];
-            const needsDay = !w || !selDay || (w.check_in <= selDay && selDay < w.check_out);
-            if (!needsDay) return false;
-            const gStays = staysByGuest[g.guest_id] || [];
-            return !gStays.some((st) => st.check_in <= selDay && selDay < st.check_out);
-          })
-        : activeGuests.filter((g) => !(staysByGuest[g.guest_id] && staysByGuest[g.guest_id].length > 0));
-      const poolDepts = new Set(poolBase.map((g) => g.dept || '').filter(Boolean));
-      const effectiveDeptFilter = deptFilter && poolDepts.has(deptFilter) ? deptFilter : '';
-      if (deptFilter && !effectiveDeptFilter) state.roomDeptFilterByTask[tid] = '';
-      const guestIds = poolBase
-        .filter((g) => {
-          if (sexFilter && g.gender !== sexFilter) return false;
-          if (effectiveDeptFilter && (g.dept || '') !== effectiveDeptFilter) return false;
-          if (roleFilter === 'staff' && Number(g.is_staff || 0) !== 1) return false;
-          if (roleFilter === 'client' && Number(g.is_staff || 0) === 1) return false;
-          if (searchQ) {
-            const tail = String(g.id_card || '').trim().slice(-4);
-            const hay = `${g.name}${tail} ${g.dept || ''}`.toLowerCase();
-            if (!hay.includes(searchQ)) return false;
-          }
-          return true;
-        })
-        .map((g) => g.guest_id);
+      const guestIds = Array.from(document.querySelectorAll('.rm2-pool-list [data-rm2-drag-guest]'))
+        .map((el) => el.getAttribute('data-rm2-drag-guest'))
+        .filter(Boolean);
       if (guestIds.length === 0) {
-        showToast('当前左侧待分列表中暂无可排人员', 'alert');
+        showToast('本店当前待分池中暂无可排人员', 'alert');
         return;
       }
       try {
         const res = await callAppTool('app_logistics_room_action', {
           task_id: tid,
           action: 'rough_assign',
-          payload: { hotel_id: hid, guest_ids: guestIds, ...(poolScope === 'day' && selDay ? { day: selDay } : {}) },
+          payload: { hotel_id: hid, guest_ids: guestIds, ...(selDay ? { day: selDay } : {}) },
         });
         const sc = res?.structuredContent;
         if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
         const ar = sc?.action_result || {};
         const placedCnt = Number(ar.placed || 0);
+        const contCnt = Number(ar.continued || 0);
+        const newCnt = Math.max(0, placedCnt - contCnt);
         const remCnt = Number(ar.remaining || 0);
         const genderBlocked = Number(ar.gender_blocked || 0);
         const lockedSkipped = Number(ar.locked_skipped || 0);
+        const placedDesc = contCnt > 0
+          ? (newCnt > 0 ? `原房续住 ${contCnt} 人 · 新排 ${newCnt} 人` : `原房续住 ${contCnt} 人`)
+          : `粗排 ${placedCnt} 人`;
         if (placedCnt > 0 && remCnt === 0) {
-          showToast(`已按「男女分开 · 部门/身份优先」粗排 ${placedCnt} 人入当前酒店`, 'check');
+          showToast(`已完成：${placedDesc}`, 'check');
         } else if (placedCnt > 0 && remCnt > 0) {
           const reason = genderBlocked > 0
             ? `其中 ${genderBlocked} 人因当前仅剩异性空床未排入（严禁异性混住）`
             : (lockedSkipped > 0 ? `已跳过 ${lockedSkipped} 间锁定房` : '空床已满');
-          showToast(`已粗排 ${placedCnt} 人，剩余 ${remCnt} 人未排入（${reason}）`, 'check');
+          showToast(`${placedDesc}，剩余 ${remCnt} 人未排入（${reason}）`, 'check');
         } else if (genderBlocked > 0) {
-          showToast(`当前酒店仅剩异性空床，${genderBlocked} 人未排入（严禁异性混住，可改排其他酒店或手动调房）`, 'alert');
+          showToast(`当前酒店仅剩异性空床，${genderBlocked} 人未排入（严禁异性混住）`, 'alert');
         } else {
           showToast(lockedSkipped > 0 ? `当前酒店已无可用空床（已跳过 ${lockedSkipped} 间锁定房）` : '当前酒店已无可用空床', 'alert');
         }
@@ -4709,6 +4738,19 @@ window.addEventListener('focus', () => {
       return;
     }
     if (!rm2DragGuest) return;
+    const dropHotelTab = e.target?.closest?.('[data-rm2-drag-hotel]');
+    if (dropHotelTab) {
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+      document.querySelectorAll('.rm2-hotel-tab.is-guest-drop').forEach((el) => {
+        if (el !== dropHotelTab) el.classList.remove('is-guest-drop');
+      });
+      dropHotelTab.classList.add('is-guest-drop');
+      if (lastHoverCard) { lastHoverCard.classList.remove('is-snap-hover'); lastHoverCard = null; }
+      if (lastPoolOver) { lastPoolOver.classList.remove('is-drop-over'); lastPoolOver = null; }
+      return;
+    }
+    document.querySelectorAll('.rm2-hotel-tab.is-guest-drop').forEach((el) => el.classList.remove('is-guest-drop'));
     const targetSlot = e.target?.closest?.('[data-rm2-drop-guest]');
     const validSwap = targetSlot && targetSlot.getAttribute('data-rm2-drop-guest') !== rm2DragGuest.guestId ? targetSlot : null;
     if (lastSwapSlot && lastSwapSlot !== validSwap) {
@@ -4800,16 +4842,46 @@ window.addEventListener('focus', () => {
     }
     if (!rm2DragGuest) return;
     const { taskId, guestId } = rm2DragGuest;
+    const dropHotelTab = e.target?.closest?.('[data-rm2-drag-hotel]');
     const targetSlot = e.target?.closest?.('[data-rm2-drop-guest]');
     const card = e.target?.closest?.('[data-rm2-room-card]');
     const pool = e.target?.closest?.('[data-rm2-pool-drop]');
     rm2DragGuest = null;
     clearRm2DragVisuals();
+    document.querySelectorAll('.rm2-hotel-tab.is-guest-drop').forEach((el) => el.classList.remove('is-guest-drop'));
 
     const dropBoard = state.logisticsBoards?.[taskId];
     const dropTl = Array.isArray(dropBoard?.timeline_days) ? dropBoard.timeline_days : [];
     const dropClosed = new Set(Array.isArray(dropBoard?.closed_days) ? dropBoard.closed_days : []);
     const dropSelDay = state.roomSelectedDayByTask?.[taskId] || dropTl.find((d) => !dropClosed.has(d)) || dropTl[0] || '';
+
+    if (dropHotelTab && taskId && guestId) {
+      const tgtHid = dropHotelTab.getAttribute('data-rm2-drag-hotel');
+      if (tgtHid) {
+        e.preventDefault();
+        try {
+          const res = await callAppTool('app_logistics_room_action', {
+            task_id: taskId,
+            action: 'transfer_guest_hotel',
+            payload: { guest_id: guestId, hotel_id: tgtHid, from_day: dropSelDay },
+          });
+          const sc = res?.structuredContent;
+          if (sc?.logistics_board) state.logisticsBoards[taskId] = sc.logistics_board;
+          const ar = sc?.action_result || {};
+          const hName = ar.hotel_name || '目标酒店';
+          showToast(
+            ar.mode === 'transfer' && dropSelDay
+              ? `已自 ${dropSelDay.slice(5)} 起转入「${hName}」（此前住宿保留原房）`
+              : `已归入「${hName}」待分池`,
+            'check',
+          );
+          render();
+        } catch (err) {
+          showToast(err?.message || '换店操作失败', 'alert');
+        }
+        return;
+      }
+    }
 
     if (targetSlot && taskId && guestId) {
       const tgtGid = targetSlot.getAttribute('data-rm2-drop-guest');
