@@ -4,6 +4,9 @@ import { esc, formatElapsed, renderMarkdownLite, state } from '../state.js';
 const ICON_LOCK_CLOSED = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>`;
 const ICON_LOCK_OPEN = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.6-1.6"/></svg>`;
 const ICON_PLUS_SM = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>`;
+const ICON_FILTER = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>';
+const ICON_FILTER_X = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M13.013 3H2l8 9.46V19l4 2v-8.54l.9-1.055"/><path d="m22 3-5 5"/><path d="m17 3 5 5"/></svg>';
+const ICON_MORE = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>';
 const ICON_CHECK_SM = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
 const ICON_UNDO = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>`;
 const ICON_CALC = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="2" width="16" height="20" rx="2"/><line x1="8" y1="6" x2="16" y2="6"/><line x1="8" y1="10" x2="8.01" y2="10"/><line x1="12" y1="10" x2="12.01" y2="10"/><line x1="16" y1="10" x2="16.01" y2="10"/><line x1="8" y1="14" x2="8.01" y2="14"/><line x1="12" y1="14" x2="12.01" y2="14"/><line x1="16" y1="14" x2="16.01" y2="14"/><line x1="8" y1="18" x2="16" y2="18"/></svg>`;
@@ -454,19 +457,14 @@ function renderRoomsV2(project, board, guestMap) {
               </button>
             `;
           }).join('')}
-        </div>
-        <div class="rm2-hotel-tools">
-          <button type="button" class="lg-ico-step" data-action="rm2-open-hotel-modal" data-id="${esc(project.id)}" data-mode="add" data-tip="添加新酒店与房型配额">${ICON_PLUS_SM}</button>
-          ${activeHotel ? `
-            <button type="button" class="lg-ico-step" data-action="rm2-open-hotel-modal" data-id="${esc(project.id)}" data-mode="edit" data-hid="${esc(activeHotel.id)}" data-tip="当前酒店与房型设置 / 删除酒店">${icon('sliders')}</button>
-            <button type="button" class="lg-ico-step" data-action="rm2-open-fee-modal" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-tip="房费核算计算器（含封账实住间夜）">${ICON_CALC}</button>
-          ` : ''}
+          <button type="button" class="rm2-hotel-add-btn" data-action="rm2-open-hotel-modal" data-id="${esc(project.id)}" data-mode="add" data-tip="添加新酒店与房型配额">${ICON_PLUS_SM}</button>
         </div>
       </div>
       <div class="lg-toolbar-actions rm2-room-tools">
         ${activeHotel ? (() => {
           const allHotelLocked = hotelRooms.length > 0 && hotelRooms.every((r) => Boolean(r.locked));
-          const clearMenuOpen = Boolean(state.roomClearMenuOpen);
+          const moreOpen = Boolean(state.roomMoreMenuOpen);
+          const clearSubOpen = Boolean(state.roomClearMenuOpen);
           const confirmAll = Boolean(state.roomClearConfirmAll);
           const roughCnt = unassignedFiltered.length;
           const roughDisabled = roughCnt === 0 || (poolScope === 'day' && isSelectedDayClosed);
@@ -479,36 +477,45 @@ function renderRoomsV2(project, board, guestMap) {
             ? (isSelectedDayClosed && poolScope === 'day' ? `${formatShortYmd(selectedDay)} 已封账，不可粗排` : '当前待分列表暂无可排人员')
             : `将左侧可见的 ${roughCnt} 人按「男女分开 · 部门/身份优先 · 区间复住」粗排进「${esc(activeHotel.name)}」`;
           return `
-            <button type="button" class="lg-ico-step ${allHotelLocked ? 'is-active' : ''}" ${hotelRooms.length === 0 ? 'disabled' : ''} data-action="rm2-hotel-lock-all" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-val="${allHotelLocked ? '0' : '1'}" data-tip="${allHotelLocked ? `一键解锁「${esc(activeHotel.name)}」全部 ${hotelRooms.length} 间房` : `一键锁定「${esc(activeHotel.name)}」全部 ${hotelRooms.length} 间房（粗排与清空跳过）`}">${allHotelLocked ? ICON_LOCK_CLOSED : ICON_LOCK_OPEN}</button>
-            <button type="button" class="lg-ico-step" ${undoDepth === 0 ? 'disabled' : ''} data-action="rm2-undo" data-id="${esc(project.id)}" data-tip="${undoDepth > 0 ? `撤销上一步排房操作（可撤 ${undoDepth} 步 · Ctrl+Z）` : '暂无可撤销的排房操作'}">${ICON_UNDO}</button>
-            <div class="rm2-clear-wrap">
-              <button type="button" class="lg-ico-step ${clearMenuOpen ? 'is-active' : ''}" data-action="rm2-toggle-clear-menu" data-tip="清空未锁定房间（可选日期/酒店范围）">${ICON_CLEAR}</button>
-              ${clearMenuOpen ? `
-                <div class="rm2-clear-menu" data-stop-prop="1">
-                  <div class="rm2-clear-menu-head">清空未锁定房间（已封账日与锁定房受保护）</div>
-                  <button type="button" class="rm2-clear-opt" ${isSelectedDayClosed ? 'disabled' : ''} data-action="rm2-clear-exec" data-id="${esc(project.id)}" data-scope="day_hotel" data-hid="${esc(activeHotel.id)}" data-day="${esc(selectedDay)}">
-                    <span>1. 清空当前</span>
-                    <small>${formatShortYmd(selectedDay)} · ${esc(activeHotel.name)}</small>
-                  </button>
-                  <button type="button" class="rm2-clear-opt" ${isSelectedDayClosed ? 'disabled' : ''} data-action="rm2-clear-exec" data-id="${esc(project.id)}" data-scope="day_all" data-day="${esc(selectedDay)}">
-                    <span>2. 清空当日入住</span>
-                    <small>${formatShortYmd(selectedDay)} · 全部酒店</small>
-                  </button>
-                  <button type="button" class="rm2-clear-opt" data-action="rm2-clear-exec" data-id="${esc(project.id)}" data-scope="all_hotel" data-hid="${esc(activeHotel.id)}">
-                    <span>3. 清空当前酒店全期</span>
-                    <small>全部未封账日 · ${esc(activeHotel.name)}</small>
-                  </button>
-                  <button type="button" class="rm2-clear-opt is-danger ${confirmAll ? 'is-armed' : ''}" data-action="rm2-clear-exec" data-id="${esc(project.id)}" data-scope="all_all">
-                    <span>${confirmAll ? '确认：全部清空？' : '4. 全部清空'}</span>
-                    <small>${confirmAll ? '再次点击立即清空所有酒店未封账日' : '全部酒店 · 全部未封账日'}</small>
-                  </button>
+            <button type="button" class="lg-act-btn is-primary" ${roughDisabled ? 'disabled' : ''} data-action="rm2-rough-assign" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-tip="${roughTip}"><span>${roughLbl}</span></button>
+            <button type="button" class="lg-act-btn is-secondary" ${undoDepth === 0 ? 'disabled' : ''} data-action="rm2-undo" data-id="${esc(project.id)}" data-tip="${undoDepth > 0 ? `撤销上一步排房操作（可撤 ${undoDepth} 步 · Ctrl+Z）` : '暂无可撤销的排房操作'}">${ICON_UNDO}<span>撤回</span></button>
+            <button type="button" class="lg-act-btn is-secondary" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="rooms" data-tip="导出分房表">${icon('external')}<span>导出</span></button>
+            <div class="rm2-more-wrap">
+              <button type="button" class="lg-ico-step ${moreOpen ? 'is-active' : ''}" data-action="rm2-toggle-more-menu" data-tip="酒店配置、费用测算、锁定与清空">${ICON_MORE}</button>
+              ${moreOpen ? `
+                <div class="rm2-more-menu" data-stop-prop="1">
+                  <button type="button" class="rm2-more-item" data-action="rm2-open-hotel-modal" data-id="${esc(project.id)}" data-mode="edit" data-hid="${esc(activeHotel.id)}">${icon('sliders')}<span>酒店与房型设置</span></button>
+                  <button type="button" class="rm2-more-item" data-action="rm2-open-fee-modal" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}">${ICON_CALC}<span>房费核算计算器</span></button>
+                  <div class="rm2-more-sep"></div>
+                  <button type="button" class="rm2-more-item" ${hotelRooms.length === 0 ? 'disabled' : ''} data-action="rm2-hotel-lock-all" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-val="${allHotelLocked ? '0' : '1'}">${allHotelLocked ? ICON_LOCK_OPEN : ICON_LOCK_CLOSED}<span>${allHotelLocked ? `解锁本酒店全部 (${hotelRooms.length}间)` : `锁定本酒店全部 (${hotelRooms.length}间)`}</span></button>
+                  <button type="button" class="rm2-more-item is-danger ${clearSubOpen ? 'is-expanded' : ''}" data-action="rm2-toggle-clear-menu">${ICON_CLEAR}<span>清空未锁定房间 ${clearSubOpen ? '▾' : '▸'}</span></button>
+                  ${clearSubOpen ? `
+                    <div class="rm2-more-subclear">
+                      <button type="button" class="rm2-clear-opt" ${isSelectedDayClosed ? 'disabled' : ''} data-action="rm2-clear-exec" data-id="${esc(project.id)}" data-scope="day_hotel" data-hid="${esc(activeHotel.id)}" data-day="${esc(selectedDay)}">
+                        <span>1. 清空当前</span>
+                        <small>${formatShortYmd(selectedDay)} · ${esc(activeHotel.name)}</small>
+                      </button>
+                      <button type="button" class="rm2-clear-opt" ${isSelectedDayClosed ? 'disabled' : ''} data-action="rm2-clear-exec" data-id="${esc(project.id)}" data-scope="day_all" data-day="${esc(selectedDay)}">
+                        <span>2. 清空当日入住</span>
+                        <small>${formatShortYmd(selectedDay)} · 全部酒店</small>
+                      </button>
+                      <button type="button" class="rm2-clear-opt" data-action="rm2-clear-exec" data-id="${esc(project.id)}" data-scope="all_hotel" data-hid="${esc(activeHotel.id)}">
+                        <span>3. 清空当前酒店全期</span>
+                        <small>全部未封账日 · ${esc(activeHotel.name)}</small>
+                      </button>
+                      <button type="button" class="rm2-clear-opt is-danger ${confirmAll ? 'is-armed' : ''}" data-action="rm2-clear-exec" data-id="${esc(project.id)}" data-scope="all_all">
+                        <span>${confirmAll ? '确认：全部清空？' : '4. 全部清空'}</span>
+                        <small>${confirmAll ? '再次点击立即清空全部未封账日' : '全部酒店 · 全部未封账日'}</small>
+                      </button>
+                    </div>
+                  ` : ''}
                 </div>
               ` : ''}
             </div>
-            <button type="button" class="btn-primary btn-xs" ${roughDisabled ? 'disabled' : ''} data-action="rm2-rough-assign" data-id="${esc(project.id)}" data-hid="${esc(activeHotel.id)}" data-tip="${roughTip}">${roughLbl}</button>
           `;
-        })() : ''}
-        <button type="button" class="lg-ico-step" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="rooms" data-tip="导出分房表">${icon('external')}</button>
+        })() : `
+          <button type="button" class="lg-act-btn is-secondary" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="rooms" data-tip="导出分房表">${icon('external')}<span>导出</span></button>
+        `}
       </div>
     </div>
   `;
@@ -677,11 +684,19 @@ function renderRoomsV2(project, board, guestMap) {
           <button type="button" class="rm2-view-btn ${viewMode === 'cards' ? 'is-active' : ''}" data-action="rm2-set-view" data-id="${esc(project.id)}" data-mode="cards">按日卡片</button>
           <button type="button" class="rm2-view-btn ${viewMode === 'gantt' ? 'is-active' : ''}" data-action="rm2-set-view" data-id="${esc(project.id)}" data-mode="gantt">房态甘特</button>
         </div>
-        ${isSelectedDayClosed ? `
+        ${viewMode === 'gantt' ? `
+          ${timelineDays.length > 7 ? `
+            <div class="rm2-view-seg">
+              <button type="button" class="rm2-view-btn ${ganttZoom === 'all' ? 'is-active' : ''}" data-action="rm2-gantt-zoom" data-id="${esc(project.id)}" data-zoom="all">智能 (${timelineDays.length}天)</button>
+              <button type="button" class="rm2-view-btn ${ganttZoom === 'week' ? 'is-active' : ''}" data-action="rm2-gantt-zoom" data-id="${esc(project.id)}" data-zoom="week">聚焦7天</button>
+            </div>
+          ` : ''}
+          <button type="button" class="lg-ico-step ${isGanttFs ? 'is-active' : ''}" data-action="rm2-toggle-gantt-fs" data-tip="${isGanttFs ? '退出沉浸全屏 (Esc)' : '甘特图沉浸全屏'}">${isGanttFs ? ICON_EXIT_FS : ICON_EXPAND_FS}</button>
+        ` : (isSelectedDayClosed ? `
           <button type="button" class="rm2-close-day-btn is-closed" data-action="rm2-reopen-day" data-id="${esc(project.id)}" data-day="${esc(selectedDay)}" data-tip="解除 ${formatShortYmd(selectedDay)} 封账锁定以便修改">${ICON_LOCK_CLOSED} 解锁重审</button>
         ` : `
           <button type="button" class="rm2-close-day-btn" data-action="rm2-close-day" data-id="${esc(project.id)}" data-day="${esc(selectedDay)}" data-tip="核对今日入住并封账锁定 ${formatShortYmd(selectedDay)}">${ICON_CHECK_SM} 本日封账</button>
-        `}
+        `)}
       </div>
     </div>
   ` : '';
@@ -1149,18 +1164,6 @@ function renderRoomsV2(project, board, guestMap) {
     });
 
     boardBodyHtml = `
-      <div class="rm2-gantt-bar">
-        <span class="meta-caption">只读总览：直观查看各房间入住与退房跨度，悬停入住条查看起止日期（排房与调整请切回「每日卡片」）</span>
-        <div style="display:flex;align-items:center;gap:6px;">
-          ${timelineDays.length > 7 ? `
-            <div class="rm2-view-seg">
-              <button type="button" class="rm2-view-btn ${ganttZoom === 'all' ? 'is-active' : ''}" data-action="rm2-gantt-zoom" data-id="${esc(project.id)}" data-zoom="all">智能视图 (${timelineDays.length}天)</button>
-              <button type="button" class="rm2-view-btn ${ganttZoom === 'week' ? 'is-active' : ''}" data-action="rm2-gantt-zoom" data-id="${esc(project.id)}" data-zoom="week">聚焦7天</button>
-            </div>
-          ` : ''}
-          <button type="button" class="btn-ghost-xs rm2-fs-btn ${isGanttFs ? 'is-active' : ''}" data-action="rm2-toggle-gantt-fs" data-tip="${isGanttFs ? '退出沉浸全屏 (Esc)' : '甘特图沉浸全屏'}">${isGanttFs ? `${ICON_EXIT_FS} 退出全屏` : `${ICON_EXPAND_FS} 沉浸全屏`}</button>
-        </div>
-      </div>
       <div class="rm2-gantt-wrap">
         <div class="rm2-gantt-head" style="grid-template-columns:136px repeat(${colCount}, minmax(56px, 1fr));">
           <div class="rm2-gantt-corner">房间 / 房型</div>
@@ -1278,14 +1281,14 @@ function renderRoomsV2(project, board, guestMap) {
   } else {
     // View A: Daily Cards with Focus Filter Bar & Front-Desk Check-In
     const focusBarHtml = `
-      <div class="rm2-focus-bar">
-        <div class="rm2-focus-pills">
-          <button type="button" class="lg-pill ${focusFilter === '' ? 'is-active' : ''}" data-action="rm2-focus-filter" data-id="${esc(project.id)}" data-focus="">全部 (${hotelRooms.length})</button>
-          <button type="button" class="lg-pill ${focusFilter === 'conflict' ? 'is-active' : ''} ${focusCntConflict > 0 ? 'is-warn' : ''}" data-action="rm2-focus-filter" data-id="${esc(project.id)}" data-focus="conflict">冲突 (${focusCntConflict})</button>
-          <button type="button" class="lg-pill ${focusFilter === 'unconfirmed' ? 'is-active' : ''}" data-action="rm2-focus-filter" data-id="${esc(project.id)}" data-focus="unconfirmed">未入住 (${focusCntUnconfirmed})</button>
-          <button type="button" class="lg-pill ${focusFilter === 'arriving' ? 'is-active' : ''}" data-action="rm2-focus-filter" data-id="${esc(project.id)}" data-focus="arriving">今日到 (${focusCntArriving})</button>
-          <button type="button" class="lg-pill ${focusFilter === 'departing' ? 'is-active' : ''}" data-action="rm2-focus-filter" data-id="${esc(project.id)}" data-focus="departing">明日退 (${focusCntDeparting})</button>
-          <button type="button" class="lg-pill ${focusFilter === 'empty' ? 'is-active' : ''}" data-action="rm2-focus-filter" data-id="${esc(project.id)}" data-focus="empty">有空床 (${focusCntEmpty})</button>
+      <div class="rm2-focus-bar rm2-focus-ul">
+        <div class="rm2-ul-tabs">
+          <button type="button" class="rm2-ul-tab ${focusFilter === '' ? 'is-active' : ''}" data-action="rm2-focus-filter" data-id="${esc(project.id)}" data-focus="">全部 <span class="num tabular">${hotelRooms.length}</span></button>
+          <button type="button" class="rm2-ul-tab ${focusFilter === 'conflict' ? 'is-active' : ''} ${focusCntConflict > 0 ? 'is-warn' : ''}" data-action="rm2-focus-filter" data-id="${esc(project.id)}" data-focus="conflict">冲突 <span class="num tabular">${focusCntConflict}</span></button>
+          <button type="button" class="rm2-ul-tab ${focusFilter === 'unconfirmed' ? 'is-active' : ''}" data-action="rm2-focus-filter" data-id="${esc(project.id)}" data-focus="unconfirmed">未入住 <span class="num tabular">${focusCntUnconfirmed}</span></button>
+          <button type="button" class="rm2-ul-tab ${focusFilter === 'arriving' ? 'is-active' : ''}" data-action="rm2-focus-filter" data-id="${esc(project.id)}" data-focus="arriving">今日到 <span class="num tabular">${focusCntArriving}</span></button>
+          <button type="button" class="rm2-ul-tab ${focusFilter === 'departing' ? 'is-active' : ''}" data-action="rm2-focus-filter" data-id="${esc(project.id)}" data-focus="departing">明日退 <span class="num tabular">${focusCntDeparting}</span></button>
+          <button type="button" class="rm2-ul-tab ${focusFilter === 'empty' ? 'is-active' : ''}" data-action="rm2-focus-filter" data-id="${esc(project.id)}" data-focus="empty">有空床 <span class="num tabular">${focusCntEmpty}</span></button>
         </div>
         ${isSelectedDayClosed ? `<span class="rm2-sealed-note">${ICON_LOCK_CLOSED} ${formatShortYmd(selectedDay)} 已封账只读</span>` : ''}
       </div>
@@ -1434,18 +1437,62 @@ function renderRoomsV2(project, board, guestMap) {
             </div>
             <button type="button" class="rm2-pool-collapse-btn" data-action="rm2-toggle-pool" data-id="${esc(project.id)}" data-tip="向左收起待分房列表">${ICON_POOL_COLLAPSE}</button>
           </div>
-          <input type="text" class="rm2-input" data-rm2-search-id="${esc(project.id)}" value="${esc(state.roomSearchByTask?.[project.id] || '')}" placeholder="搜姓名 / 部门 / 尾号（已入房自动定位）…" />
-          <select class="lg-select rm2-dept-select" data-rm2-dept-id="${esc(project.id)}">
-            <option value="">全部部门 (${poolBase.length})</option>
-            ${poolDepts.map((d) => `<option value="${esc(d)}" ${effectiveDeptFilter === d ? 'selected' : ''}>${esc(d)}</option>`).join('')}
-          </select>
-          <div class="rm2-filter-single">
-            <button type="button" class="lg-pill ${!sexFilter && !roleFilter ? 'is-active' : ''}" data-action="rm2-filter-reset" data-id="${esc(project.id)}">全部</button>
-            <button type="button" class="lg-pill ${sexFilter === '男' ? 'is-active' : ''}" data-action="rm2-sex-filter" data-id="${esc(project.id)}" data-sex="男">男</button>
-            <button type="button" class="lg-pill ${sexFilter === '女' ? 'is-active' : ''}" data-action="rm2-sex-filter" data-id="${esc(project.id)}" data-sex="女">女</button>
-            <button type="button" class="lg-pill ${roleFilter === 'client' ? 'is-active' : ''}" data-action="rm2-role-filter" data-id="${esc(project.id)}" data-role="client">客</button>
-            <button type="button" class="lg-pill ${roleFilter === 'staff' ? 'is-active' : ''}" data-action="rm2-role-filter" data-id="${esc(project.id)}" data-role="staff">工</button>
-          </div>
+          ${(() => {
+            const activePoolFilters = [];
+            if (effectiveDeptFilter) activePoolFilters.push({ kind: 'dept', label: effectiveDeptFilter });
+            if (sexFilter) activePoolFilters.push({ kind: 'sex', label: sexFilter });
+            if (roleFilter) activePoolFilters.push({ kind: 'role', label: roleFilter === 'staff' ? '员工' : '客户' });
+            const popOpen = Boolean(state.roomPoolFilterOpen);
+            return `
+              <div class="rm2-pool-filter-wrap">
+                <div class="rm2-pool-search-box">
+                  <input type="text" class="rm2-input rm2-pool-search-inp" data-rm2-search-id="${esc(project.id)}" value="${esc(state.roomSearchByTask?.[project.id] || '')}" placeholder="搜姓名 / 尾号…" title="支持搜姓名、部门或身份证尾号（已入房自动定位）" />
+                  <button type="button" class="rm2-pool-funnel-btn ${activePoolFilters.length ? 'has-filter' : ''} ${popOpen ? 'is-open' : ''}" data-action="rm2-toggle-pool-filter" data-tip="筛选部门 / 性别 / 身份">
+                    ${ICON_FILTER}
+                    ${activePoolFilters.length ? `<span class="rm2-funnel-cnt tabular">${activePoolFilters.length}</span>` : ''}
+                  </button>
+                </div>
+                ${activePoolFilters.length ? `
+                  <div class="rm2-pool-chips">
+                    ${activePoolFilters.map((f) => `
+                      <span class="rm2-filter-chip">${esc(f.label)}<button type="button" data-action="${f.kind === 'dept' ? 'rm2-clear-dept-filter' : f.kind === 'sex' ? 'rm2-sex-filter' : 'rm2-role-filter'}" data-id="${esc(project.id)}" ${f.kind === 'sex' ? `data-sex="${esc(sexFilter)}"` : f.kind === 'role' ? `data-role="${esc(roleFilter)}"` : ''} title="移除此筛选">×</button></span>
+                    `).join('')}
+                  </div>
+                ` : ''}
+                ${popOpen ? `
+                  <div class="rm2-pool-popover" data-stop-prop="1">
+                    <div class="rm2-pop-row">
+                      <span class="rm2-pop-label">部门</span>
+                      <select class="lg-select rm2-dept-select" data-rm2-dept-id="${esc(project.id)}">
+                        <option value="">全部部门 (${poolBase.length})</option>
+                        ${poolDepts.map((d) => `<option value="${esc(d)}" ${effectiveDeptFilter === d ? 'selected' : ''}>${esc(d)}</option>`).join('')}
+                      </select>
+                    </div>
+                    <div class="rm2-pop-row">
+                      <span class="rm2-pop-label">性别</span>
+                      <div class="rm2-pop-seg">
+                        <button type="button" class="${!sexFilter ? 'is-active' : ''}" data-action="rm2-sex-filter" data-id="${esc(project.id)}" data-sex="">不限</button>
+                        <button type="button" class="${sexFilter === '男' ? 'is-active' : ''}" data-action="rm2-sex-filter" data-id="${esc(project.id)}" data-sex="男">男</button>
+                        <button type="button" class="${sexFilter === '女' ? 'is-active' : ''}" data-action="rm2-sex-filter" data-id="${esc(project.id)}" data-sex="女">女</button>
+                      </div>
+                    </div>
+                    <div class="rm2-pop-row">
+                      <span class="rm2-pop-label">身份</span>
+                      <div class="rm2-pop-seg">
+                        <button type="button" class="${!roleFilter ? 'is-active' : ''}" data-action="rm2-role-filter" data-id="${esc(project.id)}" data-role="">不限</button>
+                        <button type="button" class="${roleFilter === 'client' ? 'is-active' : ''}" data-action="rm2-role-filter" data-id="${esc(project.id)}" data-role="client">客户</button>
+                        <button type="button" class="${roleFilter === 'staff' ? 'is-active' : ''}" data-action="rm2-role-filter" data-id="${esc(project.id)}" data-role="staff">员工</button>
+                      </div>
+                    </div>
+                    <div class="rm2-pop-foot">
+                      <button type="button" class="btn-ghost-xs" data-action="rm2-filter-reset" data-id="${esc(project.id)}">重置</button>
+                      <button type="button" class="btn-primary btn-xs" data-action="rm2-toggle-pool-filter">完成</button>
+                    </div>
+                  </div>
+                ` : ''}
+              </div>
+            `;
+          })()}
           <div class="rm2-pool-list" data-rm2-pool-drop="${esc(project.id)}">
             ${unassignedFiltered.length ? unassignedFiltered.map((g) => {
               const sexCls = g.gender === '男' ? 'sex-male' : 'sex-female';
@@ -1822,9 +1869,9 @@ export function renderLogisticsSubView(project, activeTab) {
             ${rows.some((x) => x.isPendingTicket) ? `<button type="button" class="lg-pill ${filterKey === 'pending_ticket' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="pending_ticket">待出票 ${rows.filter((x) => x.isPendingTicket).length}</button>` : ''}
             ${rows.some((x) => x.hasConflict) ? `<button type="button" class="lg-pill ${filterKey === 'conflict' ? 'is-active' : ''}" data-action="set-logistics-filter" data-id="${esc(project.id)}" data-filter="conflict">有异常 ${rows.filter((x) => x.hasConflict).length}</button>` : ''}
           </div>
-          ${hasColFilter ? `<button type="button" class="btn-ghost-xs" data-action="reset-trips-filters" data-id="${esc(project.id)}">清空列筛选</button>` : ''}
         </div>
         <div class="lg-filter-right">
+          ${hasColFilter ? `<button type="button" class="lg-ico-step is-accent" data-action="reset-trips-filters" data-id="${esc(project.id)}" data-tip="清空列筛选">${ICON_FILTER_X}</button>` : ''}
           <input type="text" class="lg-search-input" data-lg-search-id="${esc(project.id)}" value="${esc(state.logisticsSearch?.[project.id] || '')}" placeholder="搜姓名 / 航班号 / 备注…" />
         </div>
       </div>

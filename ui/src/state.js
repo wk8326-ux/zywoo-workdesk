@@ -120,6 +120,8 @@ export const state = {
   roomDayCloseModal: null,
   roomClearMenuOpen: false,
   roomClearConfirmAll: false,
+  roomMoreMenuOpen: false,
+  roomPoolFilterOpen: false,
   deptDrafts: {},
   editingDeptNodeId: '',
 

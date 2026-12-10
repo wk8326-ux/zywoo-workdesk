@@ -1981,11 +1981,29 @@ document.addEventListener('click', async (ev) => {
       break;
     }
 
+    case 'rm2-toggle-pool-filter': {
+      state.roomPoolFilterOpen = !state.roomPoolFilterOpen;
+      if (state.roomPoolFilterOpen) {
+        state.roomMoreMenuOpen = false;
+        state.roomClearMenuOpen = false;
+      }
+      render();
+      break;
+    }
+
+    case 'rm2-clear-dept-filter': {
+      const tid = target.getAttribute('data-id');
+      if (!tid) return;
+      state.roomDeptFilterByTask[tid] = '';
+      render();
+      break;
+    }
+
     case 'rm2-sex-filter': {
       const tid = target.getAttribute('data-id');
       const sex = target.getAttribute('data-sex') || '';
       if (!tid) return;
-      state.roomSexFilterByTask[tid] = state.roomSexFilterByTask[tid] === sex ? '' : sex;
+      state.roomSexFilterByTask[tid] = !sex ? '' : (state.roomSexFilterByTask[tid] === sex ? '' : sex);
       render();
       break;
     }
@@ -1994,7 +2012,7 @@ document.addEventListener('click', async (ev) => {
       const tid = target.getAttribute('data-id');
       const role = target.getAttribute('data-role') || '';
       if (!tid) return;
-      state.roomRoleFilterByTask[tid] = state.roomRoleFilterByTask[tid] === role ? '' : role;
+      state.roomRoleFilterByTask[tid] = !role ? '' : (state.roomRoleFilterByTask[tid] === role ? '' : role);
       render();
       break;
     }
@@ -2364,6 +2382,18 @@ document.addEventListener('click', async (ev) => {
       break;
     }
 
+    case 'rm2-toggle-more-menu': {
+      state.roomMoreMenuOpen = !state.roomMoreMenuOpen;
+      if (!state.roomMoreMenuOpen) {
+        state.roomClearMenuOpen = false;
+        state.roomClearConfirmAll = false;
+      } else {
+        state.roomPoolFilterOpen = false;
+      }
+      render();
+      break;
+    }
+
     case 'rm2-toggle-clear-menu': {
       state.roomClearMenuOpen = !state.roomClearMenuOpen;
       if (!state.roomClearMenuOpen) state.roomClearConfirmAll = false;
@@ -2382,6 +2412,7 @@ document.addEventListener('click', async (ev) => {
         render();
         return;
       }
+      state.roomMoreMenuOpen = false;
       state.roomClearMenuOpen = false;
       state.roomClearConfirmAll = false;
       const payload = {};
@@ -2413,6 +2444,7 @@ document.addEventListener('click', async (ev) => {
     }
 
     case 'rm2-hotel-lock-all': {
+      state.roomMoreMenuOpen = false;
       const tid = target.getAttribute('data-id');
       const hid = target.getAttribute('data-hid') || '';
       const lockNext = target.getAttribute('data-val') === '1';
@@ -2752,6 +2784,7 @@ document.addEventListener('click', async (ev) => {
     }
 
     case 'rm2-open-hotel-modal': {
+      state.roomMoreMenuOpen = false;
       const tid = target.getAttribute('data-id');
       const mode = target.getAttribute('data-mode') || 'add';
       const hid = target.getAttribute('data-hid') || '';
@@ -2908,6 +2941,7 @@ document.addEventListener('click', async (ev) => {
     }
 
     case 'rm2-open-fee-modal': {
+      state.roomMoreMenuOpen = false;
       const tid = target.getAttribute('data-id');
       const hid = target.getAttribute('data-hid');
       const board = state.logisticsBoards?.[tid];
@@ -4336,9 +4370,14 @@ window.addEventListener('focus', () => {
   document.addEventListener('click', (e) => {
     const t = e.target;
     if (!t || !t.closest) return;
-    if (state.roomClearMenuOpen && !t.closest('.rm2-clear-wrap')) {
+    if ((state.roomMoreMenuOpen || state.roomClearMenuOpen) && !t.closest('.rm2-more-wrap') && !t.closest('.rm2-clear-wrap')) {
+      state.roomMoreMenuOpen = false;
       state.roomClearMenuOpen = false;
       state.roomClearConfirmAll = false;
+      render();
+    }
+    if (state.roomPoolFilterOpen && !t.closest('.rm2-pool-filter-wrap')) {
+      state.roomPoolFilterOpen = false;
       render();
     }
     if (t.hasAttribute && t.hasAttribute('data-rm2-backdrop-close')) {
