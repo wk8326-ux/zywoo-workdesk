@@ -1308,5 +1308,32 @@ class LogisticsEngineTests(unittest.TestCase):
         self.assertTrue(bool(rb["room_no"]))
 
 
+    def test_v1128_auto_heal_legacy_same_room_switch_stays(self) -> None:
+        store = self.storage.logistics
+        tid = "task_v1128_heal"
+        store.upsert_items(tid, "guests", [{"guest_id": "g_heal", "name": "杨兰芳", "gender": "女", "dept": "运营", "is_staff": 0}])
+        with store._connect(tid) as conn:
+            conn.execute(
+                "INSERT INTO rooms(room_id, hotel_id, hotel_name, room_type_id, room_type, room_no, capacity, extra_cap, slots_json, updated_at) "
+                "VALUES ('rm_203', 'h1', '主会场酒店', 'rt1', '大床房', '203', 1, 0, '[]', '2026-12-01T00:00:00')"
+            )
+            conn.execute(
+                "INSERT INTO room_stays(stay_id, guest_id, room_id, check_in, check_out, checked_in_days_json, status, switched_from, switched_to, note, updated_at) "
+                "VALUES ('st_a', 'g_heal', 'rm_203', '2026-12-24', '2026-12-26', '[]', 'planned', '', '主会场 203', '', '2026-12-01T00:00:00')"
+            )
+            conn.execute(
+                "INSERT INTO room_stays(stay_id, guest_id, room_id, check_in, check_out, checked_in_days_json, status, switched_from, switched_to, note, updated_at) "
+                "VALUES ('st_b', 'g_heal', 'rm_203', '2026-12-26', '2026-12-27', '[]', 'planned', '主会场 203', '', '', '2026-12-01T00:00:00')"
+            )
+            conn.commit()
+
+        board = store.get_board(tid)
+        stays = [s for s in board["room_stays"] if s["guest_id"] == "g_heal"]
+        self.assertEqual(len(stays), 1)
+        self.assertEqual(stays[0]["check_in"], "2026-12-24")
+        self.assertEqual(stays[0]["check_out"], "2026-12-27")
+        self.assertEqual(stays[0]["switched_from"], "")
+        self.assertEqual(stays[0]["switched_to"], "")
+
 if __name__ == "__main__":
     unittest.main()

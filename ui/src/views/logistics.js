@@ -767,7 +767,7 @@ function renderRoomsV2(project, board, guestMap) {
     `;
   }
 
-  const contextBarHtml = selectedIds.length > 1 ? `
+  const contextBarHtml = viewMode === 'gantt' ? '' : selectedIds.length > 1 ? `
     <div class="rm2-context-bar is-selected">
       <div class="rm2-stats tabular">
         <span>已多选 <strong>${selectedIds.length}</strong> 间</span>
@@ -1150,7 +1150,7 @@ function renderRoomsV2(project, board, guestMap) {
 
     boardBodyHtml = `
       <div class="rm2-gantt-bar">
-        <span class="meta-caption">拖左侧待分房人员到任意房间行即可排入；点击入住条可调整日期或中途拆段换酒店</span>
+        <span class="meta-caption">只读总览：直观查看各房间入住与退房跨度，悬停入住条查看起止日期（排房与调整请切回「每日卡片」）</span>
         <div style="display:flex;align-items:center;gap:6px;">
           ${timelineDays.length > 7 ? `
             <div class="rm2-view-seg">
@@ -1223,7 +1223,7 @@ function renderRoomsV2(project, board, guestMap) {
           const laneCnt = Math.max(maxCap, laneEnds.length);
           const rowH = Math.max(48, laneCnt * 25 + 10);
           return `
-            <div class="rm2-gantt-row" style="grid-template-columns:136px 1fr;min-height:${rowH}px;" data-rm2-room-card="${esc(rm.room_id)}" data-task-id="${esc(project.id)}">
+            <div class="rm2-gantt-row is-readonly" style="grid-template-columns:136px 1fr;min-height:${rowH}px;">
               <div class="rm2-gantt-rlabel">
                 <span class="tabular" style="font-weight:600;font-size:12px;">${esc(rm.room_no || rm.room_id)}</span>
                 <span class="meta-caption">${esc(rm.room_type)} · ${maxCap}床</span>
@@ -1245,19 +1245,28 @@ function renderRoomsV2(project, board, guestMap) {
                     const isStaff = Number(g.is_staff || 0) === 1;
                     const isOver = lane >= maxCap;
                     const cls = isOver ? 'is-conflict' : isStaff ? 'is-staff' : (g.gender === '男' ? 'sex-male' : 'sex-female');
-                    const sw = st.switched_from ? '←换店 ' : st.switched_to ? '换店→ ' : '';
+                    const gAllStays = stays.filter((s2) => s2.guest_id === st.guest_id && s2.room_id !== st.room_id);
+                    const nextOther = gAllStays.find((s2) => s2.check_in === st.check_out);
+                    const prevOther = gAllStays.find((s2) => s2.check_out === st.check_in);
+                    const otherRmTo = nextOther ? rooms.find((r2) => r2.room_id === nextOther.room_id) : null;
+                    const otherRmFrom = prevOther ? rooms.find((r2) => r2.room_id === prevOther.room_id) : null;
+                    const isDiffHotel = (oRm) => oRm && (oRm.hotel_id ? oRm.hotel_id !== activeHotel.id : oRm.hotel_name !== activeHotel.name);
+                    let sw = '';
+                    if (otherRmFrom) sw = isDiffHotel(otherRmFrom) ? '←换店' : '←换房';
+                    else if (otherRmTo) sw = isDiffHotel(otherRmTo) ? '换店→' : '换房→';
+                    const nightsCnt = Math.max(1, Math.round((new Date(`${st.check_out}T00:00:00`) - new Date(`${st.check_in}T00:00:00`)) / 86400000));
                     return `
-                      <button type="button" class="rm2-gbar ${cls} ${matchedSeatedGuestIds.has(st.guest_id) ? 'is-search-hit' : ''}" style="left:calc(${leftPct}% + 2px);width:calc(${widthPct}% - 4px);top:${lane * 25 + 3}px;" data-action="rm2-open-stay-modal" data-id="${esc(project.id)}" data-sid="${esc(st.stay_id)}" title="${esc(g.name)} (${formatShortYmd(st.check_in)}–${formatShortYmd(st.check_out)}) 点击改日期或拆段换房">
+                      <div class="rm2-gbar is-readonly ${cls} ${matchedSeatedGuestIds.has(st.guest_id) ? 'is-search-hit' : ''}" style="left:calc(${leftPct}% + 2px);width:calc(${widthPct}% - 4px);top:${lane * 25 + 3}px;" title="${esc(g.name)} · ${formatShortYmd(st.check_in)} 入住 – ${formatShortYmd(st.check_out)} 退房（${nightsCnt}晚）${sw ? ` · ${sw}` : ''}">
                         <span class="rm2-gbar-name"><i class="rm2-sex-dot ${g.gender === '男' ? 'male' : 'female'}"></i>${renderRoleBadge(g)}${esc(formatGuestDisplay(g, dupSet))}</span>
                         ${sw ? `<span class="rm2-gbar-sub">${sw}</span>` : ''}
-                      </button>
+                      </div>
                     `;
                   }).join('')}
                   ${rmConflicts.map((c) => {
                     const cCol = dayToColIdx[c.day];
                     if (cCol === undefined) return '';
                     const leftPct = (cCol / colCount) * 100;
-                    return `<button type="button" class="rm2-gantt-cf-pill" style="left:calc(${leftPct}% + 4px);" data-action="rm2-open-conflict" data-id="${esc(project.id)}" data-cid="${esc(c.conflict_id)}">冲突·解决</button>`;
+                    return `<span class="rm2-gantt-cf-pill is-readonly" style="left:calc(${leftPct}% + 4px);" title="该日存在排房冲突，请切回「每日卡片」处理">冲突</span>`;
                   }).join('')}
                 </div>
               </div>

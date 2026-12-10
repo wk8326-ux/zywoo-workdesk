@@ -8145,6 +8145,7 @@ html.theme-animating * {
 }
 .rm2-main > .rm2-context-bar.is-selected {
   position: absolute;
+  top: auto;
   left: 50%;
   bottom: 12px;
   transform: translateX(-50%);
@@ -8376,4 +8377,16 @@ html.theme-animating * {
 }
 .rm2-gantt-cell.rm2-gantt-cap-cell.is-sparse {
   background: rgba(245, 158, 11, 0.03);
+}
+
+/* === v1.1.28 Read-only Gantt Styling === */
+.rm2-gbar.is-readonly {
+  cursor: default;
+}
+.rm2-gbar.is-readonly:hover {
+  filter: none;
+}
+.rm2-gantt-cf-pill.is-readonly {
+  cursor: default;
+  pointer-events: none;
 }

@@ -3091,6 +3091,37 @@ class LogisticsStore:
                 inserted = True
         if inserted:
             stays = [dict(r) for r in conn.execute("SELECT * FROM room_stays ORDER BY check_in, rowid").fetchall()]
+        # Auto-heal legacy consecutive same-room stays & dangling switched_from/switched_to labels
+        by_guest_check: dict[str, list[dict[str, Any]]] = {}
+        for s in stays:
+            by_guest_check.setdefault(s["guest_id"], []).append(s)
+        healed = False
+        for gid_c, g_stays in by_guest_check.items():
+            needs_heal = False
+            if len(g_stays) == 1:
+                if (g_stays[0].get("switched_from") or "") or (g_stays[0].get("switched_to") or ""):
+                    needs_heal = True
+            else:
+                g_sorted = sorted(g_stays, key=lambda x: (x["check_in"], x["check_out"]))
+                for i_c in range(len(g_sorted) - 1):
+                    a_s, b_s = g_sorted[i_c], g_sorted[i_c + 1]
+                    if a_s["room_id"] == b_s["room_id"] and a_s["check_out"] >= b_s["check_in"]:
+                        needs_heal = True
+                        break
+                if not needs_heal:
+                    for i_c, st_c in enumerate(g_sorted):
+                        prev_c = g_sorted[i_c - 1] if i_c > 0 else None
+                        next_c = g_sorted[i_c + 1] if i_c + 1 < len(g_sorted) else None
+                        if (st_c.get("switched_from") or "") and not (prev_c and prev_c["room_id"] != st_c["room_id"] and prev_c["check_out"] == st_c["check_in"]):
+                            needs_heal = True
+                            break
+                        if (st_c.get("switched_to") or "") and not (next_c and next_c["room_id"] != st_c["room_id"] and st_c["check_out"] == next_c["check_in"]):
+                            needs_heal = True
+                            break
+            if needs_heal and cls._merge_adjacent_stays(conn, gid_c, now) > 0:
+                healed = True
+        if healed:
+            stays = [dict(r) for r in conn.execute("SELECT * FROM room_stays ORDER BY check_in, rowid").fetchall()]
         for s in stays:
             try:
                 parsed = json.loads(s.get("checked_in_days_json") or "[]")
@@ -3204,7 +3235,16 @@ class LogisticsStore:
                 (guest_id,),
             ).fetchall()
         ]
-        if len(rows) < 2:
+        if not rows:
+            return 0
+        if len(rows) == 1:
+            only = rows[0]
+            if (only.get("switched_from") or "") or (only.get("switched_to") or ""):
+                conn.execute(
+                    "UPDATE room_stays SET switched_from = '', switched_to = '', updated_at = ? WHERE stay_id = ?",
+                    (now, only["stay_id"]),
+                )
+                return 1
             return 0
         merged_count = 0
         touched_rids: set[str] = set()
@@ -3237,6 +3277,24 @@ class LogisticsStore:
                 merged_count += 1
             else:
                 kept.append(cur)
+        # Reconcile switched_from / switched_to so same-room or dangling labels are cleared
+        for idx_k, st_k in enumerate(kept):
+            prev_k = kept[idx_k - 1] if idx_k > 0 else None
+            next_k = kept[idx_k + 1] if idx_k + 1 < len(kept) else None
+            has_real_from = bool(prev_k and prev_k["room_id"] != st_k["room_id"] and prev_k["check_out"] == st_k["check_in"])
+            has_real_to = bool(next_k and next_k["room_id"] != st_k["room_id"] and st_k["check_out"] == next_k["check_in"])
+            cur_from = st_k.get("switched_from") or ""
+            cur_to = st_k.get("switched_to") or ""
+            new_from = cur_from if has_real_from else ""
+            new_to = cur_to if has_real_to else ""
+            if new_from != cur_from or new_to != cur_to:
+                conn.execute(
+                    "UPDATE room_stays SET switched_from = ?, switched_to = ?, updated_at = ? WHERE stay_id = ?",
+                    (new_from, new_to, now, st_k["stay_id"]),
+                )
+                st_k["switched_from"] = new_from
+                st_k["switched_to"] = new_to
+                merged_count += 1
         for rid_t in touched_rids:
             cls._sync_room_slots_from_stays(conn, rid_t, now)
         return merged_count
