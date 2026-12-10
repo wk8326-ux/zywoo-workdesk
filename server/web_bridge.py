@@ -261,6 +261,16 @@ def authorize_lan_tool_call(
                     pass
         return None
 
+    if name == "app_archive_logistics_guests":
+        err = _check_project_access(account, task_id)
+        if err:
+            return err
+        if _perm_level(account, "trips") != "edit":
+            return "权限不足：航班与名单管理当前为只读状态"
+        if account.get("allowed_hotels"):
+            return "权限不足：仅全局管理员可归档清理总表外人员"
+        return None
+
     if name == "app_save_hotels_config":
         err = _check_project_access(account, task_id)
         if err:
@@ -329,6 +339,8 @@ def _filter_logistics_board_for_account(board: dict[str, Any], account: dict[str
     out["all_hotel_names"] = hotel_name_map
     out["other_hotel_locked_guests"] = other_locked
     out["restricted_hotel_ids"] = allowed_hotels
+    if isinstance(board.get("master_reconcile"), dict):
+        out["master_reconcile"] = {**board["master_reconcile"], "orphan_guests": [], "has_mismatch": False}
 
     for cf_key in ("hotel_cap_conflicts", "hotel_capacity_conflicts"):
         if isinstance(board.get(cf_key), list):

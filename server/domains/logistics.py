@@ -1833,6 +1833,18 @@ class LogisticsStore:
     # ------------------------------------------------------------------
     # Direct Guest Sync & Batch Excel Trip Import (No L1/L3 Stage Gate)
     # ------------------------------------------------------------------
+    @staticmethod
+    def _is_summary_row_name(name: str) -> bool:
+        s = re.sub(r"\s+", "", str(name or "")).strip("：:()（）[]【】")
+        if not s:
+            return True
+        exact = {"合计", "总计", "小计", "汇总", "共计", "合计人数", "总人数", "人数统计", "人数合计", "统计", "备注", "说明"}
+        if s in exact:
+            return True
+        if any(s.startswith(pfx) for pfx in ("合计", "总计", "小计", "共计", "总人数", "合计人数")):
+            return True
+        return False
+
     def sync_guests_from_master(self, task_id: str, master_path: str | Path, master_version: int = 0) -> dict[str, Any]:
         headers, rows = read_sheet_table(master_path)
         if not headers:
@@ -1867,12 +1879,20 @@ class LogisticsStore:
         added = 0
         updated = 0
         skipped_locked = 0
+        skipped_summary = 0
+        master_guest_ids: list[str] = []
+        master_guest_id_set: set[str] = set()
+        master_row_count = 0
 
         with self._connect(task_id) as conn:
             for r in rows:
                 nm = str(r.get(name_col, "")).strip()
                 if not nm:
                     continue
+                if self._is_summary_row_name(nm):
+                    skipped_summary += 1
+                    continue
+                master_row_count += 1
                 dp = str(r.get(dept_col, "")).strip() if dept_col else ""
                 gid = _make_guest_id(nm, dp)
                 sex = str(r.get(sex_col, "")).strip() if sex_col else ""
@@ -1890,13 +1910,13 @@ class LogisticsStore:
                 cur = None
                 if len(idv) >= 10:
                     cur = conn.execute(
-                        "SELECT guest_id, review_state FROM guests WHERE id_card = ? AND id_card != ''",
+                        "SELECT guest_id, review_state, status FROM guests WHERE id_card = ? AND id_card != ''",
                         (idv,),
                     ).fetchone()
                     if cur is not None:
                         gid = cur["guest_id"]
                 if cur is None:
-                    cur = conn.execute("SELECT guest_id, review_state FROM guests WHERE guest_id = ?", (gid,)).fetchone()
+                    cur = conn.execute("SELECT guest_id, review_state, status FROM guests WHERE guest_id = ?", (gid,)).fetchone()
                 if cur is None:
                     conn.execute(
                         """
@@ -1909,12 +1929,15 @@ class LogisticsStore:
                     )
                     added += 1
                 elif cur["review_state"] == "human_edited":
+                    if cur["status"] != "active":
+                        conn.execute("UPDATE guests SET status = 'active', updated_at = ? WHERE guest_id = ?", (now, gid))
                     skipped_locked += 1
                 else:
                     conn.execute(
                         """
                         UPDATE guests
-                        SET gender = CASE WHEN ? != '' THEN ? ELSE gender END,
+                        SET status = 'active',
+                            gender = CASE WHEN ? != '' THEN ? ELSE gender END,
                             mobile = CASE WHEN ? != '' THEN ? ELSE mobile END,
                             id_card = CASE WHEN ? != '' THEN ? ELSE id_card END,
                             is_staff = CASE WHEN ? = 1 THEN ? ELSE is_staff END,
@@ -1927,14 +1950,34 @@ class LogisticsStore:
                         (sex, sex, mob, mob, idv, idv, 1 if staff_col else 0, is_staff, diet, diet, inviter, inviter, inviter_phone, inviter_phone, now, gid),
                     )
                     updated += 1
+                if gid not in master_guest_id_set:
+                    master_guest_id_set.add(gid)
+                    master_guest_ids.append(gid)
             conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('last_synced_at', ?)", (now,))
             total = conn.execute("SELECT COUNT(*) FROM guests WHERE status = 'active'").fetchone()[0]
-
-        with self._connect(task_id) as conn:
-            self._save_meta_json(conn, "synced_at", _now_iso())
+            self._save_meta_json(
+                conn,
+                "master_sync_baseline",
+                {
+                    "master_count": len(master_guest_ids),
+                    "master_row_count": master_row_count,
+                    "master_guest_ids": master_guest_ids,
+                    "skipped_summary": skipped_summary,
+                    "synced_at": now,
+                },
+            )
+            self._save_meta_json(conn, "synced_at", now)
             if int(master_version or 0) > 0:
                 self._save_meta_json(conn, "synced_master_version", int(master_version))
-        return {"added": added, "updated": updated, "skipped_locked": skipped_locked, "total_guests": total}
+        return {
+            "added": added,
+            "updated": updated,
+            "skipped_locked": skipped_locked,
+            "skipped_summary": skipped_summary,
+            "master_count": len(master_guest_ids),
+            "total_guests": total,
+            "orphan_count": max(0, total - len(master_guest_ids)),
+        }
 
     def import_trips_from_excel(self, task_id: str, excel_path: str | Path) -> dict[str, Any]:
         headers, rows = read_sheet_table(excel_path)
@@ -2674,7 +2717,7 @@ class LogisticsStore:
 
             for r in rows:
                 nm = str(r.get(name_col, "")).strip()
-                if not nm:
+                if not nm or self._is_summary_row_name(nm):
                     continue
                 dp = str(r.get(dept_col, "")).strip() if dept_col else ""
                 gid = _make_guest_id(nm, dp)
@@ -3177,6 +3220,101 @@ class LogisticsStore:
             "attendance_status": st,
             "released_transfers": released_transfers,
             "released_rooms": released_rooms,
+        }
+
+    def archive_orphan_guests(
+        self,
+        task_id: str,
+        guest_ids: list[str],
+    ) -> dict[str, Any]:
+        """Archive guests no longer in master roster after verifying no sealed-day hotel stays exist."""
+        target_ids = [str(g or "").strip() for g in (guest_ids or []) if str(g or "").strip()]
+        if not target_ids:
+            raise ValueError("请指定要归档清理的人员")
+        now = _now_iso()
+        archived: list[str] = []
+        released_rooms = 0
+        released_transfers = 0
+        with self._connect(task_id) as conn:
+            g_rows = {
+                r["guest_id"]: dict(r)
+                for r in conn.execute("SELECT guest_id, name, status FROM guests WHERE status = 'active'").fetchall()
+            }
+            valid_ids = [gid for gid in target_ids if gid in g_rows]
+            if not valid_ids:
+                raise ValueError("未找到可归档的在册人员")
+
+            # Block archiving if any target guest occupies a sealed hotel day
+            for gid in valid_ids:
+                for st_row in conn.execute("SELECT room_id, check_in, check_out FROM room_stays WHERE guest_id = ?", (gid,)).fetchall():
+                    rm_closed = self._get_closed_days_for_room(conn, st_row["room_id"])
+                    if not rm_closed:
+                        continue
+                    sealed_hit = [d for d in _iter_iso_dates(st_row["check_in"], st_row["check_out"]) if d in rm_closed]
+                    if sealed_hit:
+                        gname = g_rows[gid].get("name") or gid
+                        raise ValueError(f"「{gname}」在已封账日期（{sealed_hit[0]}）存在历史房态，不能直接归档移除，请先解封或仅标记未成行")
+
+            affected_rids: set[str] = set()
+            valid_set = set(valid_ids)
+            for st_row in conn.execute("SELECT stay_id, room_id, guest_id FROM room_stays").fetchall():
+                if st_row["guest_id"] in valid_set:
+                    conn.execute("DELETE FROM room_stays WHERE stay_id = ?", (st_row["stay_id"],))
+                    affected_rids.add(st_row["room_id"])
+            for rid_u in affected_rids:
+                self._sync_room_slots_from_stays(conn, rid_u, now)
+                released_rooms += 1
+
+            for rm in conn.execute("SELECT room_id, slots_json FROM rooms").fetchall():
+                if rm["room_id"] in affected_rids:
+                    continue
+                slots = _normalize_slots(rm["slots_json"])
+                new_slots = [sl for sl in slots if not (sl["type"] == "guest" and sl["guest_id"] in valid_set)]
+                if len(new_slots) != len(slots):
+                    conn.execute(
+                        "UPDATE rooms SET slots_json = ?, updated_at = ? WHERE room_id = ?",
+                        (json.dumps(new_slots, ensure_ascii=False), now, rm["room_id"]),
+                    )
+                    released_rooms += 1
+
+            for tf in conn.execute("SELECT transfer_id, slots_json FROM transfers").fetchall():
+                slots = _normalize_slots(tf["slots_json"])
+                new_slots = [sl for sl in slots if not (sl["type"] == "guest" and sl["guest_id"] in valid_set)]
+                if len(new_slots) != len(slots):
+                    conn.execute(
+                        "UPDATE transfers SET slots_json = ?, updated_at = ? WHERE transfer_id = ?",
+                        (json.dumps(new_slots, ensure_ascii=False), now, tf["transfer_id"]),
+                    )
+                    released_transfers += 1
+
+            tf_ov = self._load_meta_json(conn, "transfer_guest_overrides", {})
+            if isinstance(tf_ov, dict):
+                rm_keys = [k for k in tf_ov if any(k.endswith(f"::{gid}") for gid in valid_set)]
+                if rm_keys:
+                    for k in rm_keys:
+                        tf_ov.pop(k, None)
+                    self._save_meta_json(conn, "transfer_guest_overrides", tf_ov)
+                    released_transfers += len(rm_keys)
+
+            for m_row in conn.execute("SELECT meal_id, slots_json FROM meals").fetchall():
+                slots = _normalize_slots(m_row["slots_json"])
+                new_slots = [sl for sl in slots if not (sl["type"] == "guest" and sl["guest_id"] in valid_set)]
+                if len(new_slots) != len(slots):
+                    conn.execute(
+                        "UPDATE meals SET slots_json = ?, updated_at = ? WHERE meal_id = ?",
+                        (json.dumps(new_slots, ensure_ascii=False), now, m_row["meal_id"]),
+                    )
+
+            for gid in valid_ids:
+                conn.execute("UPDATE guests SET status = 'archived', updated_at = ? WHERE guest_id = ?", (now, gid))
+                archived.append(gid)
+            total_active = conn.execute("SELECT COUNT(*) FROM guests WHERE status = 'active'").fetchone()[0]
+        return {
+            "archived": archived,
+            "archived_count": len(archived),
+            "released_rooms": released_rooms,
+            "released_transfers": released_transfers,
+            "total_active": total_active,
         }
 
     def save_hotels_config(
@@ -6187,6 +6325,7 @@ class LogisticsStore:
                 field_reports = []
             synced_master_version = self._load_meta_json(conn, "synced_master_version", 0)
             synced_at = self._load_meta_json(conn, "synced_at", "")
+            master_baseline = self._load_meta_json(conn, "master_sync_baseline", None)
             raw_mixed_approvals = self._load_meta_json(conn, "mixed_gender_approvals", {})
             if not isinstance(raw_mixed_approvals, dict):
                 raw_mixed_approvals = {}
@@ -6218,6 +6357,93 @@ class LogisticsStore:
                         st_box["closed_room_nights"] += 1
                     else:
                         st_box["planned_room_nights"] += 1
+
+        master_reconcile: dict[str, Any] = {
+            "has_baseline": False,
+            "master_count": 0,
+            "master_row_count": 0,
+            "active_count": len(guests),
+            "confirmed_count": len(active_guests),
+            "diff": 0,
+            "orphan_guests": [],
+            "duplicate_names": [],
+            "has_mismatch": False,
+            "synced_at": str(synced_at or ""),
+        }
+        # Detect duplicate names among active guests
+        by_name_active: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for g in guests:
+            nm_k = str(g.get("name") or "").strip()
+            if nm_k:
+                by_name_active[nm_k].append(g)
+        dup_names_list = [
+            {
+                "name": nm_k,
+                "count": len(gl),
+                "depts": [str(x.get("dept") or "") for x in gl],
+                "guest_ids": [str(x.get("guest_id") or "") for x in gl],
+            }
+            for nm_k, gl in by_name_active.items()
+            if len(gl) > 1
+        ]
+        master_reconcile["duplicate_names"] = dup_names_list
+
+        if isinstance(master_baseline, dict) and isinstance(master_baseline.get("master_guest_ids"), list):
+            m_ids = [str(x) for x in master_baseline.get("master_guest_ids") or [] if str(x)]
+            m_id_set = set(m_ids)
+            m_count = int(master_baseline.get("master_count") or len(m_ids))
+            m_row_count = int(master_baseline.get("master_row_count") or m_count)
+            room_by_id_map = {str(rm["room_id"]): rm for rm in rooms}
+            stays_by_gid: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for s in room_stays:
+                stays_by_gid[str(s.get("guest_id") or "")].append(s)
+            tf_gids_all = set(tf_assigned_arr) | set(tf_assigned_dep)
+            for tf in transfers:
+                for sl in (tf.get("slots") or []):
+                    if sl.get("type") == "guest" and sl.get("guest_id"):
+                        tf_gids_all.add(str(sl["guest_id"]))
+            orphans: list[dict[str, Any]] = []
+            for g in guests:
+                gid = str(g.get("guest_id") or "")
+                if gid in m_id_set:
+                    continue
+                g_stays = stays_by_gid.get(gid, [])
+                has_room = bool(g_stays) or (gid in roomed_set)
+                has_sealed = False
+                for st_item in g_stays:
+                    rm_obj = room_by_id_map.get(str(st_item.get("room_id") or ""))
+                    hid = str((rm_obj or {}).get("hotel_id") or (rm_obj or {}).get("hotel_name") or "主酒店")
+                    h_closed = closed_set | set(closed_days_by_hotel.get(hid) or [])
+                    if h_closed and any(d in h_closed for d in _iter_iso_dates(st_item["check_in"], st_item["check_out"])):
+                        has_sealed = True
+                        break
+                nm_k = str(g.get("name") or "").strip()
+                possible_renames = [
+                    {"guest_id": str(x.get("guest_id") or ""), "name": str(x.get("name") or ""), "dept": str(x.get("dept") or "")}
+                    for x in by_name_active.get(nm_k, [])
+                    if str(x.get("guest_id") or "") in m_id_set
+                ]
+                orphans.append({
+                    "guest_id": gid,
+                    "name": nm_k,
+                    "dept": str(g.get("dept") or ""),
+                    "attendance_status": str(g.get("attendance_status") or "confirmed"),
+                    "source_note": str(g.get("source_note") or ""),
+                    "has_room": has_room,
+                    "has_sealed_room": has_sealed,
+                    "has_transfer": gid in tf_gids_all,
+                    "possible_rename_to": possible_renames,
+                })
+            diff_val = len(guests) - m_count
+            master_reconcile.update({
+                "has_baseline": True,
+                "master_count": m_count,
+                "master_row_count": m_row_count,
+                "diff": diff_val,
+                "orphan_guests": orphans,
+                "has_mismatch": bool(diff_val != 0 or len(orphans) > 0),
+                "synced_at": str(master_baseline.get("synced_at") or synced_at or ""),
+            })
 
         return {
             "view": view,
@@ -6257,6 +6483,7 @@ class LogisticsStore:
             "transfer_assigned_gids": {"arrival": sorted(tf_assigned_arr), "departure": sorted(tf_assigned_dep)},
             "field_reports": field_reports,
             "synced_master_version": int(synced_master_version or 0),
+            "master_reconcile": master_reconcile,
             "synced_at": str(synced_at or ""),
             "timeline_days": timeline_days,
             "guest_trip_windows": guest_trip_windows,

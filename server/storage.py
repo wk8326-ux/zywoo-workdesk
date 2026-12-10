@@ -3059,6 +3059,12 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
             trip_date=trip_date,
         )
 
+    def archive_logistics_guests(self, task_id: str, guest_ids: list[str]) -> dict[str, Any]:
+        with self._tasks_lock():
+            if self.get_task(task_id) is None:
+                raise KeyError(f"Task not found: {task_id}")
+        return self.logistics.archive_orphan_guests(task_id, guest_ids)
+
     def update_logistics_guest_attendance(
         self,
         task_id: str,

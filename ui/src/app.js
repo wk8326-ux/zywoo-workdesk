@@ -3154,6 +3154,7 @@ document.addEventListener('click', async (ev) => {
 
     case 'close-trip-edit-modal': {
       state.tripEditModal = null;
+      if (k === 'reconcile') state.reconcileModal = null;
       render();
       break;
     }
@@ -3183,6 +3184,56 @@ document.addEventListener('click', async (ev) => {
         render();
       } catch (err) {
         showToast(err?.message || '保存行程失败', 'alert');
+      }
+      break;
+    }
+
+    case 'open-reconcile-modal': {
+      const tid = target.getAttribute('data-id');
+      if (!tid) return;
+      state.reconcileModal = { taskId: tid };
+      render();
+      break;
+    }
+
+    case 'close-reconcile-modal': {
+      state.reconcileModal = null;
+      render();
+      break;
+    }
+
+    case 'archive-orphan-guest': {
+      const tid = target.getAttribute('data-id');
+      const gid = target.getAttribute('data-gid');
+      if (!tid || !gid) return;
+      try {
+        const res = await callAppTool('app_archive_logistics_guests', { task_id: tid, guest_ids: [gid] });
+        if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
+        showToast('已归档移除该残留人员并同步释放未封账占用', 'check');
+        render();
+      } catch (err) {
+        showToast(err?.message || '归档移除失败', 'alert');
+      }
+      break;
+    }
+
+    case 'archive-all-orphan-guests': {
+      const tid = target.getAttribute('data-id');
+      if (!tid) return;
+      const orphans = state.logisticsBoards?.[tid]?.master_reconcile?.orphan_guests || [];
+      const ids = orphans.filter((x) => !x.has_sealed_room).map((x) => x.guest_id);
+      if (!ids.length) {
+        showToast('没有可直接归档的残留人员', 'info');
+        return;
+      }
+      try {
+        const res = await callAppTool('app_archive_logistics_guests', { task_id: tid, guest_ids: ids });
+        if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
+        state.reconcileModal = null;
+        showToast(`已一键归档 ${ids.length} 名总表外残留人员`, 'check');
+        render();
+      } catch (err) {
+        showToast(err?.message || '批量归档失败', 'alert');
       }
       break;
     }

@@ -9545,3 +9545,94 @@ html.theme-animating * {
 .rm2-cal-day.is-over-assigned .rm2-cal-sub { color: #f87171; font-weight: 700; }
 .rm2-cal-day.is-over-assigned .rm2-cal-bar i { background: #ef4444; }
 .btn-secondary.is-alert { border-color: rgba(245,158,11,0.5); color: #f59e0b; background: rgba(245,158,11,0.10); }
+
+
+/* v1.1.45 Master-vs-Board Guest Count Reconciliation Bar & Modal */
+.lg-reconcile-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  background: rgba(245, 158, 11, 0.10);
+  color: var(--text-primary);
+  font-size: 12.5px;
+}
+.lg-reconcile-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.lg-reconcile-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(217, 119, 6, 0.18);
+  color: #b45309;
+}
+.lg-reconcile-modal {
+  max-width: 560px;
+  width: 92vw;
+}
+.lg-reconcile-summary {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-subtle, rgba(0, 0, 0, 0.03));
+  font-size: 13px;
+}
+.lg-reconcile-summary .is-danger {
+  color: var(--danger, #dc2626);
+}
+.lg-reconcile-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 300px;
+  overflow-y: auto;
+}
+.lg-reconcile-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.lg-reconcile-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.lg-rec-tag {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface-subtle, rgba(0, 0, 0, 0.05));
+  color: var(--text-secondary);
+}
+.lg-rec-tag.is-warn {
+  background: rgba(245, 158, 11, 0.16);
+  color: #b45309;
+}
+.lg-rec-tag.is-danger {
+  background: rgba(220, 38, 38, 0.14);
+  color: var(--danger, #dc2626);
+}
+.lg-reconcile-dups {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}

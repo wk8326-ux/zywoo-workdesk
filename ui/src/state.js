@@ -161,6 +161,7 @@ export const state = {
   transferMissingModalOpen: false,
   fieldReportModal: null,
   tripEditModal: null,
+  reconcileModal: null,
   deptDrafts: {},
   editingDeptNodeId: '',
 

@@ -971,6 +971,18 @@ def create_server(data_dir: Path, html_path: Path, web_port: int = DEFAULT_WEB_P
         except Exception as exc:
             return _error_result(str(exc))
 
+    @mcp.tool(name="app_archive_logistics_guests", meta=APP_ONLY_META)
+    def app_archive_logistics_guests(
+        task_id: str,
+        guest_ids: list[str],
+    ) -> types.CallToolResult:
+        try:
+            res = storage.archive_logistics_guests(task_id, guest_ids)
+            board = storage.get_logistics_board(task_id)
+            return _ok_result("guests_archived", {"archive_result": res, "logistics_board": board})
+        except Exception as exc:
+            return _error_result(str(exc))
+
     @mcp.tool(name="app_save_hotels_config", meta=APP_ONLY_META)
     def app_save_hotels_config(
         task_id: str,

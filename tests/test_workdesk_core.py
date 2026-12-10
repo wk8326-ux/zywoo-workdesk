@@ -714,3 +714,100 @@ def test_v1143_web_bridge_rbac_and_export_isolation(tmp_path: Path) -> None:
     ws = wb.active
     hotels_col = [ws.cell(r, 1).value for r in range(2, ws.max_row + 1)]
     assert all(h == "国际大酒店" for h in hotels_col)
+
+
+
+def test_v1145_master_reconcile_and_orphan_archive(tmp_path: Path) -> None:
+    import openpyxl
+    from server.web_bridge import authorize_lan_tool_call, _filter_logistics_board_for_account
+
+    st = WorkdeskStorage(tmp_path / "data")
+    task = st.create_task(title="2026黑河校核测试", start_at="2026-07-01", due_at="2026-07-05")
+    tid = task["id"]
+
+    wb_path = tmp_path / "master_v1.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["姓名", "部门", "性别", "去程时间", "去程航班", "返程时间", "返程航班"])
+    ws.append(["张三", "研发部", "男", "2026-07-01 10:00", "CA1001", "2026-07-03 15:00", "CA1002"])
+    ws.append(["李四", "市场部", "男", "2026-07-01 11:00", "CA1001", "2026-07-03 16:00", "CA1002"])
+    ws.append(["王五", "财务部", "女", "2026-07-01 12:00", "CA1001", "2026-07-03 17:00", "CA1002"])
+    ws.append(["合计", "3人", "", "", "", "", ""])
+    wb.save(wb_path)
+
+    r1 = st.logistics.sync_guests_from_master(tid, wb_path, master_version=1)
+    assert r1["master_count"] == 3
+    assert r1["total_guests"] == 3
+    assert r1["skipped_summary"] == 1
+    assert r1["orphan_count"] == 0
+
+    st.logistics.save_hotels_config(
+        tid,
+        [{"id": "h1", "name": "主酒店", "roomTypes": [{"id": "king", "name": "大床房", "cap": 1, "count": 2, "unit_price": 300}]}],
+        sync_rooms=True,
+    )
+    b1 = st.get_logistics_board(tid)
+    assert b1["master_reconcile"]["has_mismatch"] is False
+    wang_id = next(g["guest_id"] for g in b1["guests"] if g["name"] == "王五")
+    room_id = b1["rooms"][0]["room_id"]
+    st.logistics.room_action(tid, "place_guest_stay", {
+        "room_id": room_id, "guest_id": wang_id, "check_in": "2026-07-01", "check_out": "2026-07-03",
+    })
+    st.logistics.room_action(tid, "close_day", {"day": "2026-07-01", "hotel_id": "h1", "force": True})
+
+    # Master v2: remove 王五, change 李四's dept to 品牌部 (creating a duplicate/orphan)
+    wb2 = openpyxl.Workbook()
+    ws2 = wb2.active
+    ws2.append(["姓名", "部门", "性别", "去程时间", "去程航班", "返程时间", "返程航班"])
+    ws2.append(["张三", "研发部", "男", "2026-07-01 10:00", "CA1001", "2026-07-03 15:00", "CA1002"])
+    ws2.append(["李四", "品牌部", "男", "2026-07-01 11:00", "CA1001", "2026-07-03 16:00", "CA1002"])
+    wb2.save(wb_path)
+
+    r2 = st.logistics.sync_guests_from_master(tid, wb_path, master_version=2)
+    assert r2["master_count"] == 2
+    assert r2["total_guests"] == 4
+    assert r2["orphan_count"] == 2
+
+    b2 = st.get_logistics_board(tid)
+    rec = b2["master_reconcile"]
+    assert rec["has_mismatch"] is True
+    assert rec["master_count"] == 2
+    assert rec["active_count"] == 4
+    assert rec["diff"] == 2
+    orphans_by_name = {o["name"]: o for o in rec["orphan_guests"]}
+    assert "王五" in orphans_by_name and orphans_by_name["王五"]["has_sealed_room"] is True
+    assert "李四" in orphans_by_name and len(orphans_by_name["李四"]["possible_rename_to"]) == 1
+
+    # Archiving sealed guest 王五 must be blocked
+    try:
+        st.archive_logistics_guests(tid, [wang_id])
+        assert False, "Expected ValueError for sealed room stay"
+    except ValueError as exc:
+        assert "已封账日期" in str(exc)
+
+    # Archiving unsealed orphan 李四 (old dept) succeeds
+    old_li_id = orphans_by_name["李四"]["guest_id"]
+    ar1 = st.archive_logistics_guests(tid, [old_li_id])
+    assert ar1["archived_count"] == 1
+    assert ar1["total_active"] == 3
+
+    # Unseal 2026-07-01, then archive 王五 -> diff becomes 0
+    st.logistics.room_action(tid, "reopen_day", {"day": "2026-07-01", "hotel_id": "h1"})
+    ar2 = st.archive_logistics_guests(tid, [wang_id])
+    assert ar2["archived_count"] == 1
+    assert ar2["released_rooms"] >= 1
+
+    b3 = st.get_logistics_board(tid)
+    assert b3["master_reconcile"]["has_mismatch"] is False
+    assert b3["master_reconcile"]["diff"] == 0
+    assert b3["master_reconcile"]["active_count"] == 2
+
+    # RBAC: hotel-restricted and read-only accounts cannot archive orphans
+    acct_ro = {"name": "ro", "allowed_projects": [tid], "allowed_hotels": [], "permissions": {"trips": "read"}}
+    acct_hotel = {"name": "h1_mgr", "allowed_projects": [tid], "allowed_hotels": ["h1"], "permissions": {"trips": "edit", "rooms": "edit"}}
+    acct_full = {"name": "full", "allowed_projects": [tid], "allowed_hotels": [], "permissions": {"trips": "edit"}}
+    assert authorize_lan_tool_call("app_archive_logistics_guests", {"task_id": tid, "guest_ids": [wang_id]}, acct_ro) is not None
+    assert authorize_lan_tool_call("app_archive_logistics_guests", {"task_id": tid, "guest_ids": [wang_id]}, acct_hotel) is not None
+    assert authorize_lan_tool_call("app_archive_logistics_guests", {"task_id": tid, "guest_ids": [wang_id]}, acct_full) is None
+    filtered = _filter_logistics_board_for_account(b2, acct_hotel)
+    assert filtered["master_reconcile"]["orphan_guests"] == []
