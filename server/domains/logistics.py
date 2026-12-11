@@ -1416,6 +1416,8 @@ class LogisticsStore:
 
     def list_cached_schedules(self) -> list[dict[str, Any]]:
         with self._connect_cache() as conn:
+            # Purge legacy untrusted table_template rows so cache only holds authoritative Worker/12306 entries
+            conn.execute("DELETE FROM transport_schedule_cache WHERE source = 'table_template'")
             raw_rows = [
                 dict(r)
                 for r in conn.execute(
@@ -1428,10 +1430,14 @@ class LogisticsStore:
             }
 
         by_code: dict[str, dict[str, Any]] = {}
+        dates_by_code: dict[str, set[str]] = defaultdict(set)
         for r in raw_rows:
             code = str(r.get("transport_no") or "").strip().upper()
             if not code:
                 continue
+            dt_v = str(r.get("trip_date") or "").strip()
+            if dt_v:
+                dates_by_code[code].add(dt_v)
             cands = _build_leg_candidates(r)
             prev = by_code.get(code)
             if prev is None or len(cands) > len(prev["_cands"]):
@@ -1446,11 +1452,14 @@ class LogisticsStore:
             has_override = f"flight_seg_override:{code}" in override_rows
             confirmed = bool(sel_key or has_override)
             is_multi = len(cands) > 1
+            sorted_dates = sorted(dates_by_code.get(code) or set())
             items.append({
                 "transport_no": code,
                 "transport_type": str(r.get("transport_type") or "flight"),
+                "source": str(r.get("source") or ""),
                 "airline": str(r.get("airline") or ""),
                 "trip_date": str(r.get("trip_date") or ""),
+                "dates": sorted_dates,
                 "route": str(r.get("route") or ""),
                 "trip_time": str(r.get("trip_time") or ""),
                 "active_key": active_key,
@@ -1478,7 +1487,6 @@ class LogisticsStore:
     def get_worker_config(self, *, include_secret: bool = False) -> dict[str, Any]:
         with self._connect_cache() as conn:
             rows = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM worker_settings").fetchall()}
-            cache_cnt = conn.execute("SELECT COUNT(*) AS c FROM transport_schedule_cache").fetchone()["c"]
         url = str(rows.get("worker_url") or "").strip()
         tok = str(rows.get("worker_token") or "").strip()
         train_url = str(rows.get("train_worker_url") or "").strip()
@@ -1486,7 +1494,6 @@ class LogisticsStore:
         proxy = rows.get("proxy_url")
         if proxy is None:
             proxy = "http://127.0.0.1:10808"
-        enable_12306 = str(rows.get("enable_12306", "1")) != "0"
         insecure_ssl = str(rows.get("insecure_ssl", "1")) != "0"
         cached_flights = self.list_cached_schedules()
         multi_pending = sum(1 for x in cached_flights if x.get("needs_review"))
@@ -1498,9 +1505,9 @@ class LogisticsStore:
             "train_has_token": bool(train_tok),
             "train_configured": bool(train_url),
             "proxy_url": str(proxy).strip(),
-            "enable_12306": enable_12306,
+            "enable_12306": False,
             "insecure_ssl": insecure_ssl,
-            "cache_count": int(cache_cnt or 0),
+            "cache_count": len(cached_flights),
             "cached_flights": cached_flights,
             "multi_pending_count": int(multi_pending),
         }
@@ -1781,19 +1788,16 @@ class LogisticsStore:
             train_w_url = str(cfg.get("train_worker_url") or "").strip()
             train_w_tok = str(cfg.get("train_worker_token") or "").strip()
             r_t = None
-            if train_w_url:
-                r_t = _call_train_worker_lookup(
-                    train_w_url,
-                    train_w_tok,
-                    code,
-                    dt,
-                    proxy_url=str(cfg.get("proxy_url") or ""),
-                    insecure_ssl=bool(cfg.get("insecure_ssl", True)),
-                )
-            elif cfg.get("enable_12306", True):
-                r_t = _lookup_train_12306(code, dt)
-            else:
-                raise RuntimeError("未配置 12306 Worker 且未启用本地直连")
+            if not train_w_url:
+                raise RuntimeError("请先配置 12306 火车 Worker 地址")
+            r_t = _call_train_worker_lookup(
+                train_w_url,
+                train_w_tok,
+                code,
+                dt,
+                proxy_url=str(cfg.get("proxy_url") or ""),
+                insecure_ssl=bool(cfg.get("insecure_ssl", True)),
+            )
             if not (r_t and r_t.get("ok")):
                 raise RuntimeError(f"12306 未查询到 {code}（{dt}）")
             dep_tm = str(r_t.get("dep_time") or "").strip()
@@ -3601,19 +3605,15 @@ class LogisticsStore:
 
             train_w_url = str(worker_cfg.get("train_worker_url") or "").strip()
             train_w_tok = str(worker_cfg.get("train_worker_token") or "").strip()
-            if train_items and (train_w_url or enable_12306):
+            if train_items and train_w_url:
                 for dt_t, cd_t in train_items:
-                    r_t = (
-                        _call_train_worker_lookup(
-                            train_w_url,
-                            train_w_tok,
-                            cd_t,
-                            dt_t,
-                            proxy_url=proxy_url,
-                            insecure_ssl=insecure_ssl,
-                        )
-                        if train_w_url
-                        else _lookup_train_12306(cd_t, dt_t)
+                    r_t = _call_train_worker_lookup(
+                        train_w_url,
+                        train_w_tok,
+                        cd_t,
+                        dt_t,
+                        proxy_url=proxy_url,
+                        insecure_ssl=insecure_ssl,
                     )
                     if r_t and not r_t.get("ok") and r_t.get("error") and not worker_error:
                         worker_error = f"12306 Worker: {r_t.get('error')}"

@@ -6853,7 +6853,11 @@ html.theme-animating * {
 .lg-worker-fields label.lg-worker-check { flex-direction: row; align-items: center; gap: 6px; cursor: pointer; color: var(--text-1); padding-top: 2px; }
 .lg-cache-sec { margin-top: 12px; padding-top: 10px; border-top: 1px solid rgba(255, 255, 255, 0.08); display: flex; flex-direction: column; gap: 8px; }
 .lg-cache-sec-head { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; font-weight: 600; color: var(--text-1); }
-.lg-cache-list { display: flex; flex-direction: column; gap: 6px; max-height: 250px; overflow-y: auto; padding-right: 2px; }
+.lg-cache-search { width: 100%; margin-bottom: 8px; font-size: 12px; padding: 5px 8px; }
+.lg-cache-list { display: flex; flex-direction: column; gap: 6px; max-height: 420px; overflow-y: auto; padding-right: 2px; }
+.lg-cache-src { font-size: 10px; padding: 1px 5px; border-radius: 4px; background: rgba(96, 165, 250, 0.14); color: #93c5fd; font-weight: 500; white-space: nowrap; }
+.lg-cache-src.is-train { background: rgba(52, 211, 153, 0.14); color: #6ee7b7; }
+.lg-cache-date { font-size: 10px; color: var(--text-3); white-space: nowrap; }
 .lg-cache-item { padding: 7px 8px; border-radius: 8px; background: rgba(255, 255, 255, 0.025); border: 1px solid rgba(255, 255, 255, 0.06); display: flex; flex-direction: column; gap: 5px; }
 .lg-cache-item.is-review { border-color: rgba(245, 158, 11, 0.35); background: rgba(245, 158, 11, 0.05); }
 .lg-cache-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }

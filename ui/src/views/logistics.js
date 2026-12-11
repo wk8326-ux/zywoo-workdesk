@@ -2173,24 +2173,34 @@ export function renderLogisticsSubView(project, activeTab) {
               <div class="lg-colmap-popover lg-worker-popover" data-stop-prop="1">
                 <div class="lg-wp-head">
                   <span class="lg-colmap-title" style="margin:0;">本地航班库与多航段核对</span>
-                  <span class="meta-caption tabular">已缓存 ${workerCfg.cache_count || 0} 条</span>
+                  <span class="meta-caption tabular" data-cache-count-label="1">已缓存 ${cachedFlights.length} 条</span>
                 </div>
                 ${cachedFlights.length > 0 ? `
+                  <input type="text" class="rm2-input lg-cache-search" data-flight-cache-search="1" value="${esc(state.logisticsFlightCacheQuery || '')}" placeholder="搜航班号 / 车次 / 航线 / 日期…" />
                   <div class="lg-cache-list">
                     ${cachedFlights.map((cf) => {
                       const cands = Array.isArray(cf.candidates) ? cf.candidates : [];
                       const isRef = state.logisticsRefreshingFlight === cf.transport_no;
+                      const isTrain = cf.transport_type === 'train' || cf.source === '12306';
+                      const srcLabel = isTrain ? '12306' : 'Worker';
+                      const dateList = Array.isArray(cf.dates) && cf.dates.length ? cf.dates : (cf.trip_date ? [cf.trip_date] : []);
+                      const dateBadge = dateList.map((d) => String(d).slice(5).replace('-', '/')).join('、');
+                      const searchHay = `${cf.transport_no || ''} ${cf.airline || ''} ${cf.route || ''} ${dateList.join(' ')} ${srcLabel}`.toLowerCase();
+                      const qCache = String(state.logisticsFlightCacheQuery || '').trim().toLowerCase();
+                      const hideStyle = qCache && !searchHay.includes(qCache) ? 'display:none;' : '';
                       return `
-                        <div class="lg-cache-item ${cf.needs_review ? 'is-review' : ''}">
+                        <div class="lg-cache-item ${cf.needs_review ? 'is-review' : ''}" data-cache-item="1" data-cache-hay="${esc(searchHay)}" style="${hideStyle}">
                           <div class="lg-cache-head">
                             <div class="lg-cache-id">
                               <span class="lg-cache-code tabular">${esc(cf.transport_no)}</span>
-                              ${cf.airline ? `<span class="lg-cache-airline">${esc(cf.airline)}</span>` : ''}
+                              <span class="lg-cache-src ${isTrain ? 'is-train' : ''}">${srcLabel}</span>
+                              ${dateBadge ? `<span class="lg-cache-date tabular">${esc(dateBadge)}</span>` : ''}
+                              ${cf.airline && !isTrain ? `<span class="lg-cache-airline">${esc(cf.airline)}</span>` : ''}
                               ${cf.needs_review
                                 ? '<span class="lg-cache-pill is-warn">多航段待核对</span>'
                                 : (cf.is_multi && cf.confirmed ? '<span class="lg-cache-pill is-ok">已统一</span>' : '')}
                             </div>
-                            <button type="button" class="lg-cache-ref-btn ${isRef ? 'is-spin' : ''}" ${isRef ? 'disabled' : ''} data-action="refresh-cached-flight" data-id="${esc(project.id)}" data-code="${esc(cf.transport_no)}" data-date="${esc(cf.trip_date || '')}" data-tip="强制重抓此航班（绕过缓存拉齐多航段）">${isRef ? icon('loader') : icon('refresh')}</button>
+                            <button type="button" class="lg-cache-ref-btn ${isRef ? 'is-spin' : ''}" ${isRef ? 'disabled' : ''} data-action="refresh-cached-flight" data-id="${esc(project.id)}" data-code="${esc(cf.transport_no)}" data-date="${esc(cf.trip_date || '')}" data-tip="强制重抓此班次（绕过缓存拉齐最新时刻）">${isRef ? icon('loader') : icon('refresh')}</button>
                           </div>
                           ${cands.length > 1 ? `
                             <div class="lg-cache-cands">
@@ -2217,7 +2227,7 @@ export function renderLogisticsSubView(project, activeTab) {
                     }).join('')}
                   </div>
                 ` : `
-                  <div class="meta-caption" style="padding:18px 8px;text-align:center;">暂无缓存航班；点击「同步」后将自动拉取并缓存航班与车次时刻</div>
+                  <div class="meta-caption" style="padding:18px 8px;text-align:center;">暂无权威缓存；点击「同步」后将自动通过 Worker 拉取并缓存航班与车次时刻</div>
                 `}
               </div>
             ` : ''}
@@ -2272,10 +2282,6 @@ export function renderLogisticsSubView(project, activeTab) {
                     <label>
                       <span>本地代理（留空则直连）</span>
                       <input type="text" class="rm2-input tabular" data-worker-field="proxy_url" value="${esc(workerDraft.proxy_url ?? '')}" placeholder="http://127.0.0.1:10808" />
-                    </label>
-                    <label class="lg-worker-check">
-                      <input type="checkbox" data-worker-field="enable_12306" ${workerDraft.enable_12306 ? 'checked' : ''} />
-                      <span>未配 12306 Worker 时允许本机直连兜底</span>
                     </label>
                     <label class="lg-worker-check">
                       <input type="checkbox" data-worker-field="insecure_ssl" ${workerDraft.insecure_ssl ? 'checked' : ''} />

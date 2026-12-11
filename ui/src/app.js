@@ -2036,7 +2036,7 @@ document.addEventListener('click', async (ev) => {
           train_worker_url: String(d.train_worker_url || '').trim(),
           train_worker_token: trainTokArg,
           proxy_url: String(d.proxy_url || '').trim(),
-          enable_12306: Boolean(d.enable_12306),
+          enable_12306: false,
           insecure_ssl: d.insecure_ssl !== false,
         });
         const sc = res?.structuredContent;
@@ -5772,6 +5772,25 @@ window.addEventListener('focus', () => {
       const field = el.getAttribute('data-worker-field');
       if (!state.logisticsWorkerDraft) state.logisticsWorkerDraft = {};
       state.logisticsWorkerDraft[field] = el.type === 'checkbox' ? el.checked : el.value;
+      return;
+    }
+    if (el.matches('input[data-flight-cache-search]')) {
+      const rawQ = String(el.value || '');
+      state.logisticsFlightCacheQuery = rawQ;
+      const q = rawQ.trim().toLowerCase();
+      const pop = el.closest('.lg-worker-popover');
+      if (pop) {
+        const items = pop.querySelectorAll('[data-cache-item]');
+        let visible = 0;
+        items.forEach((node) => {
+          const hay = node.getAttribute('data-cache-hay') || '';
+          const match = !q || hay.includes(q);
+          node.style.display = match ? '' : 'none';
+          if (match) visible += 1;
+        });
+        const lbl = pop.querySelector('[data-cache-count-label]');
+        if (lbl) lbl.textContent = q ? `匹配 ${visible} / ${items.length} 条` : `已缓存 ${items.length} 条`;
+      }
       return;
     }
     if (el.matches('input[data-colmap-key]')) {
