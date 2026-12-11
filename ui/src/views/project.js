@@ -322,9 +322,10 @@ export function renderProjectView() {
             const syncAlertsCnt = Array.isArray(board?.master_sync_alerts) ? board.master_sync_alerts.length : 0;
             const backfillCnt = Array.isArray(board?.master_backfill_queue) ? board.master_backfill_queue.length : 0;
             const recMismatch = Boolean(board?.master_reconcile?.has_mismatch);
-            const syncBadgeCnt = syncAlertsCnt + backfillCnt + (recMismatch ? 1 : 0);
+            const hasMassPending = Boolean(board?.pending_mass_sync);
+            const syncBadgeCnt = syncAlertsCnt + backfillCnt + (recMismatch ? 1 : 0) + (hasMassPending ? 1 : 0);
             const syncBtn = syncBadgeCnt > 0
-              ? `<button type="button" class="btn-secondary btn-xs proj-sync-pill" data-action="open-reconcile-modal" data-id="${esc(project.id)}" data-tip="查看总表自动同步变动、人数校核与待回写提醒">${icon('bell')}<span>同步</span><span class="proj-pill-badge tabular">${syncBadgeCnt}</span></button>`
+              ? `<button type="button" class="btn-secondary btn-xs proj-sync-pill ${hasMassPending ? 'is-warn' : ''}" data-action="open-reconcile-modal" data-id="${esc(project.id)}" data-tip="${hasMassPending ? '总表人数差异超过 20 人，请点击确认后再同步' : '查看总表自动同步变动、人数校核与待回写提醒'}">${icon('bell')}<span>${hasMassPending ? '待确认' : '同步'}</span><span class="proj-pill-badge tabular">${syncBadgeCnt}</span></button>`
               : '';
             return `${syncBtn}<button type="button" class="btn-secondary btn-xs ${pendingCnt > 0 ? 'is-alert' : ''}" data-action="open-field-report" data-id="${esc(project.id)}" data-tab="${esc(activeSubTab)}" data-tip="登记客户未成行、航班变更或住宿调整等现场异动"><span>报异动${pendingCnt > 0 ? ` (${pendingCnt})` : ''}</span></button>`;
           })()}
@@ -488,16 +489,24 @@ export function renderProjectView() {
                   ${liveMasterCnt > 0 ? `<span class="hero-chip-count tabular">${liveMasterCnt}人</span>` : ''}
                   <span class="chip-ext">${icon('external')}</span>
                 </button>
-                ${!lanGuest ? `
+                ${!lanGuest ? (() => {
+                  const pendingMass = lb?.pending_mass_sync || null;
+                  const syncWarn = String(lb?.last_sync_warning || '').trim();
+                  const refreshAction = pendingMass ? 'open-reconcile-modal' : 'sync-master-live';
+                  const refreshCls = (pendingMass || syncWarn) ? 'is-sync-warn' : '';
+                  const refreshTip = pendingMass
+                    ? `总表差异超过 20 人（${pendingMass.current_count} → ${pendingMass.master_count}），点击确认后再同步`
+                    : (syncWarn || '刷新同步本地总表');
+                  return `
                   <div class="hero-cta-actions">
-                    <button type="button" class="hero-corner-ico" data-action="sync-master-live" data-id="${esc(project.id)}" data-tip="刷新同步本地总表">
+                    <button type="button" class="hero-corner-ico ${refreshCls}" data-action="${refreshAction}" data-id="${esc(project.id)}" data-tip="${esc(refreshTip)}">
                       ${icon('refresh')}
                     </button>
                     <button type="button" class="hero-corner-ico" data-action="open-project-drawer" data-id="${esc(project.id)}" data-tab="report" data-tip="查看轮次变更总账">
                       ${icon('history')}
                     </button>
-                  </div>
-                ` : ''}
+                  </div>`;
+                })() : ''}
               </div>`;
             })() : ''}
           </article>

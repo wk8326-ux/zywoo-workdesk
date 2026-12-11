@@ -144,16 +144,24 @@ def read_sheet_table(file_path: str | Path, max_rows: int = 5000) -> tuple[list[
                 best_score = -10**9
                 for ws_cand in wb.worksheets:
                     preview: list[list[str]] = []
+                    sample_rows: list[list[str]] = []
                     for r_idx, row_vals in enumerate(ws_cand.iter_rows(values_only=True)):
-                        if r_idx >= 12:
+                        if r_idx >= 60:
                             break
-                        preview.append([_cell_to_str(v) for v in row_vals])
-                    _, hdrs, _ = _detect_header_row(preview)
-                    score = len(hdrs)
-                    if any(any(k in h for k in ("姓名", "部门", "身份证", "手机", "性别")) for h in hdrs):
+                        row_strs = [_cell_to_str(v) for v in row_vals]
+                        if r_idx < 12:
+                            preview.append(row_strs)
+                        sample_rows.append(row_strs)
+                    h_idx, hdrs, _ = _detect_header_row(preview)
+                    has_name_like = any(any(k in h for k in ("姓名", "部门", "身份证", "手机", "性别")) for h in hdrs)
+                    data_rows = sum(1 for r in sample_rows[h_idx + 1:] if any(c for c in r))
+                    score = len(hdrs) + min(30, data_rows)
+                    if has_name_like:
                         score += 20
                     sname = str(ws_cand.title or "")
-                    if any(k in sname for k in ("汇总", "统计", "说明", "模板", "配置")):
+                    if any(k in sname for k in ("统计", "说明", "模板", "配置")):
+                        score -= 12
+                    elif "汇总" in sname and not has_name_like:
                         score -= 12
                     if score > best_score:
                         best_score = score

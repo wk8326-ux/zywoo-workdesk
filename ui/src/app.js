@@ -3333,11 +3333,43 @@ document.addEventListener('click', async (ev) => {
           const idx = state.tasks.findIndex((x) => x.id === tid);
           if (idx >= 0) state.tasks[idx] = sc.task;
         }
-        const mCnt = sc?.sync_info?.master_count ?? sc?.logistics_board?.master_reconcile?.master_count;
-        showToast(mCnt != null ? `总表已实时同步（共 ${mCnt} 人）` : '总表已实时同步', 'check');
+        if (sc?.sync_info?.blocked) {
+          state.reconcileModal = { taskId: tid };
+          showToast('总表人数差异超过 20 人，请确认后再同步', 'alert');
+        } else if (sc?.sync_info?.warning) {
+          showToast(sc.sync_info.warning, 'alert');
+        } else {
+          const mCnt = sc?.sync_info?.master_count ?? sc?.logistics_board?.master_reconcile?.master_count;
+          showToast(mCnt != null ? `总表已实时同步（共 ${mCnt} 人）` : '总表已实时同步', 'check');
+        }
         render();
       } catch (err) {
         showToast(err?.message || '同步总表失败', 'alert');
+      }
+      break;
+    }
+
+    case 'confirm-mass-sync': {
+      const tid = target.getAttribute('data-id');
+      if (!tid) return;
+      try {
+        showToast('正在备份台账并执行同步…', 'bell');
+        const res = await callAppTool('app_sync_master_live', { task_id: tid, force: true, allow_mass_change: true });
+        const sc = res?.structuredContent;
+        if (sc?.logistics_board) state.logisticsBoards[tid] = sc.logistics_board;
+        if (sc?.task && Array.isArray(state.tasks)) {
+          const idx = state.tasks.findIndex((x) => x.id === tid);
+          if (idx >= 0) state.tasks[idx] = sc.task;
+        }
+        if (sc?.sync_info?.warning) {
+          showToast(sc.sync_info.warning, 'alert');
+        } else {
+          const mCnt = sc?.sync_info?.master_count ?? sc?.logistics_board?.master_reconcile?.master_count;
+          showToast(mCnt != null ? `已备份并完成同步（共 ${mCnt} 人）` : '已备份并完成同步', 'check');
+        }
+        render();
+      } catch (err) {
+        showToast(err?.message || '确认同步失败', 'alert');
       }
       break;
     }

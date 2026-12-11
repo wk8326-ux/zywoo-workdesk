@@ -2517,6 +2517,8 @@ export function renderReconcileModal(project, board) {
   const cleanableIds = orphans.filter((x) => !x.has_sealed_room).map((x) => x.guest_id);
   const activeTab = state.projectSubTab?.[project.id] || 'overview';
 
+  const pendingMass = board?.pending_mass_sync || null;
+  const syncWarn = String(board?.last_sync_warning || '').trim();
   const orphanByGid = new Map(orphans.map((o) => [o.guest_id, o]));
   const alertGids = new Set(syncAlerts.map((a) => a.guest_id).filter(Boolean));
   const extraOrphans = orphans.filter((o) => !alertGids.has(o.guest_id));
@@ -2529,6 +2531,16 @@ export function renderReconcileModal(project, board) {
           <button type="button" class="icon-btn-sm" data-action="close-reconcile-modal">${icon('close')}</button>
         </div>
         <div class="modal-body">
+          ${pendingMass ? `
+            <div class="lg-mass-sync-card">
+              <div class="lg-mass-sync-info">
+                <div class="lg-mass-sync-title">总表人数变动超过 20 人，已暂停自动同步</div>
+                <div class="meta-caption tabular">当前有效 ${Number(pendingMass.current_count || 0)} 人 → 总表 ${Number(pendingMass.master_count || 0)} 人（预计减少 ${Number(pendingMass.would_remove || 0)} 人，新增 ${Number(pendingMass.would_add || 0)} 人）。确认前不会改动排房与派车。</div>
+              </div>
+              ${canClean ? `<button type="button" class="btn-primary btn-xs" data-action="confirm-mass-sync" data-id="${esc(project.id)}">确认同步</button>` : ''}
+            </div>
+          ` : ''}
+          ${syncWarn ? `<div class="lg-mass-sync-warn meta-caption">${esc(syncWarn)}</div>` : ''}
           <div class="lg-reconcile-summary tabular">
             <span>总表 <strong>${Number(rec.master_count || 0)}</strong> 人</span>
             <span>行程 <strong>${Number(rec.confirmed_count ?? rec.active_count ?? 0)}</strong> 人</span>
@@ -2622,7 +2634,7 @@ export function renderReconcileModal(project, board) {
             </div>
           ` : ''}
 
-          ${!syncAlerts.length && !backfillQ.length && !orphans.length ? `
+          ${!pendingMass && !syncAlerts.length && !backfillQ.length && !orphans.length ? `
             <div class="meta-caption" style="padding:18px 0;text-align:center;">总表与行程已一致，无待处理项。</div>
           ` : ''}
 

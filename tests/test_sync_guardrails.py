@@ -1,0 +1,108 @@
+from pathlib import Path
+
+import openpyxl
+
+from server.domains.logistics import LogisticsStore
+from server.domains.table_audit import read_sheet_table
+
+
+def _write_master_xlsx(path: Path, rows: list[dict], extra_sheets: list[tuple[str, list[list]]] | None = None) -> None:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "志愿者汇总表"
+    headers = ["姓名", "部门", "性别", "手机", "身份证号"]
+    ws.append(headers)
+    for r in rows:
+        ws.append([r.get(h, "") for h in headers])
+    for title, matrix in (extra_sheets or []):
+        ws2 = wb.create_sheet(title=title)
+        for line in matrix:
+            ws2.append(line)
+    wb.save(path)
+
+
+def test_mass_diff_guard_and_auto_backup(tmp_path: Path):
+    store = LogisticsStore(tmp_path / "logistics")
+    tid = "task_guard"
+    master = tmp_path / "master.xlsx"
+
+    initial = [{"姓名": f"人员{i}", "部门": "一部", "性别": "男", "手机": f"1380000{i:04d}", "身份证号": ""} for i in range(1, 36)]
+    _write_master_xlsx(master, initial)
+    res1 = store.sync_guests_from_master(tid, master)
+    assert res1["blocked"] is False
+    assert res1["confirmed_guests"] == 35
+
+    # Remove 25 people (>20 threshold): must be blocked and DB untouched
+    shrunk = initial[:10]
+    _write_master_xlsx(master, shrunk)
+    res2 = store.sync_guests_from_master(tid, master)
+    assert res2["blocked"] is True
+    assert res2["reason"] == "mass_diff"
+    board = store.get_board(tid)
+    assert board["counts"]["active_guests"] == 35
+    assert board["pending_mass_sync"] is not None
+    assert board["pending_mass_sync"]["would_remove"] == 25
+
+    # Confirm mass sync -> executes + creates WAL-safe backup under .backups/
+    res3 = store.sync_guests_from_master(tid, master, allow_mass_change=True)
+    assert res3["blocked"] is False
+    assert res3["confirmed_guests"] == 10
+    assert res3["backup_path"]
+    assert Path(res3["backup_path"]).exists()
+    board2 = store.get_board(tid)
+    assert board2["pending_mass_sync"] is None
+    assert board2["counts"]["active_guests"] == 10
+
+
+def test_id_card_backfill_and_dept_change_preserves_guest_id(tmp_path: Path):
+    store = LogisticsStore(tmp_path / "logistics")
+    tid = "task_idcard"
+    master = tmp_path / "master.xlsx"
+
+    _write_master_xlsx(master, [
+        {"姓名": "张三", "部门": "一部", "性别": "男", "手机": "13800001111", "身份证号": ""},
+        {"姓名": "李四", "部门": "二部", "性别": "女", "手机": "13800002222", "身份证号": ""},
+    ])
+    store.sync_guests_from_master(tid, master)
+    with store._connect(tid) as conn:
+        zs = conn.execute("SELECT guest_id FROM guests WHERE name = '张三'").fetchone()
+        ls = conn.execute("SELECT guest_id FROM guests WHERE name = '李四'").fetchone()
+        # Mark 李四 as human_edited to verify id_card still backfills
+        conn.execute("UPDATE guests SET review_state = 'human_edited' WHERE guest_id = ?", (ls["guest_id"],))
+
+    # Second sync: backfill ID cards
+    _write_master_xlsx(master, [
+        {"姓名": "张三", "部门": "一部", "性别": "男", "手机": "13800001111", "身份证号": "110101199001011234"},
+        {"姓名": "李四", "部门": "二部", "性别": "女", "手机": "13800002222", "身份证号": "110101199202025678"},
+    ])
+    store.sync_guests_from_master(tid, master)
+
+    # Third sync: change 张三's dept -> must keep same guest_id and update dept cleanly
+    _write_master_xlsx(master, [
+        {"姓名": "张三", "部门": "一部六局", "性别": "男", "手机": "13800001111", "身份证号": "110101199001011234"},
+        {"姓名": "李四", "部门": "二部", "性别": "女", "手机": "13800002222", "身份证号": "110101199202025678"},
+    ])
+    store.sync_guests_from_master(tid, master)
+
+    with store._connect(tid) as conn:
+        zs_rows = conn.execute("SELECT guest_id, dept, id_card, attendance_status FROM guests WHERE name = '张三'").fetchall()
+        ls_row = conn.execute("SELECT id_card FROM guests WHERE guest_id = ?", (ls["guest_id"],)).fetchone()
+    assert len(zs_rows) == 1
+    assert zs_rows[0]["guest_id"] == zs["guest_id"]
+    assert zs_rows[0]["dept"] == "一部六局"
+    assert zs_rows[0]["attendance_status"] != "cancelled"
+    assert ls_row["id_card"] == "110101199202025678"
+
+
+def test_read_sheet_table_prefers_large_master_sheet_over_wide_temp_sheet(tmp_path: Path):
+    master = tmp_path / "multi.xlsx"
+    main_rows = [{"姓名": f"嘉宾{i}", "部门": "一部", "性别": "男", "手机": f"1390000{i:04d}", "身份证号": ""} for i in range(1, 31)]
+    wide_temp = [
+        ["姓名", "部门", "性别", "手机", "身份证号", "备注1", "备注2", "备注3", "备注4", "备注5"],
+        ["临时1", "二部", "女", "13900009999", "", "a", "b", "c", "d", "e"],
+        ["临时2", "二部", "男", "13900008888", "", "a", "b", "c", "d", "e"],
+    ]
+    _write_master_xlsx(master, main_rows, extra_sheets=[("临时退票名单", wide_temp)])
+    headers, rows = read_sheet_table(master)
+    assert "姓名" in headers
+    assert len(rows) == 30

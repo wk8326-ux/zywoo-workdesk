@@ -265,8 +265,10 @@ def authorize_lan_tool_call(
         err = _check_project_access(account, task_id)
         if err:
             return err
-        if args.get("force") and _perm_level(account, "trips") != "edit":
+        if (args.get("force") or args.get("allow_mass_change")) and _perm_level(account, "trips") != "edit":
             return "权限不足：当前为只读状态，无法强制同步总表"
+        if args.get("allow_mass_change") and account.get("allowed_hotels"):
+            return "权限不足：仅全局管理员可确认大批量同步变动"
         return None
 
     if name == "app_resolve_backfill":

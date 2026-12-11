@@ -1136,6 +1136,46 @@ class LogisticsStore:
         finally:
             conn.close()
 
+    def backup_db(
+        self,
+        task_id: str,
+        reason: str = "auto",
+        keep: int = 20,
+        conn: sqlite3.Connection | None = None,
+    ) -> str:
+        """Create a WAL-safe online SQLite snapshot under .backups/ and prune older snapshots."""
+        src_path = self.db_path(task_id)
+        if not src_path.exists():
+            return ""
+        bak_dir = src_path.parent / ".backups"
+        bak_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19]
+        safe_reason = re.sub(r"[^a-zA-Z0-9_-]+", "", str(reason or "auto"))[:20] or "auto"
+        bak_path = bak_dir / f"{src_path.stem}_{ts}_{safe_reason}.db"
+        try:
+            dst_conn = sqlite3.connect(str(bak_path), timeout=10.0)
+            try:
+                if conn is not None:
+                    conn.backup(dst_conn)
+                else:
+                    with self._connect(task_id) as src_conn:
+                        src_conn.backup(dst_conn)
+            finally:
+                dst_conn.close()
+            snaps = sorted(
+                bak_dir.glob(f"{src_path.stem}_*.db"),
+                key=lambda p: p.stat().st_mtime_ns,
+                reverse=True,
+            )
+            for old_p in snaps[max(1, int(keep)):]:
+                try:
+                    old_p.unlink()
+                except Exception:
+                    pass
+            return str(bak_path)
+        except Exception:
+            return ""
+
 
     @property
     def cache_db_path(self) -> Path:
@@ -1896,7 +1936,15 @@ class LogisticsStore:
             return True
         return False
 
-    def sync_guests_from_master(self, task_id: str, master_path: str | Path, master_version: int = 0) -> dict[str, Any]:
+    def sync_guests_from_master(
+        self,
+        task_id: str,
+        master_path: str | Path,
+        master_version: int = 0,
+        *,
+        allow_mass_change: bool = False,
+        mass_diff_threshold: int = 20,
+    ) -> dict[str, Any]:
         headers, rows = read_sheet_table(master_path)
         if not headers:
             raise ValueError(f"未能从主表读取有效数据：{master_path}")
@@ -1935,39 +1983,107 @@ class LogisticsStore:
         master_guest_id_set: set[str] = set()
         master_row_count = 0
 
+        parsed_rows: list[dict[str, Any]] = []
+        for r in rows:
+            nm = str(r.get(name_col, "")).strip()
+            if not nm:
+                continue
+            if self._is_summary_row_name(nm):
+                skipped_summary += 1
+                continue
+            master_row_count += 1
+            dp = str(r.get(dept_col, "")).strip() if dept_col else ""
+            sex = str(r.get(sex_col, "")).strip() if sex_col else ""
+            mob = str(r.get(mob_col, "")).strip() if mob_col else ""
+            idv = str(r.get(id_col, "")).strip() if id_col else ""
+            staff_raw = str(r.get(staff_col, "")).strip() if staff_col else ""
+            is_staff = 1 if (
+                staff_raw in ("是", "1", "true", "True", "工")
+                or any(k in staff_raw.lower() for k in ("工作", "领队", "带队", "员工", "staff", "组委", "会务", "内部", "陪同", "执行"))
+            ) else 0
+            diet = str(r.get(diet_col, "")).strip() if diet_col else ""
+            inviter = str(r.get(inviter_col, "")).strip() if inviter_col else ""
+            inviter_phone = str(r.get(inviter_phone_col, "")).strip() if inviter_phone_col else ""
+            parsed_rows.append({
+                "nm": nm, "dp": dp, "gid": _make_guest_id(nm, dp),
+                "sex": sex, "mob": mob, "idv": idv, "is_staff": is_staff,
+                "diet": diet, "inviter": inviter, "inviter_phone": inviter_phone,
+            })
+
+        # Pre-flight mass-change guard (>20 diff) before mutating DB
+        need_backup = False
+        with self._connect(task_id) as pre_conn:
+            existing_by_idcard = {
+                str(r["id_card"]): str(r["guest_id"])
+                for r in pre_conn.execute("SELECT guest_id, id_card FROM guests WHERE id_card IS NOT NULL AND id_card != ''").fetchall()
+            }
+            cur_confirmed_ids = {
+                str(r["guest_id"])
+                for r in pre_conn.execute(
+                    "SELECT guest_id FROM guests WHERE status = 'active' AND COALESCE(attendance_status, 'confirmed') != 'cancelled'"
+                ).fetchall()
+            }
+            preview_gids: set[str] = set()
+            for pr in parsed_rows:
+                cand_gid = existing_by_idcard.get(pr["idv"]) if len(pr["idv"]) >= 10 else None
+                preview_gids.add(cand_gid or pr["gid"])
+            would_remove = len([g for g in cur_confirmed_ids if g not in preview_gids])
+            would_add = len([g for g in preview_gids if g not in cur_confirmed_ids])
+            diff_count = abs(len(preview_gids) - len(cur_confirmed_ids))
+            if cur_confirmed_ids and not allow_mass_change and (would_remove > mass_diff_threshold or diff_count > mass_diff_threshold):
+                try:
+                    cur_mtime_ns = int(Path(master_path).stat().st_mtime_ns)
+                except Exception:
+                    cur_mtime_ns = 0
+                pending_payload = {
+                    "current_count": len(cur_confirmed_ids),
+                    "master_count": len(preview_gids),
+                    "would_remove": would_remove,
+                    "would_add": would_add,
+                    "diff_count": diff_count,
+                    "master_mtime_ns": cur_mtime_ns,
+                    "master_name": Path(master_path).name,
+                    "detected_at": now,
+                }
+                self._save_meta_json(pre_conn, "pending_mass_sync", pending_payload)
+                self._save_meta_json(pre_conn, "last_sync_warning", "")
+                return {
+                    "blocked": True,
+                    "reason": "mass_diff",
+                    "pending_mass_sync": pending_payload,
+                    "master_count": len(preview_gids),
+                    "confirmed_guests": len(cur_confirmed_ids),
+                }
+            if would_remove > 0 or allow_mass_change:
+                need_backup = True
+
+        backup_path = ""
+        if need_backup:
+            backup_path = self.backup_db(task_id, reason="master_sync")
+
         with self._connect(task_id) as conn:
-            for r in rows:
-                nm = str(r.get(name_col, "")).strip()
-                if not nm:
-                    continue
-                if self._is_summary_row_name(nm):
-                    skipped_summary += 1
-                    continue
-                master_row_count += 1
-                dp = str(r.get(dept_col, "")).strip() if dept_col else ""
-                gid = _make_guest_id(nm, dp)
-                sex = str(r.get(sex_col, "")).strip() if sex_col else ""
-                mob = str(r.get(mob_col, "")).strip() if mob_col else ""
-                idv = str(r.get(id_col, "")).strip() if id_col else ""
-                staff_raw = str(r.get(staff_col, "")).strip() if staff_col else ""
-                is_staff = 1 if (
-                    staff_raw in ("是", "1", "true", "True", "工")
-                    or any(k in staff_raw.lower() for k in ("工作", "领队", "带队", "员工", "staff", "组委", "会务", "内部", "陪同", "执行"))
-                ) else 0
-                diet = str(r.get(diet_col, "")).strip() if diet_col else ""
-                inviter = str(r.get(inviter_col, "")).strip() if inviter_col else ""
-                inviter_phone = str(r.get(inviter_phone_col, "")).strip() if inviter_phone_col else ""
+            for pr in parsed_rows:
+                nm = pr["nm"]
+                dp = pr["dp"]
+                gid = pr["gid"]
+                sex = pr["sex"]
+                mob = pr["mob"]
+                idv = pr["idv"]
+                is_staff = pr["is_staff"]
+                diet = pr["diet"]
+                inviter = pr["inviter"]
+                inviter_phone = pr["inviter_phone"]
 
                 cur = None
                 if len(idv) >= 10:
                     cur = conn.execute(
-                        "SELECT guest_id, review_state, status FROM guests WHERE id_card = ? AND id_card != ''",
+                        "SELECT guest_id, review_state, status, id_card FROM guests WHERE id_card = ? AND id_card != ''",
                         (idv,),
                     ).fetchone()
                     if cur is not None:
                         gid = cur["guest_id"]
                 if cur is None:
-                    cur = conn.execute("SELECT guest_id, review_state, status FROM guests WHERE guest_id = ?", (gid,)).fetchone()
+                    cur = conn.execute("SELECT guest_id, review_state, status, id_card FROM guests WHERE guest_id = ?", (gid,)).fetchone()
                 if cur is None:
                     conn.execute(
                         """
@@ -1980,7 +2096,13 @@ class LogisticsStore:
                     )
                     added += 1
                 elif cur["review_state"] == "human_edited":
-                    if cur["status"] != "active":
+                    # Even if human_edited, backfill empty id_card so future syncs match by ID card reliably
+                    if len(idv) >= 10 and not str(cur["id_card"] or "").strip():
+                        conn.execute(
+                            "UPDATE guests SET status = 'active', id_card = ?, updated_at = ? WHERE guest_id = ?",
+                            (idv, now, gid),
+                        )
+                    elif cur["status"] != "active":
                         conn.execute("UPDATE guests SET status = 'active', updated_at = ? WHERE guest_id = ?", (now, gid))
                     skipped_locked += 1
                 else:
@@ -1988,6 +2110,8 @@ class LogisticsStore:
                         """
                         UPDATE guests
                         SET status = 'active',
+                            name = CASE WHEN ? != '' THEN ? ELSE name END,
+                            dept = CASE WHEN ? != '' THEN ? ELSE dept END,
                             gender = CASE WHEN ? != '' THEN ? ELSE gender END,
                             mobile = CASE WHEN ? != '' THEN ? ELSE mobile END,
                             id_card = CASE WHEN ? != '' THEN ? ELSE id_card END,
@@ -1998,7 +2122,7 @@ class LogisticsStore:
                             updated_at = ?
                         WHERE guest_id = ?
                         """,
-                        (sex, sex, mob, mob, idv, idv, 1 if staff_col else 0, is_staff, diet, diet, inviter, inviter, inviter_phone, inviter_phone, now, gid),
+                        (nm, nm, dp, dp, sex, sex, mob, mob, idv, idv, 1 if staff_col else 0, is_staff, diet, diet, inviter, inviter, inviter_phone, inviter_phone, now, gid),
                     )
                     updated += 1
                 if gid not in master_guest_id_set:
@@ -2082,10 +2206,14 @@ class LogisticsStore:
                     "synced_at": now,
                 },
             )
+            self._save_meta_json(conn, "pending_mass_sync", None)
+            self._save_meta_json(conn, "last_sync_warning", "")
             self._save_meta_json(conn, "synced_at", now)
             if int(master_version or 0) > 0:
                 self._save_meta_json(conn, "synced_master_version", int(master_version))
         return {
+            "blocked": False,
+            "backup_path": backup_path,
             "added": added,
             "updated": updated,
             "auto_cancelled": auto_cancelled,
@@ -3474,6 +3602,8 @@ class LogisticsStore:
                         gname = g_rows[gid].get("name") or gid
                         raise ValueError(f"「{gname}」在已封账日期（{sealed_hit[0]}）存在历史房态，不能直接归档移除，请先解封或仅标记未成行")
 
+            # Create WAL-safe snapshot before destructive archive
+            self.backup_db(task_id, reason="archive", conn=conn)
             affected_rids: set[str] = set()
             valid_set = set(valid_ids)
             for st_row in conn.execute("SELECT stay_id, room_id, guest_id FROM room_stays").fetchall():
@@ -6619,6 +6749,10 @@ class LogisticsStore:
             raw_mixed_approvals = self._load_meta_json(conn, "mixed_gender_approvals", {})
             if not isinstance(raw_mixed_approvals, dict):
                 raw_mixed_approvals = {}
+            pending_mass_sync = self._load_meta_json(conn, "pending_mass_sync", None)
+            if not isinstance(pending_mass_sync, dict):
+                pending_mass_sync = None
+            last_sync_warning = self._load_meta_json(conn, "last_sync_warning", "")
             guest_trip_windows, timeline_days = self._compute_guest_trip_windows(guests, trips, room_stays)
             mixed_gender_approvals, approvals_changed = self._prune_mixed_gender_approvals(
                 raw_mixed_approvals, rooms, room_stays, guests, timeline_days
@@ -6788,6 +6922,8 @@ class LogisticsStore:
             "master_reconcile": master_reconcile,
             "master_sync_alerts": pending_sync_alerts,
             "master_backfill_queue": pending_backfill_queue,
+            "pending_mass_sync": pending_mass_sync,
+            "last_sync_warning": str(last_sync_warning or ""),
             "synced_at": str(synced_at or ""),
             "timeline_days": timeline_days,
             "guest_trip_windows": guest_trip_windows,

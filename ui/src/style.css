@@ -9729,3 +9729,51 @@ html.theme-animating * {
   color: var(--text-2);
   margin-bottom: 6px;
 }
+
+/* v1.1.50 Production Guardrails: Mass-Diff Sync Warning & Confirmation Card */
+.hero-corner-ico.is-sync-warn {
+  color: #f59e0b;
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.12);
+}
+.hero-corner-ico.is-sync-warn:hover {
+  color: #fbbf24;
+  border-color: rgba(245, 158, 11, 0.85);
+  background: rgba(245, 158, 11, 0.2);
+}
+.proj-sync-pill.is-warn {
+  border-color: rgba(245, 158, 11, 0.6);
+  color: #fbbf24;
+}
+.lg-mass-sync-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  background: rgba(245, 158, 11, 0.1);
+}
+.lg-mass-sync-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.lg-mass-sync-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #fbbf24;
+}
+[data-scheme="light"] .lg-mass-sync-title {
+  color: #b45309;
+}
+.lg-mass-sync-warn {
+  padding: 7px 10px;
+  margin-bottom: 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  background: rgba(245, 158, 11, 0.08);
+  color: var(--text-1);
+}

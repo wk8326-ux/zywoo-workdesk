@@ -2930,8 +2930,17 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
             )
         raise ValueError("自动粗排仅支持 rooms 或 meals")
 
-    def check_and_sync_master(self, task_id: str, *, force: bool = False) -> dict[str, Any]:
-        """Check bound master Excel mtime; if changed (or force=True), SSOT-sync guests & trips and refresh master row_count."""
+    def check_and_sync_master(
+        self,
+        task_id: str,
+        *,
+        force: bool = False,
+        allow_mass_change: bool = False,
+    ) -> dict[str, Any]:
+        """Check bound master Excel mtime; if changed (or force=True), SSOT-sync guests & trips with WPS retry and >20 diff guard."""
+        import time as _time
+        import zipfile as _zipfile
+
         with self._tasks_lock():
             task = self.get_task(task_id)
             if task is None:
@@ -2951,9 +2960,41 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
         with self.logistics._connect(task_id) as conn:
             last_mtime = int(self.logistics._load_meta_json(conn, "last_master_mtime_ns", 0) or 0)
             has_baseline = self.logistics._load_meta_json(conn, "master_sync_baseline", None) is not None
-        if not force and has_baseline and last_mtime > 0 and cur_mtime == last_mtime:
+        if not force and not allow_mass_change and has_baseline and last_mtime > 0 and cur_mtime == last_mtime:
             return {"changed": False, "mtime_ns": cur_mtime}
-        sync_g = self.logistics.sync_guests_from_master(task_id, mp_obj, master_version=latest_v)
+
+        sync_g = None
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                sync_g = self.logistics.sync_guests_from_master(
+                    task_id, mp_obj, master_version=latest_v, allow_mass_change=bool(allow_mass_change)
+                )
+                last_exc = None
+                break
+            except (PermissionError, _zipfile.BadZipFile) as exc:
+                last_exc = exc
+                if attempt == 0:
+                    _time.sleep(0.3)
+        if last_exc is not None or sync_g is None:
+            warn_msg = f"总表「{mp_obj.name}」正被 WPS/Excel 占用或写入中，请保存后点击刷新重试"
+            try:
+                with self.logistics._connect(task_id) as conn:
+                    self.logistics._save_meta_json(conn, "last_sync_warning", warn_msg)
+            except Exception:
+                pass
+            return {"changed": False, "warning": warn_msg, "mtime_ns": cur_mtime}
+
+        if sync_g.get("blocked"):
+            return {
+                "changed": False,
+                "blocked": True,
+                "reason": sync_g.get("reason") or "mass_diff",
+                "pending_mass_sync": sync_g.get("pending_mass_sync"),
+                "master_count": sync_g.get("master_count"),
+                "mtime_ns": cur_mtime,
+            }
+
         sync_t = self.logistics.sync_trips_from_master(
             task_id, mp_obj, start_at=start_at, due_at=due_at, task_title=task_title
         )
