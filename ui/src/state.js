@@ -151,6 +151,7 @@ export const state = {
   transferSelectedDayByTask: {},
   transferSelectedBlockByTask: {},
   transferPalette: (() => { try { return localStorage.getItem('zywoo_transfer_palette_v1') || 'violet'; } catch { return 'violet'; } })(),
+  transferChartZoom: 1,
   transferFleetModalOpen: false,
   transferPaletteMenuOpen: false,
   transferScatterOpenByTask: {},

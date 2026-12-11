@@ -3527,6 +3527,11 @@ class LogisticsStore:
             for gid in valid_ids:
                 conn.execute("UPDATE guests SET status = 'archived', updated_at = ? WHERE guest_id = ?", (now, gid))
                 archived.append(gid)
+            sync_alerts = self._load_meta_json(conn, "master_sync_alerts", [])
+            if isinstance(sync_alerts, list) and sync_alerts:
+                kept_alerts = [a for a in sync_alerts if str(a.get("guest_id") or "") not in valid_set]
+                if len(kept_alerts) != len(sync_alerts):
+                    self._save_meta_json(conn, "master_sync_alerts", kept_alerts)
             total_active = conn.execute("SELECT COUNT(*) FROM guests WHERE status = 'active'").fetchone()[0]
         return {
             "archived": archived,

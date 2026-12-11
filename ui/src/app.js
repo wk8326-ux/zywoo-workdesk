@@ -2307,6 +2307,21 @@ document.addEventListener('click', async (ev) => {
       break;
     }
 
+    case 'tf-zoom': {
+      const delta = Number(target.getAttribute('data-delta') || 0);
+      if (!delta) return;
+      const cur = Number(state.transferChartZoom || 1);
+      state.transferChartZoom = Math.round(Math.max(0.6, Math.min(2.2, cur + delta)) * 100) / 100;
+      render();
+      break;
+    }
+
+    case 'tf-zoom-reset': {
+      state.transferChartZoom = 1;
+      render();
+      break;
+    }
+
     case 'tf-select-day': {
       const tid = target.getAttribute('data-id');
       const day = target.getAttribute('data-day') || '';
@@ -6315,13 +6330,32 @@ window.addEventListener('focus', () => {
 })();
 
 
-/* Rooms Hotel Tabs horizontal wheel scroll (v1.1.25) */
+/* Rooms Hotel Tabs horizontal wheel scroll (v1.1.25) & Transfers chart wheel zoom (v1.1.49) */
 document.addEventListener('wheel', (e) => {
   const tabs = e.target?.closest?.('.rm2-hotel-tabs');
-  if (!tabs || tabs.scrollWidth <= tabs.clientWidth) return;
-  if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+  if (tabs && tabs.scrollWidth > tabs.clientWidth && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
     tabs.scrollLeft += e.deltaY;
     e.preventDefault();
+    return;
+  }
+  const tfCanvas = e.target?.closest?.('[data-tf-zoom-canvas="1"]');
+  if (tfCanvas && !e.shiftKey && Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
+    e.preventDefault();
+    const cur = Number(state.transferChartZoom || 1);
+    const step = e.deltaY < 0 ? 0.1 : -0.1;
+    const next = Math.round(Math.max(0.6, Math.min(2.2, cur + step)) * 100) / 100;
+    if (next !== cur) {
+      const plot = tfCanvas.querySelector('.tf-plot-area');
+      const prevRatio = plot && plot.scrollWidth > plot.clientWidth
+        ? plot.scrollLeft / (plot.scrollWidth - plot.clientWidth)
+        : 0;
+      state.transferChartZoom = next;
+      render();
+      const newPlot = document.querySelector('[data-tf-zoom-canvas="1"] .tf-plot-area');
+      if (newPlot && newPlot.scrollWidth > newPlot.clientWidth) {
+        newPlot.scrollLeft = prevRatio * (newPlot.scrollWidth - newPlot.clientWidth);
+      }
+    }
   }
 }, { passive: false });
 

@@ -8977,40 +8977,48 @@ html.theme-animating * {
 .tf-kpi-val { font-size: 18px; font-weight: 700; color: var(--text-1); display: flex; align-items: baseline; gap: 6px; }
 .tf-kpi-warn { font-size: 11px; font-weight: 600; color: #ef4444; }
 
-.tf-chart-shell { background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+.tf-chart-shell { background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; min-width: 0; overflow: hidden; }
 .tf-chart-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+.tf-chart-head-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .tf-chart-title { display: flex; align-items: center; gap: 8px; font-size: 13.5px; font-weight: 600; color: var(--text-1); flex-wrap: wrap; }
 .tf-chart-hint { font-size: 11.5px; font-weight: 400; color: var(--text-3); }
 .tf-legend { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 11px; color: var(--text-2); }
 .tf-legend-item { display: inline-flex; align-items: center; gap: 4px; }
 .tf-swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
 
-.tf-div-chart { display: grid; grid-template-columns: 42px 1fr; gap: 8px; align-items: stretch; overflow-x: auto; }
+.tf-zoom-ctrl { display: inline-flex; align-items: center; gap: 2px; border: 1px solid var(--border); border-radius: 6px; padding: 1px 2px; background: var(--bg-canvas); }
+.tf-zoom-btn { width: 22px; height: 22px; border: none; border-radius: 4px; background: transparent; color: var(--text-2); font-size: 13px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.tf-zoom-btn:hover:not(:disabled) { background: var(--bg-card-hover); color: var(--text-1); }
+.tf-zoom-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.tf-zoom-pct { border: none; background: transparent; color: var(--text-2); font-size: 11px; padding: 0 5px; height: 22px; border-radius: 4px; cursor: pointer; }
+.tf-zoom-pct:hover { background: var(--bg-card-hover); color: var(--text-1); }
+
+.tf-div-chart { display: grid; grid-template-columns: 42px minmax(0, 1fr); gap: 8px; align-items: stretch; overflow: hidden; }
 .tf-y-axis { display: flex; flex-direction: column; justify-content: space-between; text-align: right; padding-right: 4px; font-size: 11px; color: var(--text-3); user-select: none; }
-.tf-y-half { height: 196px; display: flex; flex-direction: column; justify-content: space-between; }
+.tf-y-half { height: calc(196px * var(--tf-zoom, 1)); display: flex; flex-direction: column; justify-content: space-between; }
 .tf-y-mid { height: 28px; display: flex; align-items: center; justify-content: flex-end; font-weight: 600; color: var(--text-2); }
 .tf-y-tag { font-size: 10px; font-weight: 600; padding: 1px 4px; border-radius: 4px; align-self: flex-end; }
 .tf-y-tag.is-arr { color: #a78bfa; background: rgba(123,94,242,0.16); }
 .tf-y-tag.is-dep { color: var(--text-2); background: rgba(148,163,184,0.14); }
 
-.tf-plot-area { display: flex; justify-content: center; min-width: 0; }
-.tf-cols-grid { display: flex; align-items: stretch; gap: 14px; }
-.tf-cols-grid.is-day-grid { gap: 12px; }
-.tf-col-item { display: flex; flex-direction: column; align-items: center; width: 62px; flex-shrink: 0; }
-.tf-col-item.is-day-col { width: 54px; }
-.tf-half-zone { height: 196px; width: 100%; display: flex; flex-direction: column; align-items: center; padding: 4px 0; }
+.tf-plot-area { display: flex; justify-content: flex-start; min-width: 0; overflow-x: auto; overflow-y: hidden; padding: 0 16px 6px 4px; }
+.tf-cols-grid { display: flex; align-items: stretch; gap: calc(14px * var(--tf-zoom, 1)); margin: 0 auto; }
+.tf-cols-grid.is-day-grid { gap: calc(12px * var(--tf-zoom, 1)); }
+.tf-col-item { display: flex; flex-direction: column; align-items: center; width: calc(62px * var(--tf-zoom, 1)); flex-shrink: 0; }
+.tf-col-item.is-day-col { width: calc(54px * var(--tf-zoom, 1)); }
+.tf-half-zone { height: calc(196px * var(--tf-zoom, 1)); width: 100%; display: flex; flex-direction: column; align-items: center; padding: 4px 0; }
 .tf-half-zone.is-top { justify-content: flex-end; }
 .tf-half-zone.is-bottom { justify-content: flex-start; }
 .tf-zone-total { font-size: 11px; font-weight: 500; color: var(--text-2); margin: 4px 0; min-height: 15px; }
-.tf-axis-mid-btn { width: 100%; height: 28px; display: flex; align-items: center; justify-content: center; gap: 3px; border: none; background: transparent; color: var(--text-2); font-size: 12px; font-weight: 500; cursor: pointer; }
+.tf-axis-mid-btn { width: 100%; height: 28px; display: flex; align-items: center; justify-content: center; gap: 3px; border: none; background: transparent; color: var(--text-2); font-size: 12px; font-weight: 500; cursor: pointer; white-space: nowrap; }
 .tf-axis-mid-btn:hover { color: var(--text-1); }
 .tf-axis-mid-btn.is-static { cursor: default; }
 .tf-axis-sub { font-size: 10px; color: var(--text-3); font-weight: 400; }
 
-.tf-stack-col { display: flex; flex-direction: column; align-items: stretch; gap: 3px; width: 54px; }
+.tf-stack-col { display: flex; flex-direction: column; align-items: stretch; gap: 3px; width: calc(54px * var(--tf-zoom, 1)); }
 .tf-half-zone.is-top .tf-stack-col { flex-direction: column-reverse; }
 .tf-half-zone.is-bottom .tf-stack-col { flex-direction: column; }
-.tf-stack-col.is-day { width: 46px; }
+.tf-stack-col.is-day { width: calc(46px * var(--tf-zoom, 1)); }
 
 .tf-seg { width: 100%; border-radius: 5px; border: none; padding: 0; display: flex; align-items: center; justify-content: center; cursor: pointer; min-height: 12px; transition: transform 140ms cubic-bezier(0.25, 0.1, 0.25, 1), opacity 140ms cubic-bezier(0.25, 0.1, 0.25, 1); }
 .tf-seg:hover { transform: translateY(-1px) scale(1.03); z-index: 3; }
@@ -9023,7 +9031,7 @@ html.theme-animating * {
 .tf-inspector { background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
 .tf-insp-empty { padding: 44px 18px; text-align: center; color: var(--text-3); display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
 .tf-insp-empty strong { color: var(--text-2); font-size: 13px; }
-.tf-insp-head { padding: 12px 14px; border-bottom: 1px solid var(--border); background: var(--bg-elevated)); }
+.tf-insp-head { padding: 12px 14px; border-bottom: 1px solid var(--border); background: var(--bg-elevated); }
 .tf-insp-title-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
 .tf-insp-title { display: flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 700; color: var(--text-1); }
 .tf-insp-sub { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); flex-wrap: wrap; }
@@ -9046,7 +9054,7 @@ html.theme-animating * {
 .tf-fleet-chip { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg-input); color: var(--text-2); font-size: 11.5px; cursor: pointer; }
 .tf-fleet-chip.is-picked { border-color: var(--accent); background: rgba(94,106,210,0.2); color: var(--text-1); font-weight: 600; }
 .tf-fleet-seats { font-size: 10.5px; color: var(--text-3); }
-.tf-cap-bar { font-size: 11.5px; padding: 5px 8px; border-radius: 6px; background: var(--bg-elevated)); color: var(--text-2); }
+.tf-cap-bar { font-size: 11.5px; padding: 5px 8px; border-radius: 6px; background: var(--bg-elevated); color: var(--text-2); }
 .tf-cap-bar.is-ok { background: rgba(16,185,129,0.14); color: #10b981; }
 .tf-cap-bar.is-over { background: rgba(239,68,68,0.16); color: #ef4444; font-weight: 600; }
 
@@ -9675,16 +9683,16 @@ html.theme-animating * {
 }
 
 
-.hero-live-sync {
+.hero-chip-count {
+  font-size: 11px;
+  color: var(--text-3);
+  padding-left: 4px;
+  border-left: 1px solid var(--border);
+}
+.hero-cta-actions {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 3px 9px;
-  border-radius: 999px;
-  font-size: 12px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  color: var(--text-2);
 }
 
 

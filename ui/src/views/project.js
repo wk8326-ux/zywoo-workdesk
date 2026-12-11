@@ -471,38 +471,35 @@ export function renderProjectView() {
               data-id="${esc(project.id)}"
             >${renderMarkdownLite(activeSummary.text)}</div>
 
-            ${primaryMaster ? `
+            ${primaryMaster ? (() => {
+              const lb = state.logisticsBoards?.[project.id];
+              const rec = lb?.master_reconcile;
+              const liveMasterCnt = rec?.has_baseline ? Number(rec.master_count || 0) : Number(primaryMaster.row_count || 0);
+              const liveActiveCnt = lb ? Number(lb.counts?.active_guests ?? 0) : null;
+              const liveCancelledCnt = lb ? Math.max(0, Number(lb.counts?.total_guests ?? 0) - Number(lb.counts?.active_guests ?? 0)) : 0;
+              const chipTip = liveActiveCnt !== null
+                ? `总表 ${liveMasterCnt} 人 · 有效 ${liveActiveCnt} 人${liveCancelledCnt > 0 ? `（未成行 ${liveCancelledCnt}）` : ''}`
+                : '单击打开本地总表';
+              return `
               <div class="hero-cta-row">
-                <button type="button" class="hero-output-chip" data-action="${lanGuest ? 'download-master-table' : 'open-local-path'}" data-id="${esc(project.id)}" data-idx="0" data-path="${esc(primaryMaster.path)}">
+                <button type="button" class="hero-output-chip" data-action="${lanGuest ? 'download-master-table' : 'open-local-path'}" data-id="${esc(project.id)}" data-idx="0" data-path="${esc(primaryMaster.path)}" data-tip="${esc(chipTip)}">
                   <span class="chip-ico">${icon('sheet')}</span>
                   <span>${lanGuest ? '下载最新总表 · ' : ''}${esc(primaryMaster.name || baseName(primaryMaster.path))}</span>
+                  ${liveMasterCnt > 0 ? `<span class="hero-chip-count tabular">${liveMasterCnt}人</span>` : ''}
                   <span class="chip-ext">${icon('external')}</span>
                 </button>
-                ${(() => {
-                  const lb = state.logisticsBoards?.[project.id];
-                  const rec = lb?.master_reconcile;
-                  const liveMasterCnt = rec?.has_baseline ? Number(rec.master_count || 0) : Number(primaryMaster.row_count || 0);
-                  const liveActiveCnt = lb ? Number(lb.counts?.active_guests ?? 0) : null;
-                  const liveCancelledCnt = lb ? Math.max(0, Number(lb.counts?.total_guests ?? 0) - Number(lb.counts?.active_guests ?? 0)) : 0;
-                  return `
-                    <span class="hero-live-sync tabular">
-                      ${liveMasterCnt > 0 ? `总表实时 <strong>${liveMasterCnt}</strong> 人` : '总表待同步'}
-                      ${liveActiveCnt !== null ? ` · 有效 <strong>${liveActiveCnt}</strong> 人${liveCancelledCnt > 0 ? `（未成行 ${liveCancelledCnt}）` : ''}` : ''}
-                    </span>
-                    ${!lanGuest ? `
-                      <button type="button" class="btn-secondary btn-xs" data-action="sync-master-live" data-id="${esc(project.id)}" data-tip="立即读取本地总表并同步到总览与行程表">
-                        ${icon('refresh')} <span>刷新同步</span>
-                      </button>
-                    ` : ''}
-                  `;
-                })()}
                 ${!lanGuest ? `
-                  <button type="button" class="hero-corner-ico" data-action="open-project-drawer" data-id="${esc(project.id)}" data-tab="report" data-tip="查看轮次变更总账">
-                    ${icon('history')}
-                  </button>
+                  <div class="hero-cta-actions">
+                    <button type="button" class="hero-corner-ico" data-action="sync-master-live" data-id="${esc(project.id)}" data-tip="刷新同步本地总表">
+                      ${icon('refresh')}
+                    </button>
+                    <button type="button" class="hero-corner-ico" data-action="open-project-drawer" data-id="${esc(project.id)}" data-tab="report" data-tip="查看轮次变更总账">
+                      ${icon('history')}
+                    </button>
+                  </div>
                 ` : ''}
-              </div>
-            ` : ''}
+              </div>`;
+            })() : ''}
           </article>
         ` : ''}
       </section>

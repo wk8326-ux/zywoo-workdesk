@@ -690,9 +690,21 @@ function renderSegBlock(projectId, blk, heightPx, palette, { isSelected = false,
   `;
 }
 
+function renderTransferZoomCtrl(zoom) {
+  const pct = Math.round(zoom * 100);
+  return `
+    <div class="tf-zoom-ctrl" data-tip="支持在图表区滚动鼠标滚轮缩放">
+      <button type="button" class="tf-zoom-btn" data-action="tf-zoom" data-delta="-0.15" ${zoom <= 0.61 ? 'disabled' : ''} title="缩小">−</button>
+      <button type="button" class="tf-zoom-pct tabular" data-action="tf-zoom-reset" title="重置缩放">${pct}%</button>
+      <button type="button" class="tf-zoom-btn" data-action="tf-zoom" data-delta="0.15" ${zoom >= 2.19 ? 'disabled' : ''} title="放大">+</button>
+    </div>
+  `;
+}
+
 function renderOverviewChart(projectId, model, palette) {
+  const zoom = Math.max(0.6, Math.min(2.2, Number(state.transferChartZoom || 1)));
   const maxHalf = Math.max(1, ...model.days.map((d) => Math.max(d.arrTotal, d.depTotal)));
-  const pxPerPerson = 156 / maxHalf;
+  const pxPerPerson = (156 * zoom) / maxHalf;
   const midTick = Math.max(1, Math.round(maxHalf / 2));
 
   return `
@@ -702,17 +714,20 @@ function renderOverviewChart(projectId, model, palette) {
           <span>接送机总视图</span>
           <span class="tf-chart-hint">横轴上方接机、下方送机 · 点击日期柱或体块进入分视图派车</span>
         </div>
-        <div class="tf-legend">
-          ${model.rankedStations.map((st, idx) => {
-            const stop = palette.stops[Math.min(3, idx)];
-            return `<span class="tf-legend-item"><i class="tf-swatch" style="background:${stop.solid}"></i>${esc(st)}</span>`;
-          }).join('')}
-          <span class="tf-legend-item"><i class="tf-swatch" style="background:${palette.stops[1].solid}"></i>已安排</span>
-          <span class="tf-legend-item"><i class="tf-swatch" style="background:repeating-linear-gradient(-45deg,${palette.stops[1].solid},${palette.stops[1].solid} 2px,${palette.stops[1].dim} 2px,${palette.stops[1].dim} 4px)"></i>待排车</span>
+        <div class="tf-chart-head-right">
+          <div class="tf-legend">
+            ${model.rankedStations.map((st, idx) => {
+              const stop = palette.stops[Math.min(3, idx)];
+              return `<span class="tf-legend-item"><i class="tf-swatch" style="background:${stop.solid}"></i>${esc(st)}</span>`;
+            }).join('')}
+            <span class="tf-legend-item"><i class="tf-swatch" style="background:${palette.stops[1].solid}"></i>已安排</span>
+            <span class="tf-legend-item"><i class="tf-swatch" style="background:repeating-linear-gradient(-45deg,${palette.stops[1].solid},${palette.stops[1].solid} 2px,${palette.stops[1].dim} 2px,${palette.stops[1].dim} 4px)"></i>待排车</span>
+          </div>
+          ${renderTransferZoomCtrl(zoom)}
         </div>
       </div>
 
-      <div class="tf-div-chart">
+      <div class="tf-div-chart" data-tf-zoom-canvas="1" style="--tf-zoom:${zoom.toFixed(2)}">
         <div class="tf-y-axis tabular">
           <div class="tf-y-half">
             <span>+${maxHalf}</span>
@@ -1016,8 +1031,9 @@ function renderDaySplitView(projectId, dayObj, dayIdx, model, palette) {
     };
   }).filter((sl) => sl.key !== 'tbd' || sl.arr.length > 0 || sl.dep.length > 0);
 
+  const zoom = Math.max(0.6, Math.min(2.2, Number(state.transferChartZoom || 1)));
   const maxHalf = Math.max(1, ...slotCols.map((c) => Math.max(c.arrTotal, c.depTotal)));
-  const pxPerPerson = 152 / maxHalf;
+  const pxPerPerson = (152 * zoom) / maxHalf;
   const midTick = Math.max(1, Math.round(maxHalf / 2));
 
   return `
@@ -1032,10 +1048,13 @@ function renderDaySplitView(projectId, dayObj, dayIdx, model, palette) {
               <button type="button" class="tf-step-btn" ${!hasNext ? 'disabled' : ''} data-action="tf-step-day" data-id="${esc(projectId)}" data-dir="1" title="后一天">›</button>
             </div>
           </div>
-          <span class="tf-chart-hint tabular">接机 +${dayObj.arrTotal} 人 · 送机 -${dayObj.depTotal} 人</span>
+          <div class="tf-chart-head-right">
+            <span class="tf-chart-hint tabular">接机 +${dayObj.arrTotal} · 送机 -${dayObj.depTotal}</span>
+            ${renderTransferZoomCtrl(zoom)}
+          </div>
         </div>
 
-        <div class="tf-div-chart">
+        <div class="tf-div-chart" data-tf-zoom-canvas="1" style="--tf-zoom:${zoom.toFixed(2)}">
           <div class="tf-y-axis tabular">
             <div class="tf-y-half">
               <span>+${maxHalf}</span>
