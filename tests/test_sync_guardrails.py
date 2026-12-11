@@ -312,3 +312,38 @@ def test_mid_trip_hotel_switch_no_false_mismatch_and_exact_overcap():
     hotels_cfg = [{"id": "h_a", "name": "客户酒店"}, {"id": "h_b", "name": "测试酒店3"}]
     oc = LogisticsStore._scan_hotel_capacity_conflicts(hotels_cfg, tight_rooms, guests, windows, timeline_days, stays=stays)
     assert oc == []
+
+
+def test_self_travel_parsing_skips_worker_and_exempts_transfer():
+    from server.domains.logistics import (
+        _parse_raw_trip_cell,
+        _trip_needs_schedule_fill,
+        _extract_transfer_leg_info,
+        _split_transport_codes,
+    )
+
+    p1 = _parse_raw_trip_cell("2026-12-24 14:30", "自驾前往", "", direction="arrival")
+    assert p1["parse_status"] == "clean"
+    assert p1["transport_no"] == "自驾"
+    assert p1["trip_time"] == "14:30"
+    assert p1["route"] == "自行安排"
+    assert _split_transport_codes(p1["transport_no"]) == []
+    assert _trip_needs_schedule_fill(p1) is False
+
+    p2 = _parse_raw_trip_cell("12月25日 下午", "自行前往", "", direction="arrival", default_year=2026)
+    assert p2["parse_status"] == "clean"
+    assert p2["trip_date"] == "2026-12-25"
+    assert p2["transport_no"] == "自行前往"
+    assert p2["trip_time"] == "下午"
+
+    day, code, eff_time, station = _extract_transfer_leg_info({
+        "direction": "arrival",
+        "trip_date": "2026-12-24",
+        "transport_no": "自驾",
+        "trip_time": "14:30",
+        "route": "",
+    })
+    assert day == "2026-12-24"
+    assert code == "自驾"
+    assert eff_time == "14:30"
+    assert station == "自行安排"

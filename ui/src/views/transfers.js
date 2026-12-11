@@ -107,6 +107,11 @@ function extractLegDayOffset(timeSeg) {
   return 0;
 }
 
+const SELF_TRAVEL_RE = /^(自驾|自行前往|自行到达|自行返程|自行返回|自行安排|自行打车|包车|拼车|顺风车|大巴|长途车|客车|汽车|班车|当地|本地|同城|市内|不用接|无需接|不用送|无需送|免接送)$/;
+function isSelfTravelCode(rawNo) {
+  return SELF_TRAVEL_RE.test(String(rawNo || '').trim());
+}
+
 function resolvePrimaryTransferLeg(tr) {
   const direction = tr?.direction === 'departure' ? 'departure' : 'arrival';
   let day = String(tr?.trip_date || '').trim();
@@ -160,8 +165,10 @@ function resolvePrimaryTransferLeg(tr) {
     }
   }
   if (!station && term) station = term.slice(0, 18);
+  const isSelfTravel = isSelfTravelCode(rawNo);
   if (!station) {
-    if (/^(?:[GDCZK]\d+|[TVNYSL]\d{2,})/.test(code)) station = '高铁/火车站';
+    if (isSelfTravel) station = '自行安排';
+    else if (/^(?:[GDCZK]\d+|[TVNYSL]\d{2,})/.test(code)) station = '高铁/火车站';
     else if (code) station = '机场';
     else station = '待定站点';
   }
@@ -172,6 +179,7 @@ function resolvePrimaryTransferLeg(tr) {
     code: code || '未填车次',
     effTime,
     station,
+    isSelfTravel,
     isConnecting,
     connectingRaw: isConnecting ? (legs.length > 1 ? legs.map((l) => l.code).filter(Boolean).join(' → ') : rawNo) : '',
   };
@@ -234,8 +242,9 @@ export function getBlockDraft(blk) {
   const cached = state.transferDraftByBlock?.[blk.id];
   if (cached) return cached;
   const pl = blk.plan || {};
+  const defMode = blk.isSelfTravel ? 'self' : 'bus';
   return {
-    mode: pl.mode || 'bus',
+    mode: pl.mode || defMode,
     bus_ids: Array.isArray(pl.bus_ids) ? pl.bus_ids.slice() : [],
     custom_vehicle: pl.custom_vehicle || '',
     depart_time: pl.depart_time || '',
@@ -458,6 +467,7 @@ export function buildTransferModel(board) {
         code: leg.code,
         time: leg.effTime,
         slotKey: getTimeSlotKey(leg.effTime),
+        isSelfTravel: Boolean(leg.isSelfTravel),
         guests: [],
         guestIds: new Set(),
         guestConnecting: {},
@@ -500,7 +510,7 @@ export function buildTransferModel(board) {
 
   const blocks = Array.from(blockMap.values()).map((blk) => {
     const plan = plans[blk.id] || null;
-    const mode = plan?.mode || '';
+    const mode = plan?.mode || (blk.isSelfTravel ? 'self' : '');
     const busIds = Array.isArray(plan?.bus_ids) ? plan.bus_ids.filter((id) => fleetMap[id]) : [];
     const totalSeats = busIds.reduce((acc, id) => acc + Number(fleetMap[id]?.seats || 0), 0);
     let ridersCount = 0;
@@ -511,12 +521,13 @@ export function buildTransferModel(board) {
       else ridersCount += 1;
     }
     const isAssigned = Boolean(
-      plan && (
+      (blk.isSelfTravel && !plan) ||
+      (plan && (
         mode === 'self' ||
         mode === 'host' ||
         mode === 'car' ||
         (mode === 'bus' && (busIds.length > 0 || String(plan.custom_vehicle || '').trim()))
-      )
+      ))
     );
     const tier = stationTierMap[blk.station] ?? 3;
     const vehicleLabel = mode === 'bus'

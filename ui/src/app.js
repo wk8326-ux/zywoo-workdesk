@@ -3189,6 +3189,18 @@ document.addEventListener('click', async (ev) => {
       break;
     }
 
+    case 'set-trip-self-travel': {
+      const lbl = target.getAttribute('data-label') || '自行前往';
+      if (state.tripEditModal) {
+        state.tripEditModal.transport_no = lbl;
+        if (!String(state.tripEditModal.route || '').trim()) {
+          state.tripEditModal.route = '自行安排';
+        }
+        render();
+      }
+      break;
+    }
+
     case 'save-trip-edit-modal': {
       const tid = target.getAttribute('data-id');
       const tm = state.tripEditModal;

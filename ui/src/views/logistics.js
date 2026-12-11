@@ -2427,9 +2427,12 @@ export function renderLogisticsSubView(project, activeTab) {
                     const badge = off > 0 ? `<span class="lg-day-plus" data-tip="跨天到达：${esc(arrD || `+${off}天`)}">+${off}</span>` : '';
                     return `${esc(dStr || '—')}${badge}`;
                   })();
+              const isSelfNo = /^(自驾|自行前往|自行安排|包车|大巴|当地|无需接送)$/.test(String(r.tr?.transport_no || '').trim());
               const noCellHtml = hasMultiLegs
                 ? `<div class="lg-leg-list">${legs.map((lg) => `<div class="lg-leg-line ${lg.is_primary ? 'is-primary' : 'is-transit'}">${esc(lg.code || '—')}</div>`).join('')}</div>`
-                : (r.tr?.transport_no ? esc(r.tr.transport_no) : (r.isDirty ? '<span class="lg-dirty-tag">待清洗</span>' : (r.isPendingTicket ? '<span class="lg-pending-tag">待出票</span>' : '<span class="meta-caption">未填</span>')));
+                : (r.tr?.transport_no
+                  ? (isSelfNo ? `<span class="lg-self-tag">${esc(r.tr.transport_no)}</span>` : esc(r.tr.transport_no))
+                  : (r.isDirty ? '<span class="lg-dirty-tag">待清洗</span>' : (r.isPendingTicket ? '<span class="lg-pending-tag">待出票</span>' : '<span class="meta-caption">未填</span>')));
               return `
               <tr class="${r.att === 'cancelled' ? 'is-cancelled-row' : ''} ${r.hasConflict ? 'is-conflict-row' : ''}">
                 <td class="lg-nowrap">
@@ -2554,8 +2557,13 @@ function renderTripEditModal(project, board) {
               <input type="date" class="rm2-input tabular" data-te-field="trip_date" value="${esc(tm.trip_date || '')}" />
             </label>
             <label>
-              <span>航班 / 车次号</span>
-              <input type="text" class="rm2-input tabular" data-te-field="transport_no" value="${esc(tm.transport_no || '')}" placeholder="如 CA1234 / G123" />
+              <span style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                <span>航班 / 车次号（无票可点右侧快捷切换）</span>
+                <span class="lg-te-quick">
+                  ${['自行前往', '自驾', '包车', '当地'].map((lbl) => `<button type="button" class="btn-ghost-xs ${tm.transport_no === lbl ? 'is-active' : ''}" data-action="set-trip-self-travel" data-label="${lbl}">${lbl}</button>`).join('')}
+                </span>
+              </span>
+              <input type="text" class="rm2-input tabular" data-te-field="transport_no" value="${esc(tm.transport_no || '')}" placeholder="如 CA1234 / G123，或填 自行前往 / 自驾" />
             </label>
             <label>
               <span>时刻（如 14:35）</span>

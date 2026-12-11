@@ -83,6 +83,52 @@ _DATE_MD_RE = re.compile(r"(?<!\d)(\d{1,2})[月\-/.](\d{1,2})日?(?!\d)")
 _TIME_HM_RE = re.compile(r"(?<!\d)([01]?\d|2[0-3])[:：点]([0-5]\d)(?!\d)")
 _ROUTE_RE = re.compile(r"([\u4e00-\u9fff]{2,6}(?:T\d)?)\s*(?:[-—–→到至飞往]+)\s*([\u4e00-\u9fff]{2,6}(?:T\d)?)")
 _PENDING_TICKET_WORDS = ("统一安排", "待定", "未定", "自费", "暂定", "未出票", "待出票", "出发", "返程", "到达")
+_SELF_TRAVEL_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("自驾", ("自驾", "开车", "私家车")),
+    ("包车", ("包车", "拼车", "顺风车")),
+    ("大巴", ("大巴", "长途车", "客车", "汽车", "班车")),
+    ("当地", ("当地", "本地", "同城", "市内")),
+    ("自行前往", ("自行前往", "自行到达", "自行返程", "自行返回", "自行安排", "自行打车", "自行", "不用接", "无需接", "不用送", "无需送", "免接送")),
+)
+_SELF_TRAVEL_LABELS = {lbl for lbl, _ in _SELF_TRAVEL_RULES} | {"自行安排", "无需接送"}
+_PERIOD_RE = re.compile(r"(清晨|凌晨|上午|早上|早间|中午|午间|下午|午后|傍晚|晚上|晚间|夜间)")
+
+
+def _detect_self_travel(text: str) -> str:
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    if any(u in s for u in ("待定", "未定", "暂定", "未出票", "待出票")):
+        return ""
+    for lbl, kws in _SELF_TRAVEL_RULES:
+        if any(kw in s for kw in kws):
+            return lbl
+    return ""
+
+
+def _is_self_travel_no(no: str) -> bool:
+    s = str(no or "").strip()
+    if not s:
+        return False
+    if s in _SELF_TRAVEL_LABELS:
+        return True
+    if _split_transport_codes(s):
+        return False
+    return bool(_detect_self_travel(s))
+
+
+def _extract_self_travel_time(text: str) -> str:
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    hms = _TIME_HM_RE.findall(s)
+    if hms:
+        formatted = [f"{int(h):02d}:{m}" for h, m in hms]
+        if len(formatted) >= 2:
+            return f"{formatted[0]}-{formatted[1]}"
+        return formatted[0]
+    pm = _PERIOD_RE.search(s)
+    return pm.group(1) if pm else ""
 
 
 def _col_letter_to_idx(letter: str) -> int | None:
@@ -339,6 +385,8 @@ def _effective_trip_date(tr: dict[str, Any]) -> tuple[str, int]:
 
 def _trip_needs_schedule_fill(tr: dict[str, Any]) -> bool:
     """True when trip_time or route is blank or still has unresolved '待查' placeholders."""
+    if _is_self_travel_no(str(tr.get("transport_no") or "")):
+        return False
     tm = str(tr.get("trip_time") or "").strip()
     rt = str(tr.get("route") or tr.get("terminal") or "").strip()
     return (not tm) or (not rt) or ("待查" in tm) or ("待查" in rt)
@@ -743,7 +791,8 @@ def _parse_raw_trip_cell(
                     ordered_codes.append(cd)
             transport_no = " / ".join(ordered_codes)
     else:
-        transport_no = ""
+        self_lbl = _detect_self_travel(combined)
+        transport_no = self_lbl if self_lbl else ""
         trip_date = _normalize_trip_date(
             combined,
             start_at=start_at,
@@ -751,9 +800,14 @@ def _parse_raw_trip_cell(
             default_year=default_year,
         )
 
-    # Strictly leave trip_time & route empty so Worker / 12306 populates uniform authoritative values
-    trip_time = ""
-    route = ""
+    # Strictly leave trip_time & route empty for flights/trains so Worker/12306 populates authoritative values;
+    # for self-travel (自驾/自行前往/当地), preserve any stated time/period and mark route as 自行安排.
+    if transport_no and _is_self_travel_no(transport_no):
+        trip_time = _extract_self_travel_time(combined)
+        route = "自行安排"
+    else:
+        trip_time = ""
+        route = ""
 
     if transport_no:
         parse_status = "clean"
@@ -986,7 +1040,9 @@ def _extract_transfer_leg_info(tr: dict[str, Any]) -> tuple[str, str, str, str]:
     if not station and term:
         station = term[:18]
     if not station:
-        if re.match(r"^(?:[GDCZK]\d+|[TVNYSL]\d{2,})", code):
+        if _is_self_travel_no(raw_no):
+            station = "自行安排"
+        elif re.match(r"^(?:[GDCZK]\d+|[TVNYSL]\d{2,})", code):
             station = "高铁/火车站"
         elif code:
             station = "机场"
@@ -3475,6 +3531,27 @@ class LogisticsStore:
                         default_year=default_year,
                         task_title=task_title,
                     )
+                    if parsed["transport_no"] and _is_self_travel_no(parsed["transport_no"]):
+                        new_dt = parsed["trip_date"] or norm_dt
+                        new_no = parsed["transport_no"]
+                        new_tm = parsed.get("trip_time") or cur_tm
+                        new_rt = parsed.get("route") or "自行安排"
+                        new_eta = f"{new_dt} {new_tm}".strip() if new_dt else ""
+                        conn.execute(
+                            "UPDATE trips SET trip_date = ?, transport_no = ?, legs_json = '[]', trip_time = ?, route = ?, terminal = '', eta = ?, parse_status = 'clean', updated_at = ? WHERE trip_id = ?",
+                            (new_dt, new_no, new_tm, new_rt, new_eta, now, tr["trip_id"]),
+                        )
+                        tr["trip_date"] = new_dt
+                        tr["transport_no"] = new_no
+                        tr["legs_json"] = "[]"
+                        tr["trip_time"] = new_tm
+                        tr["route"] = new_rt
+                        tr["terminal"] = ""
+                        tr["parse_status"] = "clean"
+                        healed_dirty += 1
+                        if new_dt != cur_dt:
+                            normalized_dates += 1
+                        continue
                     if parsed["transport_no"]:
                         new_legs = parsed.get("legs") or []
                         new_legs_json = json.dumps(new_legs, ensure_ascii=False)
@@ -7031,6 +7108,8 @@ class LogisticsStore:
                     is_asgn = True
                 elif m_t == "bus" and (pl_t.get("bus_ids") or str(pl_t.get("custom_vehicle") or "").strip()):
                     is_asgn = True
+            elif not is_asgn and _is_self_travel_no(str(tr.get("transport_no") or "")):
+                is_asgn = True
             if is_asgn:
                 if dir_t == "departure":
                     tf_assigned_dep.add(gid_tr)
