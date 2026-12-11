@@ -253,6 +253,97 @@ def _hhmm_to_minutes(tm: str) -> int | None:
     return None
 
 
+def _compute_train_day_offset(
+    stops: list[dict[str, Any]] | None,
+    dep_time: str = "",
+    arr_time: str = "",
+) -> int:
+    """Compute arrival day offset (+0, +1, +2, ...) by walking stop times sequentially."""
+    if isinstance(stops, list) and len(stops) >= 2:
+        day_offset = 0
+        prev_m: int | None = None
+        for st in stops:
+            if not isinstance(st, dict):
+                continue
+            for fld in ("arrive_time", "start_time"):
+                cur_m = _hhmm_to_minutes(str(st.get(fld) or "").strip())
+                if cur_m is None:
+                    continue
+                if prev_m is not None and cur_m < prev_m:
+                    day_offset += 1
+                prev_m = cur_m
+        if day_offset > 0 or prev_m is not None:
+            return day_offset
+    d_m = _hhmm_to_minutes(dep_time)
+    a_m = _hhmm_to_minutes(arr_time)
+    if d_m is not None and a_m is not None and a_m < d_m:
+        return 1
+    return 0
+
+
+def _format_time_span(dep_tm: str, arr_tm: str, day_offset: int = 0) -> str:
+    d_s = str(dep_tm or "").strip()
+    a_s = str(arr_tm or "").strip()
+    if d_s and a_s:
+        off = int(day_offset or 0)
+        if off <= 0:
+            d_m, a_m = _hhmm_to_minutes(d_s), _hhmm_to_minutes(a_s)
+            if d_m is not None and a_m is not None and a_m < d_m:
+                off = 1
+        return f"{d_s}-{a_s}(+{off})" if off > 0 else f"{d_s}-{a_s}"
+    return d_s
+
+
+def _extract_leg_day_offset(time_seg: str) -> int:
+    """Extract +N day offset from a single leg time string like '20:20-06:51(+1)' or infer +1 when arr < dep."""
+    s = str(time_seg or "").strip()
+    if not s:
+        return 0
+    m = re.search(r"\(\+(\d+)\)|(?<![0-9:])\+(\d+)\b", s)
+    if m:
+        val = int(m.group(1) or m.group(2) or 0)
+        if 0 <= val <= 7:
+            return val
+    hhmms = re.findall(r"(\d{1,2})[:：](\d{2})", s)
+    if len(hhmms) >= 2:
+        d_m = int(hhmms[0][0]) * 60 + int(hhmms[0][1])
+        a_m = int(hhmms[-1][0]) * 60 + int(hhmms[-1][1])
+        if a_m < d_m:
+            return 1
+    return 0
+
+
+def _effective_trip_date(tr: dict[str, Any]) -> tuple[str, int]:
+    """Return (effective_venue_date, day_offset).
+
+    - arrival: last leg's date + arrival day_offset (+1/+2/+N for overnight/multi-day trips).
+    - departure: first leg's departure date (+0; guest checks out & departs venue on departure day).
+    """
+    direction = "departure" if tr.get("direction") == "departure" else "arrival"
+    base_day = str(tr.get("trip_date") or "").strip()
+    legs = tr.get("legs") if isinstance(tr.get("legs"), list) else _parse_legs_json(tr.get("legs_json"))
+    if legs:
+        prim = next((lg for lg in legs if lg.get("is_primary")), legs[0] if direction == "departure" else legs[-1])
+        if prim.get("date"):
+            base_day = str(prim["date"]).strip()
+    if not _parse_iso_ymd(base_day):
+        return base_day, 0
+    if direction == "departure":
+        return base_day, 0
+    raw_time = str(tr.get("trip_time") or "").strip()
+    t_segs = [x.strip() for x in re.split(r"[/；;]+", raw_time) if x.strip()] if raw_time else []
+    pick_tseg = t_segs[-1] if t_segs else raw_time
+    offset = _extract_leg_day_offset(pick_tseg)
+    return (_add_days_iso(base_day, offset) if offset > 0 else base_day), offset
+
+
+def _trip_needs_schedule_fill(tr: dict[str, Any]) -> bool:
+    """True when trip_time or route is blank or still has unresolved '待查' placeholders."""
+    tm = str(tr.get("trip_time") or "").strip()
+    rt = str(tr.get("route") or tr.get("terminal") or "").strip()
+    return (not tm) or (not rt) or ("待查" in tm) or ("待查" in rt)
+
+
 def _build_leg_candidates(info: dict[str, Any] | None) -> list[dict[str, Any] | None]:
     """Return candidate segment options for a single flight/train entry.
 
@@ -875,6 +966,10 @@ def _extract_transfer_leg_info(tr: dict[str, Any]) -> tuple[str, str, str, str]:
             eff_time = f"{int(h):02d}:{m}"
         else:
             eff_time = pick_tseg
+        if direction == "arrival" and _parse_iso_ymd(day):
+            day_off = _extract_leg_day_offset(pick_tseg)
+            if day_off > 0:
+                day = _add_days_iso(day, day_off)
 
     # 3. Station: last segment's destination for arrival; first segment's origin for departure
     route = str(tr.get("route") or "").strip()
@@ -1095,6 +1190,8 @@ def _call_train_worker_lookup(
         arr_tm = str(data.get("arr_time") or "").strip()
         if not dep_st or not arr_st:
             return None
+        stops_list = data.get("stops") if isinstance(data.get("stops"), list) else []
+        day_off = int(data.get("day_offset") or 0) or _compute_train_day_offset(stops_list, dep_tm, arr_tm)
         return {
             "ok": True,
             "code": code,
@@ -1103,11 +1200,12 @@ def _call_train_worker_lookup(
             "airline": "铁路12306",
             "dep_time": dep_tm,
             "arr_time": arr_tm,
+            "day_offset": day_off,
             "dep_station": dep_st,
             "arr_station": arr_st,
             "is_estimated": False,
             "source": "12306_worker",
-            "stops": data.get("stops") if isinstance(data.get("stops"), list) else [],
+            "stops": stops_list,
         }
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
@@ -1176,6 +1274,7 @@ def _lookup_train_12306(train_code: str, trip_date: str) -> dict[str, Any] | Non
         arr_tm = str(last_stop.get("arrive_time") or "").strip()
         if not dep_st or not arr_st:
             return None
+        day_off = _compute_train_day_offset(stops, dep_tm, arr_tm)
         return {
             "ok": True,
             "code": code,
@@ -1184,10 +1283,12 @@ def _lookup_train_12306(train_code: str, trip_date: str) -> dict[str, Any] | Non
             "airline": "铁路12306",
             "dep_time": dep_tm,
             "arr_time": arr_tm,
+            "day_offset": day_off,
             "dep_station": dep_st,
             "arr_station": arr_st,
             "is_estimated": False,
             "source": "12306",
+            "stops": stops,
         }
     except Exception:
         return None
@@ -1708,7 +1809,7 @@ class LogisticsStore:
                 "arr_time": arr_tm,
                 "dep_station": dep_st,
                 "arr_station": arr_st,
-                "trip_time": f"{dep_tm}-{arr_tm}" if dep_tm and arr_tm else dep_tm,
+                "trip_time": _format_time_span(dep_tm, arr_tm, int(r_t.get("day_offset") or 0)),
                 "route": f"{dep_st}-{arr_st}" if dep_st and arr_st else (dep_st or arr_st),
                 "is_estimated": 0,
                 "source": "12306",
@@ -2754,7 +2855,19 @@ class LogisticsStore:
                     if sl["type"] == "guest":
                         already_seated.add(sl["guest_id"])
 
-            unseated = [g for g in guests if g["guest_id"] not in already_seated]
+            eligible_ids: set[str] | None = None
+            if _parse_iso_ymd(meal_date):
+                m_trips = [dict(r) for r in conn.execute("SELECT * FROM trips").fetchall()]
+                g_wins, _ = self._compute_guest_trip_windows(guests, m_trips, [])
+                eligible_ids = {
+                    gid for gid, w in g_wins.items()
+                    if (not w.get("has_trip_dates")) or (w["check_in"] <= meal_date <= w["check_out"])
+                }
+            unseated = [
+                g for g in guests
+                if g["guest_id"] not in already_seated
+                and (eligible_ids is None or g["guest_id"] in eligible_ids)
+            ]
             by_dept: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for g in unseated:
                 by_dept[str(g.get("dept") or "未分部门")].append(g)
@@ -3409,7 +3522,7 @@ class LogisticsStore:
         multi_leg_keys: set[tuple[str, str]] = set()
         key_kind: dict[tuple[str, str], str] = {}
         for tr in trips:
-            if tr.get("review_state") == "human_edited":
+            if tr.get("review_state") == "human_edited" and not _trip_needs_schedule_fill(tr):
                 continue
             dt = str(tr.get("trip_date") or "").strip()
             no = str(tr.get("transport_no") or "").strip()
@@ -3471,7 +3584,7 @@ class LogisticsStore:
                                 "arr_time": arr_tm,
                                 "dep_station": dep_st,
                                 "arr_station": arr_st,
-                                "trip_time": f"{dep_tm}-{arr_tm}" if dep_tm and arr_tm else dep_tm,
+                                "trip_time": _format_time_span(dep_tm, arr_tm, int(r.get("day_offset") or 0)),
                                 "route": f"{dep_st}-{arr_st}" if dep_st and arr_st else (dep_st or arr_st),
                                 "is_estimated": 1 if r.get("is_estimated") else 0,
                                 "source": f"worker:{r.get('source') or 'flightstats'}",
@@ -3516,7 +3629,7 @@ class LogisticsStore:
                             "arr_time": arr_tm,
                             "dep_station": dep_st,
                             "arr_station": arr_st,
-                            "trip_time": f"{dep_tm}-{arr_tm}" if dep_tm and arr_tm else dep_tm,
+                            "trip_time": _format_time_span(dep_tm, arr_tm, int(r_t.get("day_offset") or 0)),
                             "route": f"{dep_st}-{arr_st}" if dep_st and arr_st else (dep_st or arr_st),
                             "is_estimated": 0,
                             "source": "12306",
@@ -3602,7 +3715,7 @@ class LogisticsStore:
         if valid_templates:
             with self._connect(task_id) as conn:
                 for tr in trips:
-                    if tr.get("review_state") == "human_edited":
+                    if tr.get("review_state") == "human_edited" and not _trip_needs_schedule_fill(tr):
                         continue
                     no = str(tr.get("transport_no") or "").strip().upper()
                     dt = str(tr.get("trip_date") or "").strip()
@@ -4063,14 +4176,14 @@ class LogisticsStore:
         all_dates: list[str] = []
         for tr in trips:
             gid = str(tr.get("guest_id") or "").strip()
-            td = str(tr.get("trip_date") or "").strip()
-            if not gid or not _parse_iso_ymd(td):
+            eff_td, _ = _effective_trip_date(tr)
+            if not gid or not _parse_iso_ymd(eff_td):
                 continue
-            all_dates.append(td)
+            all_dates.append(eff_td)
             if tr.get("direction") == "departure":
-                dep_by_guest.setdefault(gid, []).append(td)
+                dep_by_guest.setdefault(gid, []).append(eff_td)
             else:
-                arr_by_guest.setdefault(gid, []).append(td)
+                arr_by_guest.setdefault(gid, []).append(eff_td)
         for st in stays:
             if _parse_iso_ymd(str(st.get("check_in") or "")):
                 all_dates.append(str(st["check_in"]))

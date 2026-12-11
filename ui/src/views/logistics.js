@@ -2355,9 +2355,49 @@ export function renderLogisticsSubView(project, activeTab) {
               const routeVal = (r.tr?.route || r.tr?.terminal || '').trim();
               const legs = Array.isArray(r.tr?.legs) ? r.tr.legs : [];
               const hasMultiLegs = legs.length > 1;
+              const _addDays = (ymd, delta) => {
+                const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(ymd || '').trim());
+                if (!m || !delta) return ymd || '';
+                const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + Number(delta)));
+                return d.toISOString().slice(0, 10);
+              };
+              const _legOffset = (seg) => {
+                const s = String(seg || '').trim();
+                if (!s) return 0;
+                const ex = /\(\+(\d+)\)|(?<![0-9:])\+(\d+)\b/.exec(s);
+                if (ex) { const v = parseInt(ex[1] || ex[2] || '0', 10); if (v >= 0 && v <= 7) return v; }
+                const ms = Array.from(s.matchAll(/(\d{1,2})[:：](\d{2})/g));
+                if (ms.length >= 2) {
+                  const dM = parseInt(ms[0][1], 10) * 60 + parseInt(ms[0][2], 10);
+                  const aM = parseInt(ms[ms.length - 1][1], 10) * 60 + parseInt(ms[ms.length - 1][2], 10);
+                  if (aM < dM) return 1;
+                }
+                return 0;
+              };
+              const _fmtTimeSeg = (seg) => {
+                const s = String(seg || '').trim();
+                if (!s || /\(\+\d+\)/.test(s)) return s;
+                const off = _legOffset(s);
+                return off > 0 ? `${s}(+${off})` : s;
+              };
+              const rawTimeStr = String(r.tr?.trip_time || '').trim();
+              const timeSegs = rawTimeStr ? rawTimeStr.split(/[/；;]+/).map((x) => x.trim()).filter(Boolean) : [];
+              const displayTimeStr = timeSegs.length ? timeSegs.map(_fmtTimeSeg).join(' / ') : '';
               const dateCellHtml = hasMultiLegs
-                ? `<div class="lg-leg-list">${legs.map((lg) => `<div class="lg-leg-line ${lg.is_primary ? 'is-primary' : 'is-transit'}">${esc(lg.date || '—')}</div>`).join('')}</div>`
-                : esc(r.tr?.trip_date || '—');
+                ? `<div class="lg-leg-list">${legs.map((lg, idx) => {
+                    const segT = timeSegs[idx] || '';
+                    const off = _legOffset(segT);
+                    const arrD = off > 0 && lg.date ? _addDays(lg.date, off) : '';
+                    const badge = off > 0 ? `<span class="lg-day-plus" data-tip="跨天到达：${esc(arrD || `+${off}天`)}">+${off}</span>` : '';
+                    return `<div class="lg-leg-line ${lg.is_primary ? 'is-primary' : 'is-transit'}">${esc(lg.date || '—')}${badge}</div>`;
+                  }).join('')}</div>`
+                : (() => {
+                    const dStr = r.tr?.trip_date || '';
+                    const off = _legOffset(timeSegs[0] || rawTimeStr);
+                    const arrD = off > 0 && dStr ? _addDays(dStr, off) : '';
+                    const badge = off > 0 ? `<span class="lg-day-plus" data-tip="跨天到达：${esc(arrD || `+${off}天`)}">+${off}</span>` : '';
+                    return `${esc(dStr || '—')}${badge}`;
+                  })();
               const noCellHtml = hasMultiLegs
                 ? `<div class="lg-leg-list">${legs.map((lg) => `<div class="lg-leg-line ${lg.is_primary ? 'is-primary' : 'is-transit'}">${esc(lg.code || '—')}</div>`).join('')}</div>`
                 : (r.tr?.transport_no ? esc(r.tr.transport_no) : (r.isDirty ? '<span class="lg-dirty-tag">待清洗</span>' : (r.isPendingTicket ? '<span class="lg-pending-tag">待出票</span>' : '<span class="meta-caption">未填</span>')));
@@ -2370,7 +2410,7 @@ export function renderLogisticsSubView(project, activeTab) {
                 <td class="lg-nowrap">${esc(r.g.dept || '—')}</td>
                 <td class="tabular lg-nowrap">${dateCellHtml}</td>
                 <td class="tabular lg-nowrap">${noCellHtml}</td>
-                <td class="tabular lg-nowrap">${esc(r.tr?.trip_time || '—')}</td>
+                <td class="tabular lg-nowrap">${esc(displayTimeStr || '—')}</td>
                 <td class="lg-route-cell" ${routeVal ? `data-tip="${esc(routeVal)}"` : ''}>${esc(routeVal || '—')}</td>
                 <td class="lg-nowrap tabular">
                   ${r.g.mobile ? `<div class="lg-sub-line">${esc(r.g.mobile)}</div>` : ''}

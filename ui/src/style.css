@@ -9790,3 +9790,17 @@ html.theme-animating * {
   background: rgba(245, 158, 11, 0.08);
   color: var(--text-1);
 }
+
+.lg-day-plus {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 4px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--warn, #f59e0b);
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: 3px;
+  line-height: 1.4;
+  vertical-align: middle;
+}

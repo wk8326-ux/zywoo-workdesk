@@ -82,6 +82,31 @@ export function getActiveTransferPalette() {
  * - arrival: primary leg (or last code), landing time (last HH:MM), destination airport
  * - departure: primary leg (or first code), takeoff time (first HH:MM), origin airport
  */
+function addDaysIso(ymd, delta) {
+  if (!ymd || !delta) return ymd;
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(ymd).trim());
+  if (!m) return ymd;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + Number(delta)));
+  return d.toISOString().slice(0, 10);
+}
+
+function extractLegDayOffset(timeSeg) {
+  const s = String(timeSeg || '').trim();
+  if (!s) return 0;
+  const explicit = /\(\+(\d+)\)|(?<![0-9:])\+(\d+)\b/.exec(s);
+  if (explicit) {
+    const v = parseInt(explicit[1] || explicit[2] || '0', 10);
+    if (v >= 0 && v <= 7) return v;
+  }
+  const matches = Array.from(s.matchAll(/(\d{1,2})[:：](\d{2})/g));
+  if (matches.length >= 2) {
+    const dM = parseInt(matches[0][1], 10) * 60 + parseInt(matches[0][2], 10);
+    const aM = parseInt(matches[matches.length - 1][1], 10) * 60 + parseInt(matches[matches.length - 1][2], 10);
+    if (aM < dM) return 1;
+  }
+  return 0;
+}
+
 function resolvePrimaryTransferLeg(tr) {
   const direction = tr?.direction === 'departure' ? 'departure' : 'arrival';
   let day = String(tr?.trip_date || '').trim();
@@ -114,6 +139,10 @@ function resolvePrimaryTransferLeg(tr) {
       effTime = `${String(parseInt(m[1], 10)).padStart(2, '0')}:${m[2]}`;
     } else {
       effTime = pickSeg;
+    }
+    if (direction === 'arrival' && day) {
+      const off = extractLegDayOffset(pickSeg);
+      if (off > 0) day = addDaysIso(day, off);
     }
   }
 

@@ -180,3 +180,80 @@ def test_train_v_and_n_prefix_split():
     assert _split_transport_codes("G213 / V5165") == [("train", "G213"), ("train", "V5165")]
     assert _split_transport_codes("D8524 / K5165 / N18 / T2") == [("train", "D8524"), ("train", "K5165"), ("train", "N18")]
     assert _split_transport_codes("G52681 / 3U8888 / CA1643") == [("flight", "G52681"), ("flight", "3U8888"), ("flight", "CA1643")]
+
+def test_cross_day_plus_n_alignment():
+    from domains.logistics import (
+        LogisticsStore,
+        _compute_train_day_offset,
+        _extract_transfer_leg_info,
+        _format_time_span,
+    )
+
+    # V5165 (+1 overnight)
+    v5165_stops = [
+        {"station_name": "哈尔滨", "arrive_time": "----", "start_time": "20:20"},
+        {"station_name": "绥化", "arrive_time": "21:57", "start_time": "22:06"},
+        {"station_name": "北安", "arrive_time": "01:05", "start_time": "01:20"},
+        {"station_name": "黑河", "arrive_time": "06:51", "start_time": "06:51"},
+    ]
+    assert _compute_train_day_offset(v5165_stops, "20:20", "06:51") == 1
+    assert _format_time_span("20:20", "06:51", 1) == "20:20-06:51(+1)"
+
+    # Long-haul +2 train (wraps midnight twice)
+    long_stops = [
+        {"station_name": "广州", "arrive_time": "----", "start_time": "18:00"},
+        {"station_name": "武昌", "arrive_time": "07:00", "start_time": "07:20"},
+        {"station_name": "北京西", "arrive_time": "22:00", "start_time": "22:30"},
+        {"station_name": "哈尔滨", "arrive_time": "10:15", "start_time": "10:15"},
+    ]
+    assert _compute_train_day_offset(long_stops, "18:00", "10:15") == 2
+    assert _format_time_span("18:00", "10:15", 2) == "18:00-10:15(+2)"
+
+    # Transfer pickup shifts arrival day by +1 / +2, departure stays +0
+    tr_arr1 = {
+        "direction": "arrival",
+        "trip_date": "2026-12-24",
+        "transport_no": "G213 / V5165",
+        "trip_time": "15:42-19:01 / 20:20-06:51(+1)",
+        "route": "长沙南-铜仁 / 哈尔滨-黑河",
+    }
+    day1, code1, tm1, st1 = _extract_transfer_leg_info(tr_arr1)
+    assert (day1, code1, tm1, st1) == ("2026-12-25", "V5165", "06:51", "黑河")
+
+    tr_arr2 = {
+        "direction": "arrival",
+        "trip_date": "2026-12-23",
+        "transport_no": "Z236",
+        "trip_time": "18:00-10:15(+2)",
+        "route": "广州-哈尔滨",
+    }
+    day2, _, tm2, _ = _extract_transfer_leg_info(tr_arr2)
+    assert (day2, tm2) == ("2026-12-25", "10:15")
+
+    tr_dep = {
+        "direction": "departure",
+        "trip_date": "2026-12-27",
+        "transport_no": "V5166",
+        "trip_time": "20:00-06:30(+1)",
+        "route": "黑河-哈尔滨",
+    }
+    day_d, _, tm_d, _ = _extract_transfer_leg_info(tr_dep)
+    assert (day_d, tm_d) == ("2026-12-27", "20:00")
+
+    # Rooms check_in shifts to 2026-12-25 while check_out stays 2026-12-27
+    guests = [{"guest_id": "g1", "name": "张涛静"}]
+    trips = [
+        {**tr_arr1, "guest_id": "g1"},
+        {**tr_dep, "guest_id": "g1"},
+    ]
+    windows, _ = LogisticsStore._compute_guest_trip_windows(guests, trips, [])
+    assert windows["g1"]["check_in"] == "2026-12-25"
+    assert windows["g1"]["check_out"] == "2026-12-27"
+    assert windows["g1"]["nights"] == 2
+
+
+def test_human_edited_pending_schedule_can_be_filled():
+    from domains.logistics import _trip_needs_schedule_fill
+    assert _trip_needs_schedule_fill({"trip_time": "15:42-19:01 / 待查", "route": "长沙南-铜仁 / 待查"}) is True
+    assert _trip_needs_schedule_fill({"trip_time": "", "route": ""}) is True
+    assert _trip_needs_schedule_fill({"trip_time": "20:20-06:51(+1)", "route": "哈尔滨-黑河"}) is False

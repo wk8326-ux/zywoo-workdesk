@@ -1,4 +1,4 @@
-export const APP_VERSION = 'v1.1.55';
+export const APP_VERSION = 'v1.1.56';
 import { icon } from './icons.js';
 
 export function applyDocumentTheme(theme) {
