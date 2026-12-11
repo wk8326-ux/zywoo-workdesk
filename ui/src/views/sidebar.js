@@ -1,5 +1,5 @@
 import { icon } from '../icons.js';
-import { calcCycleProgress, esc, getArchivedProjects, getArchivedQuickTasks, getPendingReviewCount, getProjects, getQuickTasks, getSubTabPerm, getTodoTasks, isLanGuest, state } from '../state.js';
+import {calcCycleProgress, esc, getArchivedProjects, getArchivedQuickTasks, getPendingReviewCount, getProjects, getQuickTasks, getSubTabPerm, getTodoTasks, isLanGuest, state, APP_VERSION } from '../state.js';
 
 const SUB_ICONS = {
   overview: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>`,
@@ -159,9 +159,10 @@ export function renderSidebar() {
     ${state.mobileNavOpen ? `<div class="sb-mobile-backdrop" data-action="close-mobile-nav"></div>` : ''}
     <aside class="sidebar ${collapsed ? 'is-collapsed' : ''} ${state.mobileNavOpen ? 'mobile-open' : ''}"${!collapsed && state.sidebarWidth ? ` style="width:${state.sidebarWidth}px"` : ''}>
       <div class="sb-header">
-        <div class="sb-brand" data-tip="zywoo工作节点">
+        <div class="sb-brand" data-tip="zywoo工作节点 ${APP_VERSION}">
           <span class="brand-dot">${icon('nodeLogo')}</span>
           <span class="brand-text">zywoo工作节点</span>
+          <span class="brand-ver">${APP_VERSION}</span>
         </div>
         <button
           type="button"

@@ -1,3 +1,4 @@
+export const APP_VERSION = 'v1.1.55';
 import { icon } from './icons.js';
 
 export function applyDocumentTheme(theme) {
@@ -552,7 +553,7 @@ export function getPendingReviewCount() {
 }
 export function syncPageTitle() {
   const n = getPendingReviewCount();
-  document.title = n > 0 ? `(${n}) zywoo工作节点` : 'zywoo工作节点';
+  document.title = n > 0 ? `(${n}) zywoo工作节点 ${APP_VERSION}` : `zywoo工作节点 ${APP_VERSION}`;
 }
 export function getTaskSummaryPreview(summary) {
   const s = String(summary || '').trim();

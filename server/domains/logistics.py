@@ -1035,7 +1035,7 @@ def _call_train_worker_health(
     if not base:
         raise ValueError("请先填写 12306 Worker 地址")
     opener = _build_urllib_opener(proxy_url, insecure_ssl=insecure_ssl)
-    headers = {"User-Agent": "zywoo-workdesk/1.1.53"}
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
     tok = str(worker_token or "").strip()
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
@@ -1077,7 +1077,7 @@ def _call_train_worker_lookup(
     if not base or not code or not dt:
         return None
     opener = _build_urllib_opener(proxy_url, insecure_ssl=insecure_ssl)
-    headers = {"User-Agent": "zywoo-workdesk/1.1.53"}
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
     tok = str(worker_token or "").strip()
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
@@ -1109,8 +1109,8 @@ def _call_train_worker_lookup(
             "source": "12306_worker",
             "stops": data.get("stops") if isinstance(data.get("stops"), list) else [],
         }
-    except Exception:
-        return None
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 def _lookup_train_12306(train_code: str, trip_date: str) -> dict[str, Any] | None:
@@ -3500,6 +3500,8 @@ class LogisticsStore:
                         if train_w_url
                         else _lookup_train_12306(cd_t, dt_t)
                     )
+                    if r_t and not r_t.get("ok") and r_t.get("error") and not worker_error:
+                        worker_error = f"12306 Worker: {r_t.get('error')}"
                     if r_t and r_t.get("ok"):
                         dep_tm = str(r_t.get("dep_time") or "").strip()
                         arr_tm = str(r_t.get("arr_time") or "").strip()
