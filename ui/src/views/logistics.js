@@ -2121,6 +2121,8 @@ export function renderLogisticsSubView(project, activeTab) {
     const workerDraft = state.logisticsWorkerDraft || {
       worker_url: workerCfg.worker_url || '',
       worker_token: '',
+      train_worker_url: workerCfg.train_worker_url || '',
+      train_worker_token: '',
       proxy_url: workerCfg.proxy_url ?? 'http://127.0.0.1:10808',
       enable_12306: workerCfg.enable_12306 !== false,
       insecure_ssl: workerCfg.insecure_ssl !== false,
@@ -2229,12 +2231,20 @@ export function renderLogisticsSubView(project, activeTab) {
                 ` : `
                   <div class="lg-worker-fields">
                     <label>
-                      <span>Worker 地址</span>
+                      <span>航班 Worker 地址</span>
                       <input type="text" class="rm2-input" data-worker-field="worker_url" value="${esc(workerDraft.worker_url || '')}" placeholder="https://flight-lookup.xxx.workers.dev" />
                     </label>
                     <label>
-                      <span>密钥（AUTH_TOKEN，仅存本机）</span>
+                      <span>航班密钥（AUTH_TOKEN，仅存本机）</span>
                       <input type="password" class="rm2-input" data-worker-field="worker_token" value="${esc(workerDraft.worker_token || '')}" placeholder="${workerCfg.has_token ? '已保存（留空保持不变）' : '填写你设置的 AUTH_TOKEN'}" />
+                    </label>
+                    <label>
+                      <span>12306 火车 Worker 地址</span>
+                      <input type="text" class="rm2-input" data-worker-field="train_worker_url" value="${esc(workerDraft.train_worker_url || '')}" placeholder="https://billowing-bar-d74d.wk8326.workers.dev" />
+                    </label>
+                    <label>
+                      <span>12306 密钥（选填，留空保持不变）</span>
+                      <input type="password" class="rm2-input" data-worker-field="train_worker_token" value="${esc(workerDraft.train_worker_token || '')}" placeholder="${workerCfg.train_has_token ? '已保存（留空保持不变）' : '若 Worker 配了 AUTH_TOKEN 则填写'}" />
                     </label>
                     <label>
                       <span>本地代理（留空则直连）</span>
@@ -2242,7 +2252,7 @@ export function renderLogisticsSubView(project, activeTab) {
                     </label>
                     <label class="lg-worker-check">
                       <input type="checkbox" data-worker-field="enable_12306" ${workerDraft.enable_12306 ? 'checked' : ''} />
-                      <span>同时启用 12306 本地直连补齐高铁/动车</span>
+                      <span>未配 12306 Worker 时允许本机直连兜底</span>
                     </label>
                     <label class="lg-worker-check">
                       <input type="checkbox" data-worker-field="insecure_ssl" ${workerDraft.insecure_ssl ? 'checked' : ''} />
@@ -2252,7 +2262,8 @@ export function renderLogisticsSubView(project, activeTab) {
                   <div class="lg-colmap-foot">
                     <span class="meta-caption tabular">本地库已缓存 ${workerCfg.cache_count || 0} 条</span>
                     <div style="display:flex;gap:6px;">
-                      <button type="button" class="btn-secondary btn-xs" data-action="test-worker-config" data-id="${esc(project.id)}">测试连接</button>
+                      <button type="button" class="btn-secondary btn-xs" data-action="test-worker-config" data-kind="flight" data-id="${esc(project.id)}">测航班</button>
+                      <button type="button" class="btn-secondary btn-xs" data-action="test-worker-config" data-kind="train" data-id="${esc(project.id)}">测12306</button>
                       <button type="button" class="btn-primary btn-xs" data-action="save-worker-config" data-id="${esc(project.id)}">保存</button>
                     </div>
                   </div>

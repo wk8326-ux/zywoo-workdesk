@@ -874,6 +874,8 @@ def create_server(data_dir: Path, html_path: Path, web_port: int = DEFAULT_WEB_P
         proxy_url: str = "http://127.0.0.1:10808",
         enable_12306: bool = True,
         insecure_ssl: bool = True,
+        train_worker_url: str | None = None,
+        train_worker_token: str = "__KEEP__",
     ) -> types.CallToolResult:
         try:
             cfg = storage.save_logistics_worker_config(
@@ -882,6 +884,8 @@ def create_server(data_dir: Path, html_path: Path, web_port: int = DEFAULT_WEB_P
                 proxy_url=proxy_url,
                 enable_12306=enable_12306,
                 insecure_ssl=insecure_ssl,
+                train_worker_url=train_worker_url,
+                train_worker_token=train_worker_token,
             )
             payload: dict[str, Any] = {"worker_config": cfg}
             if task_id:
@@ -896,6 +900,7 @@ def create_server(data_dir: Path, html_path: Path, web_port: int = DEFAULT_WEB_P
         worker_token: str | None = None,
         proxy_url: str | None = None,
         insecure_ssl: bool | None = None,
+        kind: str = "flight",
     ) -> types.CallToolResult:
         try:
             health = storage.test_logistics_worker(
@@ -903,6 +908,7 @@ def create_server(data_dir: Path, html_path: Path, web_port: int = DEFAULT_WEB_P
                 worker_token=worker_token,
                 proxy_url=proxy_url,
                 insecure_ssl=insecure_ssl,
+                kind=kind,
             )
             return _ok_result("worker_ok", {"health": health})
         except Exception as exc:

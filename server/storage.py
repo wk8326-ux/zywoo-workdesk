@@ -3103,6 +3103,8 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
         proxy_url: str = "http://127.0.0.1:10808",
         enable_12306: bool = True,
         insecure_ssl: bool = True,
+        train_worker_url: str | None = None,
+        train_worker_token: str = "__KEEP__",
     ) -> dict[str, Any]:
         return self.logistics.save_worker_config(
             worker_url=worker_url,
@@ -3110,6 +3112,8 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
             proxy_url=proxy_url,
             enable_12306=enable_12306,
             insecure_ssl=insecure_ssl,
+            train_worker_url=train_worker_url,
+            train_worker_token=train_worker_token,
         )
 
     def test_logistics_worker(
@@ -3118,12 +3122,14 @@ class WorkdeskStorage(ExcelDomainMixin, DispatchMixin, InterruptsMixin, PromptsM
         worker_token: str | None = None,
         proxy_url: str | None = None,
         insecure_ssl: bool | None = None,
+        kind: str = "flight",
     ) -> dict[str, Any]:
         return self.logistics.test_worker_connection(
             worker_url=worker_url,
             worker_token=worker_token,
             proxy_url=proxy_url,
             insecure_ssl=insecure_ssl,
+            kind=kind,
         )
 
     def select_logistics_flight_segment(

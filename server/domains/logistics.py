@@ -1030,6 +1030,94 @@ def _call_flight_worker_batch(
     return all_results
 
 
+def _call_train_worker_health(
+    worker_url: str,
+    worker_token: str = "",
+    proxy_url: str = "",
+    insecure_ssl: bool = True,
+) -> dict[str, Any]:
+    base = str(worker_url or "").strip().rstrip("/")
+    if not base:
+        raise ValueError("请先填写 12306 Worker 地址")
+    opener = _build_urllib_opener(proxy_url, insecure_ssl=insecure_ssl)
+    headers = {"User-Agent": "zywoo-workdesk/1.1.53"}
+    tok = str(worker_token or "").strip()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+        headers["X-Auth-Token"] = tok
+    req = urllib.request.Request(f"{base}/health", headers=headers, method="GET")
+    with opener.open(req, timeout=12) as resp:
+        health = json.loads(resp.read().decode("utf-8", errors="replace"))
+    if not isinstance(health, dict):
+        raise ValueError("12306 Worker 返回格式异常")
+    if health.get("auth_enabled"):
+        req2 = urllib.request.Request(
+            f"{base}/train?code=G1&date={datetime.now().strftime('%Y-%m-%d')}",
+            headers=headers,
+            method="GET",
+        )
+        try:
+            with opener.open(req2, timeout=15) as r2:
+                _ = r2.read()
+            health["auth_verified"] = True
+        except urllib.error.HTTPError as he:
+            if he.code in (401, 403):
+                raise ValueError("12306 Worker 密钥校验失败（401），请核对 AUTH_TOKEN")
+            health["auth_verified"] = True
+    return health
+
+
+def _call_train_worker_lookup(
+    worker_url: str,
+    worker_token: str,
+    train_code: str,
+    trip_date: str,
+    *,
+    proxy_url: str = "",
+    insecure_ssl: bool = True,
+) -> dict[str, Any] | None:
+    base = str(worker_url or "").strip().rstrip("/")
+    code = str(train_code or "").strip().upper()
+    dt = str(trip_date or "").strip()
+    if not base or not code or not dt:
+        return None
+    opener = _build_urllib_opener(proxy_url, insecure_ssl=insecure_ssl)
+    headers = {"User-Agent": "zywoo-workdesk/1.1.53"}
+    tok = str(worker_token or "").strip()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+        headers["X-Auth-Token"] = tok
+    qs = urllib.parse.urlencode({"code": code, "date": dt})
+    req = urllib.request.Request(f"{base}/train?{qs}", headers=headers, method="GET")
+    try:
+        with opener.open(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if not isinstance(data, dict) or not data.get("ok"):
+            return None
+        dep_st = str(data.get("dep_station") or "").strip()
+        arr_st = str(data.get("arr_station") or "").strip()
+        dep_tm = str(data.get("dep_time") or "").strip()
+        arr_tm = str(data.get("arr_time") or "").strip()
+        if not dep_st or not arr_st:
+            return None
+        return {
+            "ok": True,
+            "code": code,
+            "date": dt,
+            "transport_type": "train",
+            "airline": "铁路12306",
+            "dep_time": dep_tm,
+            "arr_time": arr_tm,
+            "dep_station": dep_st,
+            "arr_station": arr_st,
+            "is_estimated": False,
+            "source": "12306_worker",
+            "stops": data.get("stops") if isinstance(data.get("stops"), list) else [],
+        }
+    except Exception:
+        return None
+
+
 def _lookup_train_12306(train_code: str, trip_date: str) -> dict[str, Any] | None:
     """Direct domestic lookup on 12306 public train schedule endpoints (no login/cookie required)."""
     code = str(train_code or "").strip().upper()
@@ -1297,6 +1385,8 @@ class LogisticsStore:
             cache_cnt = conn.execute("SELECT COUNT(*) AS c FROM transport_schedule_cache").fetchone()["c"]
         url = str(rows.get("worker_url") or "").strip()
         tok = str(rows.get("worker_token") or "").strip()
+        train_url = str(rows.get("train_worker_url") or "").strip()
+        train_tok = str(rows.get("train_worker_token") or "").strip()
         proxy = rows.get("proxy_url")
         if proxy is None:
             proxy = "http://127.0.0.1:10808"
@@ -1308,6 +1398,9 @@ class LogisticsStore:
             "worker_url": url,
             "has_token": bool(tok),
             "configured": bool(url),
+            "train_worker_url": train_url,
+            "train_has_token": bool(train_tok),
+            "train_configured": bool(train_url),
             "proxy_url": str(proxy).strip(),
             "enable_12306": enable_12306,
             "insecure_ssl": insecure_ssl,
@@ -1317,6 +1410,7 @@ class LogisticsStore:
         }
         if include_secret:
             cfg["worker_token"] = tok
+            cfg["train_worker_token"] = train_tok
         return cfg
 
     def save_worker_config(
@@ -1326,6 +1420,8 @@ class LogisticsStore:
         proxy_url: str = "http://127.0.0.1:10808",
         enable_12306: bool = True,
         insecure_ssl: bool = True,
+        train_worker_url: str | None = None,
+        train_worker_token: str = "__KEEP__",
     ) -> dict[str, Any]:
         clean_url = str(worker_url or "").strip().rstrip("/")
         clean_proxy = str(proxy_url or "").strip()
@@ -1338,6 +1434,16 @@ class LogisticsStore:
                 conn.execute(
                     "INSERT INTO worker_settings(key, value) VALUES('worker_token', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     (str(worker_token or "").strip(),),
+                )
+            if train_worker_url is not None:
+                conn.execute(
+                    "INSERT INTO worker_settings(key, value) VALUES('train_worker_url', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (str(train_worker_url or "").strip().rstrip("/"),),
+                )
+            if train_worker_token != "__KEEP__":
+                conn.execute(
+                    "INSERT INTO worker_settings(key, value) VALUES('train_worker_token', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (str(train_worker_token or "").strip(),),
                 )
             conn.execute(
                 "INSERT INTO worker_settings(key, value) VALUES('proxy_url', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -1359,15 +1465,23 @@ class LogisticsStore:
         worker_token: str | None = None,
         proxy_url: str | None = None,
         insecure_ssl: bool | None = None,
+        kind: str = "flight",
     ) -> dict[str, Any]:
         saved = self.get_worker_config(include_secret=True)
+        px = str(proxy_url if proxy_url is not None else saved["proxy_url"]).strip()
+        insec = bool(saved.get("insecure_ssl", True)) if insecure_ssl is None else bool(insecure_ssl)
+        if kind == "train":
+            u = str(worker_url if worker_url is not None else saved.get("train_worker_url", "")).strip()
+            if worker_token is None or worker_token == "__KEEP__" or worker_token == "":
+                tok = saved.get("train_worker_token", "")
+            else:
+                tok = str(worker_token).strip()
+            return _call_train_worker_health(u, tok, px, insecure_ssl=insec)
         u = str(worker_url if worker_url is not None else saved["worker_url"]).strip()
         if worker_token is None or worker_token == "__KEEP__" or worker_token == "":
             tok = saved.get("worker_token", "")
         else:
             tok = str(worker_token).strip()
-        px = str(proxy_url if proxy_url is not None else saved["proxy_url"]).strip()
-        insec = bool(saved.get("insecure_ssl", True)) if insecure_ssl is None else bool(insecure_ssl)
         return _call_flight_worker_health(u, tok, px, insecure_ssl=insec)
 
     def _upsert_schedule_cache(self, entries: list[dict[str, Any]]) -> int:
@@ -1568,9 +1682,22 @@ class LogisticsStore:
 
         entry: dict[str, Any] | None = None
         if kind == "train":
-            if not cfg.get("enable_12306", True):
-                raise RuntimeError("未启用 12306 本地直连")
-            r_t = _lookup_train_12306(code, dt)
+            train_w_url = str(cfg.get("train_worker_url") or "").strip()
+            train_w_tok = str(cfg.get("train_worker_token") or "").strip()
+            r_t = None
+            if train_w_url:
+                r_t = _call_train_worker_lookup(
+                    train_w_url,
+                    train_w_tok,
+                    code,
+                    dt,
+                    proxy_url=str(cfg.get("proxy_url") or ""),
+                    insecure_ssl=bool(cfg.get("insecure_ssl", True)),
+                )
+            elif cfg.get("enable_12306", True):
+                r_t = _lookup_train_12306(code, dt)
+            else:
+                raise RuntimeError("未配置 12306 Worker 且未启用本地直连")
             if not (r_t and r_t.get("ok")):
                 raise RuntimeError(f"12306 未查询到 {code}（{dt}）")
             dep_tm = str(r_t.get("dep_time") or "").strip()
@@ -3362,9 +3489,22 @@ class LogisticsStore:
                 except Exception as exc:
                     worker_error = str(exc)
 
-            if train_items and enable_12306:
+            train_w_url = str(worker_cfg.get("train_worker_url") or "").strip()
+            train_w_tok = str(worker_cfg.get("train_worker_token") or "").strip()
+            if train_items and (train_w_url or enable_12306):
                 for dt_t, cd_t in train_items:
-                    r_t = _lookup_train_12306(cd_t, dt_t)
+                    r_t = (
+                        _call_train_worker_lookup(
+                            train_w_url,
+                            train_w_tok,
+                            cd_t,
+                            dt_t,
+                            proxy_url=proxy_url,
+                            insecure_ssl=insecure_ssl,
+                        )
+                        if train_w_url
+                        else _lookup_train_12306(cd_t, dt_t)
+                    )
                     if r_t and r_t.get("ok"):
                         dep_tm = str(r_t.get("dep_time") or "").strip()
                         arr_tm = str(r_t.get("arr_time") or "").strip()

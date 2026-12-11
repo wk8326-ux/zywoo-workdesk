@@ -1955,6 +1955,8 @@ document.addEventListener('click', async (ev) => {
         state.logisticsWorkerDraft = {
           worker_url: cfg.worker_url || '',
           worker_token: '',
+          train_worker_url: cfg.train_worker_url || '',
+          train_worker_token: '',
           proxy_url: cfg.proxy_url ?? 'http://127.0.0.1:10808',
           enable_12306: cfg.enable_12306 !== false,
           insecure_ssl: cfg.insecure_ssl !== false,
@@ -2025,11 +2027,14 @@ document.addEventListener('click', async (ev) => {
       const tid = target.getAttribute('data-id') || '';
       const d = state.logisticsWorkerDraft || {};
       const tokArg = String(d.worker_token || '').trim() ? String(d.worker_token).trim() : '__KEEP__';
+      const trainTokArg = String(d.train_worker_token || '').trim() ? String(d.train_worker_token).trim() : '__KEEP__';
       try {
         const res = await callAppTool('app_save_flight_worker_config', {
           task_id: tid,
           worker_url: String(d.worker_url || '').trim(),
           worker_token: tokArg,
+          train_worker_url: String(d.train_worker_url || '').trim(),
+          train_worker_token: trainTokArg,
           proxy_url: String(d.proxy_url || '').trim(),
           enable_12306: Boolean(d.enable_12306),
           insecure_ssl: d.insecure_ssl !== false,
@@ -2038,33 +2043,43 @@ document.addEventListener('click', async (ev) => {
         if (sc?.logistics_board && tid) state.logisticsBoards[tid] = sc.logistics_board;
         state.logisticsSettingsOpen = false;
         state.logisticsWorkerDraft = null;
-        showToast('航班接口配置已保存到本机', 'check');
+        showToast('航班 / 12306 接口配置已保存到本机', 'check');
         render();
       } catch (err) {
-        showToast(err?.message || '保存航班接口配置失败', 'alert');
+        showToast(err?.message || '保存接口配置失败', 'alert');
       }
       break;
     }
 
     case 'test-worker-config': {
+      const kind = target.getAttribute('data-kind') || 'flight';
       const d = state.logisticsWorkerDraft || {};
-      const tokArg = String(d.worker_token || '').trim() ? String(d.worker_token).trim() : '__KEEP__';
-      showToast('正在测试 Worker 连通性与密钥…', 'bell');
+      const isTrain = kind === 'train';
+      const urlVal = String(isTrain ? (d.train_worker_url || '') : (d.worker_url || '')).trim();
+      const rawTok = String(isTrain ? (d.train_worker_token || '') : (d.worker_token || '')).trim();
+      const tokArg = rawTok ? rawTok : '__KEEP__';
+      showToast(isTrain ? '正在测试 12306 Worker 连通性…' : '正在测试航班 Worker 连通性与密钥…', 'bell');
       try {
         const res = await callAppTool('app_test_flight_worker', {
-          worker_url: String(d.worker_url || '').trim(),
+          worker_url: urlVal,
           worker_token: tokArg,
           proxy_url: String(d.proxy_url || '').trim(),
           insecure_ssl: d.insecure_ssl !== false,
+          kind,
         });
         const h = res?.structuredContent?.health || {};
-        const tags = [
-          h.kv_bound ? 'KV 已绑定' : '未绑 KV',
-          h.auth_enabled ? (h.auth_verified ? '密钥校验通过' : '密钥未验') : '无密钥模式',
-        ];
-        showToast(`Worker 连接正常（${tags.join(' · ')}）`, 'check');
+        const tags = isTrain
+          ? [
+              h.vps_ok === false ? 'VPS 不可达' : 'VPS 正常',
+              h.auth_enabled ? (h.auth_verified ? '密钥校验通过' : '密钥未验') : '无密钥模式',
+            ]
+          : [
+              h.kv_bound ? 'KV 已绑定' : '未绑 KV',
+              h.auth_enabled ? (h.auth_verified ? '密钥校验通过' : '密钥未验') : '无密钥模式',
+            ];
+        showToast(`${isTrain ? '12306 Worker' : '航班 Worker'} 连接正常（${tags.join(' · ')}）`, 'check');
       } catch (err) {
-        showToast(err?.message || 'Worker 测试失败', 'alert');
+        showToast(err?.message || `${isTrain ? '12306 Worker' : '航班 Worker'} 测试失败`, 'alert');
       }
       break;
     }

@@ -157,3 +157,20 @@ def test_resolve_all_sync_alerts_clears_every_alert(tmp_path: Path):
     store.resolve_sync_alert(tid, "__ALL__")
     board = store.get_board(tid)
     assert len(board["master_sync_alerts"]) == 0
+
+
+def test_train_worker_config_persistence(tmp_path: Path):
+    store = LogisticsStore(tmp_path / "logistics")
+    cfg = store.save_worker_config(
+        worker_url="https://flight.example.workers.dev/",
+        worker_token="flt-secret",
+        train_worker_url="https://billowing-bar-d74d.wk8326.workers.dev/",
+        train_worker_token="trn-secret",
+        enable_12306=False,
+    )
+    assert cfg["train_worker_url"] == "https://billowing-bar-d74d.wk8326.workers.dev"
+    assert cfg["train_has_token"] is True
+    assert cfg["train_configured"] is True
+    assert cfg["enable_12306"] is False
+    full = store.get_worker_config(include_secret=True)
+    assert full["train_worker_token"] == "trn-secret"
