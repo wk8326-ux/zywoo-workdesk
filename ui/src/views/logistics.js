@@ -2552,7 +2552,10 @@ export function renderReconcileModal(project, board) {
             <div class="lg-sync-sec">
               <div class="lg-sync-sec-head">
                 <span>总表变动（${syncAlerts.length}）</span>
-                ${activeTab === 'trips' ? `<button type="button" class="btn-ghost-xs" data-action="filter-trips-conflict" data-id="${esc(project.id)}">筛选异常行</button>` : ''}
+                <div style="display:flex;align-items:center;gap:6px;">
+                  ${activeTab === 'trips' ? `<button type="button" class="btn-ghost-xs" data-action="filter-trips-conflict" data-id="${esc(project.id)}">筛选异常行</button>` : ''}
+                  ${(canEditTrips && syncAlerts.length > 1) ? `<button type="button" class="btn-ghost-xs" data-action="resolve-all-sync-alerts" data-id="${esc(project.id)}">全部确认</button>` : ''}
+                </div>
               </div>
               <div class="lg-reconcile-list">
                 ${syncAlerts.map((a) => {

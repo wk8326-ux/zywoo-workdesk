@@ -3010,7 +3010,7 @@ class LogisticsStore:
                     trp_id = f"trp_{direction[:3]}_{gid}"
                     new_hash = _hash_raw_trip(t_raw, n_raw, rk_raw)
                     cur = conn.execute(
-                        "SELECT review_state, raw_hash, trip_date, transport_no, trip_time FROM trips WHERE trip_id = ?",
+                        "SELECT review_state, raw_hash, trip_date, transport_no, trip_time, route, terminal FROM trips WHERE trip_id = ?",
                         (trp_id,),
                     ).fetchone()
                     if cur and cur["raw_hash"] and cur["raw_hash"] == new_hash:
@@ -3028,7 +3028,28 @@ class LogisticsStore:
                     )
                     if parsed["parse_status"] == "empty":
                         continue
-                    eta = f"{parsed['trip_date']} {parsed['trip_time']}".strip()
+
+                    old_d = str(cur["trip_date"] or "").strip() if cur is not None else ""
+                    old_n = str(cur["transport_no"] or "").strip() if cur is not None else ""
+                    old_t = str(cur["trip_time"] or "").strip() if cur is not None else ""
+                    old_route = str(cur["route"] or "").strip() if cur is not None else ""
+                    old_term = str(cur["terminal"] or "").strip() if cur is not None else ""
+                    new_d = str(parsed["trip_date"] or "").strip()
+                    new_n = str(parsed["transport_no"] or "").strip()
+                    new_t = str(parsed["trip_time"] or "").strip()
+                    new_route = str(parsed["route"] or "").strip()
+
+                    same_flight = (
+                        cur is not None
+                        and bool(old_d or old_n)
+                        and old_d == new_d
+                        and old_n.upper() == new_n.upper()
+                    )
+                    # Preserve Flight-Library enriched time/route when master Excel only has date + flight no
+                    eff_time = new_t or (old_t if same_flight else "")
+                    eff_route = new_route or (old_route if same_flight else "")
+                    eff_term = new_route or (old_term if same_flight else "")
+                    eta = f"{new_d} {eff_time}".strip()
                     legs_json = json.dumps(parsed.get("legs") or [], ensure_ascii=False)
                     conn.execute(
                         """
@@ -3052,29 +3073,27 @@ class LogisticsStore:
                             updated_at=excluded.updated_at
                         """,
                         (
-                            trp_id, gid, direction, parsed["transport_no"], parsed["route"], eta,
-                            parsed["trip_date"], parsed["trip_time"], parsed["route"], parsed["remark"],
+                            trp_id, gid, direction, new_n, eff_term, eta,
+                            new_d, eff_time, eff_route, parsed["remark"],
                             parsed["raw_text"], parsed["parse_status"], new_hash, legs_json, now,
                         ),
                     )
                     if cur is not None:
-                        old_d = str(cur["trip_date"] or "").strip()
-                        old_n = str(cur["transport_no"] or "").strip()
-                        old_t = str(cur["trip_time"] or "").strip()
-                        new_d = str(parsed["trip_date"] or "").strip()
-                        new_n = str(parsed["transport_no"] or "").strip()
-                        new_t = str(parsed["trip_time"] or "").strip()
                         had_prev = bool(old_d or old_n)
-                        changed_val = (old_d != new_d) or (old_n != new_n) or (old_t != new_t)
-                        if had_prev and changed_val:
+                        real_changed = (
+                            (old_d != new_d)
+                            or (old_n.upper() != new_n.upper())
+                            or (bool(new_t) and old_t != new_t)
+                        )
+                        sa_id = f"msa_chg_{trp_id}"
+                        if had_prev and real_changed:
                             dir_lbl = "返程" if direction == "departure" else "去程"
                             sa_list = self._load_meta_json(conn, "master_sync_alerts", [])
                             if not isinstance(sa_list, list):
                                 sa_list = []
-                            sa_id = f"msa_chg_{trp_id}"
                             sa_list = [x for x in sa_list if not (isinstance(x, dict) and x.get("id") == sa_id)]
                             old_s = f"{old_d} {old_n} {old_t}".strip()
-                            new_s = f"{new_d} {new_n} {new_t}".strip()
+                            new_s = f"{new_d} {new_n} {eff_time}".strip()
                             sa_list.append({
                                 "id": sa_id,
                                 "kind": "master_trip_changed",
@@ -3089,6 +3108,18 @@ class LogisticsStore:
                                 "resolved": False,
                             })
                             self._save_meta_json(conn, "master_sync_alerts", sa_list[-200:])
+                        elif same_flight and not real_changed:
+                            sa_list = self._load_meta_json(conn, "master_sync_alerts", [])
+                            if isinstance(sa_list, list) and any(
+                                isinstance(x, dict) and x.get("id") == sa_id and not x.get("resolved")
+                                for x in sa_list
+                            ):
+                                for x in sa_list:
+                                    if isinstance(x, dict) and x.get("id") == sa_id and not x.get("resolved"):
+                                        x["resolved"] = True
+                                        x["resolved_at"] = now
+                                        x["resolve_note"] = "航班与日期一致，自动消误报"
+                                self._save_meta_json(conn, "master_sync_alerts", sa_list[-200:])
                         bf_q = self._load_meta_json(conn, "master_backfill_queue", [])
                         if isinstance(bf_q, list) and bf_q:
                             bf_changed = False
@@ -3683,7 +3714,7 @@ class LogisticsStore:
             if not isinstance(alerts, list):
                 alerts = []
             for a in alerts:
-                if isinstance(a, dict) and str(a.get("id") or "") == aid:
+                if isinstance(a, dict) and not a.get("resolved") and (aid == "__ALL__" or str(a.get("id") or "") == aid):
                     a["resolved"] = True
                     a["resolved_at"] = now
                     if note_s:

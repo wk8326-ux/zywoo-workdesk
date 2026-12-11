@@ -106,3 +106,40 @@ def test_read_sheet_table_prefers_large_master_sheet_over_wide_temp_sheet(tmp_pa
     headers, rows = read_sheet_table(master)
     assert "姓名" in headers
     assert len(rows) == 30
+
+
+def test_sync_trips_preserves_enriched_time_and_avoids_false_alarm(tmp_path: Path):
+    store = LogisticsStore(tmp_path / "logistics")
+    tid = "task_trip_no_false_alarm"
+    master = tmp_path / "master_trips.xlsx"
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "志愿者名单"
+    ws.append(["姓名", "部门", "去程日期", "去程航班", "备注"])
+    ws.append(["杨克新", "公益一部六局", "2026-12-25", "CZ6657", ""])
+    wb.save(master)
+
+    store.sync_guests_from_master(tid, master)
+    store.sync_trips_from_master(tid, master, start_at="2026-12-20", due_at="2026-12-28")
+
+    # Simulate Flight Library enriching trip_time & route
+    with store._connect(tid) as conn:
+        conn.execute(
+            "UPDATE trips SET trip_time = '07:00-11:35', route = '北京大兴-黑河', terminal = '北京大兴-黑河' WHERE direction = 'arrival'"
+        )
+
+    # Re-save master with remark changed (changes raw_hash) while date & flight_no are identical
+    wb2 = openpyxl.Workbook()
+    ws2 = wb2.active
+    ws2.title = "志愿者名单"
+    ws2.append(["姓名", "部门", "去程日期", "去程航班", "备注"])
+    ws2.append(["杨克新", "公益一部六局", "2026-12-25", "CZ6657", "已核对"])
+    wb2.save(master)
+
+    store.sync_trips_from_master(tid, master, start_at="2026-12-20", due_at="2026-12-28")
+    board = store.get_board(tid)
+    assert len(board["master_sync_alerts"]) == 0
+    arr_trip = [t for t in board["trips"] if t["direction"] == "arrival"][0]
+    assert arr_trip["trip_time"] == "07:00-11:35"
+    assert arr_trip["route"] == "北京大兴-黑河"

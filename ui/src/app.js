@@ -3239,6 +3239,20 @@ document.addEventListener('click', async (ev) => {
       break;
     }
 
+    case 'resolve-all-sync-alerts': {
+      const tid = target.getAttribute('data-id');
+      if (!tid) return;
+      try {
+        const res = await callAppTool('app_resolve_sync_alert', { task_id: tid, alert_id: '__ALL__' });
+        if (res?.structuredContent?.logistics_board) state.logisticsBoards[tid] = res.structuredContent.logistics_board;
+        showToast('已全部确认消除变动提醒', 'check');
+        render();
+      } catch (err) {
+        showToast(err?.message || '全部确认失败', 'alert');
+      }
+      break;
+    }
+
     case 'resolve-backfill-item': {
       const tid = target.getAttribute('data-id');
       const bfid = target.getAttribute('data-bf-id');
