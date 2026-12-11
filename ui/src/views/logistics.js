@@ -597,6 +597,8 @@ function renderRoomsV2(project, board, guestMap) {
   });
   const currentHotelPool = activeGuests.filter((g) => {
     if (!activeHotelId || getGuestHotelId(g) !== activeHotelId) return false;
+    const gFrom = String(g.assigned_hotel_from || '').trim();
+    if (gFrom && selectedDay && selectedDay < gFrom) return false;
     const w = tripWindows[g.guest_id];
     const needsDay = !w || (w.check_in <= selectedDay && selectedDay < w.check_out);
     if (!needsDay) return false;
@@ -791,27 +793,48 @@ function renderRoomsV2(project, board, guestMap) {
     </div>
   `;
 
-  // Precompute per-day stats & Smart Collapse Segments (v1.1.27: core ~7-day window + hotel window collapse)
+  // Precompute per-day stats & Smart Collapse Segments (v1.1.58: mid-trip hotel switch counts each day by actual stay or assigned_hotel_from)
   const activeGuestIdSet = new Set(activeGuests.map((g) => g.guest_id));
   const hotelAssignedGuests = activeHotelId ? activeGuests.filter((g) => getGuestHotelId(g) === activeHotelId) : [];
-  const useHotelScopedStats = Boolean(activeHotelId && (isHotelRestricted || hotelAssignedGuests.length > 0));
-  const scopedGuests = useHotelScopedStats ? hotelAssignedGuests : activeGuests;
+  const hotelHasAnyStays = Boolean(activeHotelId && stays.some((st) => activeGuestIdSet.has(st.guest_id) && activeHotelRoomIds.has(st.room_id)));
+  const useHotelScopedStats = Boolean(activeHotelId && (isHotelRestricted || hotelAssignedGuests.length > 0 || hotelHasAnyStays));
   const dayStatsMap = {};
   for (const d of timelineDays) {
-    const expectedOnDay = scopedGuests.filter((g) => {
-      const w = tripWindows[g.guest_id];
-      return !w || (w.check_in <= d && d < w.check_out);
-    }).length;
-    const assignedOnDay = new Set(
-      stays
-        .filter((st) => {
-          if (!activeGuestIdSet.has(st.guest_id) || !(st.check_in <= d && d < st.check_out)) return false;
-          if (useHotelScopedStats && !activeHotelRoomIds.has(st.room_id)) return false;
-          return true;
-        })
-        .map((st) => st.guest_id)
-    ).size;
-    dayStatsMap[d] = { expectedOnDay, assignedOnDay };
+    const anyStayOnDaySet = new Set();
+    const assignedSet = new Set();
+    for (const st of stays) {
+      if (!activeGuestIdSet.has(st.guest_id) || !(st.check_in <= d && d < st.check_out)) continue;
+      anyStayOnDaySet.add(st.guest_id);
+      if (!useHotelScopedStats || activeHotelRoomIds.has(st.room_id)) {
+        assignedSet.add(st.guest_id);
+      }
+    }
+    let expectedOnDay = 0;
+    if (useHotelScopedStats) {
+      // 1. Guests actually staying in this hotel on day d always belong to this hotel's expected count on day d
+      const expectedSet = new Set(assignedSet);
+      // 2. Plus guests assigned to this hotel (respecting assigned_hotel_from) who have NO stay anywhere on day d
+      for (const g of hotelAssignedGuests) {
+        if (anyStayOnDaySet.has(g.guest_id)) continue;
+        const gFrom = String(g.assigned_hotel_from || '').trim();
+        if (gFrom && d < gFrom) continue;
+        const w = tripWindows[g.guest_id];
+        if (!w || (w.check_in <= d && d < w.check_out)) {
+          expectedSet.add(g.guest_id);
+        }
+      }
+      expectedOnDay = expectedSet.size;
+    } else {
+      const expectedSet = new Set(assignedSet);
+      for (const g of activeGuests) {
+        const w = tripWindows[g.guest_id];
+        if (!w || (w.check_in <= d && d < w.check_out)) {
+          expectedSet.add(g.guest_id);
+        }
+      }
+      expectedOnDay = expectedSet.size;
+    }
+    dayStatsMap[d] = { expectedOnDay, assignedOnDay: assignedSet.size };
   }
 
   const expandedTlGroups = state.roomExpandedTimelineGroups || {};
