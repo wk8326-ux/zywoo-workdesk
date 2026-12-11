@@ -200,7 +200,7 @@ function renderMasterBackfillBar(project, board) {
   const bfList = Array.isArray(board?.master_backfill_queue) ? board.master_backfill_queue : [];
   if (!bfList.length) return '';
   const open = Boolean(state.backfillQueueOpen);
-  const canConfirm = canEditSubTab('trips') && getAllowedHotelIds().length === 0;
+  const _ah = getAllowedHotelIds(); const canConfirm = canEditSubTab('trips') && !(Array.isArray(_ah) && _ah.length > 0);
   return `
     <div class="passive-gaps-strip is-backfill-strip" style="margin-bottom:8px;">
       <button type="button" class="passive-gaps-toggle" data-action="toggle-backfill-open" data-id="${esc(project.id)}">
@@ -2009,9 +2009,6 @@ export function renderLogisticsSubView(project, activeTab) {
     return `
       <section class="lg-panel rm2-panel">
         ${renderSyncFreshnessBanner(project, board)}
-        ${renderMasterReconcileBar(project, board)}
-        ${renderMasterSyncAlertsBar(project, board, 'rooms')}
-        ${renderMasterBackfillBar(project, board)}
         ${renderFieldReportsStrip(project, board, 'rooms')}
         ${renderRoomsV2(project, board, guestMap)}
         ${renderDomainInputBar(project, 'rooms')}
@@ -2451,9 +2448,6 @@ export function renderLogisticsSubView(project, activeTab) {
   return `
     <section class="lg-panel">
       ${renderSyncFreshnessBanner(project, board)}
-      ${renderMasterReconcileBar(project, board)}
-      ${renderMasterSyncAlertsBar(project, board, activeTab)}
-      ${renderMasterBackfillBar(project, board)}
       ${renderFieldReportsStrip(project, board, activeTab)}
       ${bodyHtml}
       ${renderDomainInputBar(project, activeTab)}
@@ -2514,51 +2508,108 @@ export function renderReconcileModal(project, board) {
   const rec = board?.master_reconcile || {};
   const orphans = Array.isArray(rec.orphan_guests) ? rec.orphan_guests : [];
   const dupNames = Array.isArray(rec.duplicate_names) ? rec.duplicate_names : [];
-  const canClean = canEditSubTab('trips') && getAllowedHotelIds().length === 0;
+  const syncAlerts = Array.isArray(board?.master_sync_alerts) ? board.master_sync_alerts : [];
+  const backfillQ = Array.isArray(board?.master_backfill_queue) ? board.master_backfill_queue : [];
+  const allowedH = getAllowedHotelIds();
+  const isHotelRestricted = Array.isArray(allowedH) && allowedH.length > 0;
+  const canEditTrips = canEditSubTab('trips');
+  const canClean = canEditTrips && !isHotelRestricted;
   const cleanableIds = orphans.filter((x) => !x.has_sealed_room).map((x) => x.guest_id);
+  const activeTab = state.projectSubTab?.[project.id] || 'overview';
   return `
     <div class="modal-backdrop" data-lg-backdrop-close="reconcile">
       <div class="modal-card lg-report-modal lg-reconcile-modal" data-stop-prop="1">
         <div class="modal-head">
-          <span>总表与保障台账人数校核</span>
+          <span>总表同步与校核中心</span>
           <button type="button" class="icon-btn-sm" data-action="close-reconcile-modal">${icon('close')}</button>
         </div>
         <div class="modal-body">
           <div class="lg-reconcile-summary tabular">
             <span>总表有效人数：<strong>${Number(rec.master_count || 0)}</strong></span>
-            <span>当前台账在册：<strong>${Number(rec.active_count || 0)}</strong></span>
-            <span>差值：<strong class="${Number(rec.diff || 0) !== 0 ? 'is-danger' : ''}">${Number(rec.diff || 0) > 0 ? '+' : ''}${Number(rec.diff || 0)}</strong></span>
+            <span>行程有效在册：<strong>${Number(rec.confirmed_count ?? rec.active_count ?? 0)}</strong></span>
+            <span>待核实变动：<strong>${syncAlerts.length}</strong></span>
+            <span>待回写总表：<strong>${backfillQ.length}</strong></span>
           </div>
-          <div class="meta-caption" style="margin:6px 0 10px;">
-            同步默认只增不减，避免误删已安排的房态与车次。以下人员存在于台账中、但当前总表已找不到对应记录（常见于总表删人、或修改姓名/部门后产生的历史分身）。
-          </div>
-          ${orphans.length ? `
-            <div class="lg-reconcile-list">
-              ${orphans.map((o) => {
-                const renameHits = Array.isArray(o.possible_rename_to) ? o.possible_rename_to : [];
-                return `
+
+          ${syncAlerts.length ? `
+            <div class="lg-sync-sec">
+              <div class="lg-sync-sec-head">
+                <span>总表自动同步变动（${syncAlerts.length} 条）</span>
+                ${activeTab === 'trips' ? `<button type="button" class="btn-ghost-xs" data-action="filter-trips-conflict" data-id="${esc(project.id)}">定位异常行</button>` : ''}
+              </div>
+              <div class="lg-reconcile-list">
+                ${syncAlerts.map((a) => `
                   <div class="lg-reconcile-row">
                     <div class="lg-reconcile-info">
                       <div class="lg-reconcile-name">
-                        <strong>${esc(o.name)}</strong>
-                        <span class="meta-caption">${esc(o.dept || '未填部门')}</span>
-                        ${o.attendance_status === 'cancelled' ? '<span class="lg-rec-tag">已未成行</span>' : ''}
-                        ${renameHits.length ? `<span class="lg-rec-tag is-warn">疑似改部门分身 → ${esc(renameHits.map((x) => x.dept || '空部门').join('/'))}</span>` : ''}
-                        ${o.has_sealed_room ? '<span class="lg-rec-tag is-danger">含已封账房态</span>' : (o.has_room ? '<span class="lg-rec-tag">已分房</span>' : '')}
-                        ${o.has_transfer ? '<span class="lg-rec-tag">已派车</span>' : ''}
+                        <strong>${esc(a.name || '')}</strong>
+                        <span class="meta-caption">${esc(a.dept || '')}</span>
+                        <span class="lg-rec-tag ${a.kind === 'master_removed' ? 'is-danger' : 'is-warn'}">${a.kind === 'master_removed' ? '总表剔除→已标未成行' : '总表行程变更'}</span>
                       </div>
-                      <div class="meta-caption">来源：${esc(o.source_note || '历史同步')}</div>
+                      <div class="meta-caption">${esc(a.summary || '')}</div>
                     </div>
-                    ${canClean ? `
-                      <div class="lg-reconcile-acts">
-                        <button type="button" class="btn-secondary btn-xs" ${o.has_sealed_room ? 'disabled data-tip="该人员在已封账日期有房态，不能直接归档"' : 'data-tip="归档移除并释放未封账房态与接送机"'} data-action="archive-orphan-guest" data-id="${esc(project.id)}" data-gid="${esc(o.guest_id)}">归档移除</button>
-                      </div>
-                    ` : ''}
+                    ${canEditTrips ? `<button type="button" class="btn-secondary btn-xs" data-action="resolve-sync-alert" data-id="${esc(project.id)}" data-alert-id="${esc(a.id)}">已核实消标</button>` : ''}
                   </div>
-                `;
-              }).join('')}
+                `).join('')}
+              </div>
             </div>
-          ` : `<div class="meta-caption" style="padding:12px 0;text-align:center;">当前没有总表外残留人员。</div>`}
+          ` : ''}
+
+          ${backfillQ.length ? `
+            <div class="lg-sync-sec">
+              <div class="lg-sync-sec-head">
+                <span>行程表变动 · 待总表负责人确认（${backfillQ.length} 条）</span>
+              </div>
+              <div class="lg-reconcile-list">
+                ${backfillQ.map((b) => `
+                  <div class="lg-reconcile-row">
+                    <div class="lg-reconcile-info">
+                      <div class="meta-caption" style="color:var(--text-primary);">${esc(b.summary || '')}</div>
+                    </div>
+                    ${canClean ? `<button type="button" class="btn-secondary btn-xs" data-action="resolve-backfill-item" data-id="${esc(project.id)}" data-bf-id="${esc(b.id)}">总表已确认</button>` : ''}
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+          ` : ''}
+
+          ${orphans.length ? `
+            <div class="lg-sync-sec">
+              <div class="lg-sync-sec-head">
+                <span>总表外历史人员（${orphans.length} 人）</span>
+              </div>
+              <div class="lg-reconcile-list">
+                ${orphans.map((o) => {
+                  const renameHits = Array.isArray(o.possible_rename_to) ? o.possible_rename_to : [];
+                  return `
+                    <div class="lg-reconcile-row">
+                      <div class="lg-reconcile-info">
+                        <div class="lg-reconcile-name">
+                          <strong>${esc(o.name)}</strong>
+                          <span class="meta-caption">${esc(o.dept || '未填部门')}</span>
+                          ${o.attendance_status === 'cancelled' ? '<span class="lg-rec-tag">已未成行</span>' : ''}
+                          ${renameHits.length ? `<span class="lg-rec-tag is-warn">疑似改部门分身 → ${esc(renameHits.map((x) => x.dept || '空部门').join('/'))}</span>` : ''}
+                          ${o.has_sealed_room ? '<span class="lg-rec-tag is-danger">含已封账房态</span>' : (o.has_room ? '<span class="lg-rec-tag">已分房</span>' : '')}
+                          ${o.has_transfer ? '<span class="lg-rec-tag">已派车</span>' : ''}
+                        </div>
+                        <div class="meta-caption">来源：${esc(o.source_note || '历史同步')}</div>
+                      </div>
+                      ${canClean ? `
+                        <div class="lg-reconcile-acts">
+                          <button type="button" class="btn-secondary btn-xs" ${o.has_sealed_room ? 'disabled data-tip="该人员在已封账日期有房态，不能直接归档"' : 'data-tip="归档移除并释放未封账房态与接送机"'} data-action="archive-orphan-guest" data-id="${esc(project.id)}" data-gid="${esc(o.guest_id)}">归档移除</button>
+                        </div>
+                      ` : ''}
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+          ` : ''}
+
+          ${!syncAlerts.length && !backfillQ.length && !orphans.length ? `
+            <div class="meta-caption" style="padding:18px 0;text-align:center;">总表与保障台账完全一致，当前无待处理提醒。</div>
+          ` : ''}
+
           ${dupNames.length ? `
             <div class="lg-reconcile-dups">
               <div class="meta-caption" style="font-weight:600;margin-bottom:4px;">台账重名提醒（${dupNames.length} 组）</div>
@@ -2569,7 +2620,7 @@ export function renderReconcileModal(project, board) {
         <div class="modal-foot" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:10px 16px;border-top:1px solid var(--border);">
           <button type="button" class="btn-secondary btn-xs" data-action="close-reconcile-modal">关闭</button>
           ${canClean && cleanableIds.length > 0 ? `
-            <button type="button" class="btn-primary btn-xs" data-action="archive-all-orphan-guests" data-id="${esc(project.id)}">一键归档全部可清理人员（${cleanableIds.length} 人）</button>
+            <button type="button" class="btn-primary btn-xs" data-action="archive-all-orphan-guests" data-id="${esc(project.id)}">一键归档历史残留（${cleanableIds.length} 人）</button>
           ` : ''}
         </div>
       </div>

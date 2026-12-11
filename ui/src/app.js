@@ -3204,6 +3204,7 @@ document.addEventListener('click', async (ev) => {
       if (!tid) return;
       state.logisticsFilter[tid] = 'conflict';
       state.logisticsPage[tid] = 1;
+      state.reconcileModal = null;
       render();
       break;
     }
@@ -6404,7 +6405,7 @@ let _masterWatchBusy = false;
 async function pollActiveMasterFileLive() {
   if (_masterWatchBusy) return;
   if (document.visibilityState !== 'visible') return;
-  if (state.view !== 'project' || !state.activeProjectId) return;
+  if (state.activeView !== 'project' || !state.activeProjectId) return;
   const tid = state.activeProjectId;
   const proj = (state.tasks || []).find((x) => x.id === tid);
   if (!proj || proj.running_state === 'running') return;

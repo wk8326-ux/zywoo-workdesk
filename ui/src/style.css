@@ -9686,3 +9686,38 @@ html.theme-animating * {
   border: 1px solid var(--border);
   color: var(--text-2);
 }
+
+
+/* v1.1.48 Compact Header Sync Badge Pill & Unified Sync Center Modal */
+.proj-sync-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.proj-pill-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: #f59e0b;
+  color: #111827;
+  line-height: 1;
+}
+.lg-sync-sec {
+  margin-top: 12px;
+}
+.lg-sync-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+  margin-bottom: 6px;
+}

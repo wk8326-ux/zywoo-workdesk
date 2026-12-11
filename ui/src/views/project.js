@@ -319,7 +319,14 @@ export function renderProjectView() {
           ${(() => {
             const board = state.logisticsBoards?.[project.id];
             const pendingCnt = Array.isArray(board?.field_reports) ? board.field_reports.filter((r) => r && r.status === 'pending').length : 0;
-            return `<button type="button" class="btn-secondary btn-xs ${pendingCnt > 0 ? 'is-alert' : ''}" data-action="open-field-report" data-id="${esc(project.id)}" data-tab="${esc(activeSubTab)}" data-tip="登记客户未成行、航班变更或住宿调整等现场异动"><span>报异动${pendingCnt > 0 ? ` (${pendingCnt})` : ''}</span></button>`;
+            const syncAlertsCnt = Array.isArray(board?.master_sync_alerts) ? board.master_sync_alerts.length : 0;
+            const backfillCnt = Array.isArray(board?.master_backfill_queue) ? board.master_backfill_queue.length : 0;
+            const recMismatch = Boolean(board?.master_reconcile?.has_mismatch);
+            const syncBadgeCnt = syncAlertsCnt + backfillCnt + (recMismatch ? 1 : 0);
+            const syncBtn = syncBadgeCnt > 0
+              ? `<button type="button" class="btn-secondary btn-xs proj-sync-pill" data-action="open-reconcile-modal" data-id="${esc(project.id)}" data-tip="查看总表自动同步变动、人数校核与待回写提醒">${icon('bell')}<span>同步</span><span class="proj-pill-badge tabular">${syncBadgeCnt}</span></button>`
+              : '';
+            return `${syncBtn}<button type="button" class="btn-secondary btn-xs ${pendingCnt > 0 ? 'is-alert' : ''}" data-action="open-field-report" data-id="${esc(project.id)}" data-tab="${esc(activeSubTab)}" data-tip="登记客户未成行、航班变更或住宿调整等现场异动"><span>报异动${pendingCnt > 0 ? ` (${pendingCnt})` : ''}</span></button>`;
           })()}
           ${(lanGuest && primaryMaster) ? `
             <button type="button" class="btn-secondary btn-xs" data-action="download-master-table" data-id="${esc(project.id)}" data-idx="0" data-tip="下载最新总表到本机">
