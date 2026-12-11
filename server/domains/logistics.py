@@ -75,7 +75,7 @@ def _normalize_trip_fields(item: dict[str, Any]) -> tuple[str, str, str, str, st
 
 
 _FLIGHT_OR_TRAIN_RE = re.compile(
-    r"(?<![A-Za-z0-9])((?:[A-Z]{2}|[A-Z]\d|\d[A-Z])\d{3,4}|[GDZKC]\d{1,4}|[TV]\d{2,4})(?![A-Za-z0-9])",
+    r"(?<![A-Za-z0-9])((?:[A-Z]{2}|[A-Z]\d|\d[A-Z])\d{3,4}|[GDZKC]\d{1,4}|[TVNYSL]\d{2,4})(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 _DATE_YMD_RE = re.compile(r"(\d{4})[\-/.年](\d{1,2})[\-/.月](\d{1,2})日?")
@@ -809,9 +809,9 @@ def _write_xlsx_table(path: Path, sheet_name: str, rows: list[list[str]]) -> Non
 
 
 
-_TRAIN_CODE_RE = re.compile(r"(?<![A-Z0-9])([GDCKTZ]\d{1,4})(?![A-Z0-9])")
+_TRAIN_CODE_RE = re.compile(r"(?<![A-Z0-9])([GDCKZ]\d{1,4}|[TVNYSL]\d{2,4})(?![A-Z0-9])")
 _FLIGHT_CODE_RE = re.compile(r"(?<![A-Z0-9])([A-Z]{2}|[A-Z]\d|\d[A-Z])0*(\d{3,4})(?![A-Z0-9])")
-_TRAIN_PREFIX_SINGLE = set("GDCKTZYSLV")
+_TRAIN_PREFIX_SINGLE = set("GDCKTZNYSLV")
 
 
 
@@ -891,7 +891,7 @@ def _extract_transfer_leg_info(tr: dict[str, Any]) -> tuple[str, str, str, str]:
     if not station and term:
         station = term[:18]
     if not station:
-        if re.match(r"^[GDCZTK]\d+", code):
+        if re.match(r"^(?:[GDCZK]\d+|[TVNYSL]\d{2,})", code):
             station = "高铁/火车站"
         elif code:
             station = "机场"
@@ -914,7 +914,7 @@ def _split_transport_codes(raw_no: str) -> list[tuple[str, str]]:
     seen: set[str] = set()
     for part in parts:
         tm = _TRAIN_CODE_RE.search(part)
-        if tm and not _FLIGHT_CODE_RE.search(part):
+        if tm:
             code = tm.group(1)
             if code not in seen:
                 seen.add(code)
@@ -928,11 +928,6 @@ def _split_transport_codes(raw_no: str) -> list[tuple[str, str]]:
                 seen.add(code)
                 out.append(("flight", code))
             continue
-        if tm:
-            code = tm.group(1)
-            if code not in seen:
-                seen.add(code)
-                out.append(("train", code))
     return out
 
 

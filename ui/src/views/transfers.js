@@ -132,7 +132,7 @@ function resolvePrimaryTransferLeg(tr) {
   }
   if (!station && term) station = term.slice(0, 18);
   if (!station) {
-    if (/^[GDCZTK]\d+/.test(code)) station = '高铁/火车站';
+    if (/^(?:[GDCZK]\d+|[TVNYSL]\d{2,})/.test(code)) station = '高铁/火车站';
     else if (code) station = '机场';
     else station = '待定站点';
   }

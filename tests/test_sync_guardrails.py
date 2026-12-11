@@ -174,3 +174,9 @@ def test_train_worker_config_persistence(tmp_path: Path):
     assert cfg["enable_12306"] is False
     full = store.get_worker_config(include_secret=True)
     assert full["train_worker_token"] == "trn-secret"
+
+def test_train_v_and_n_prefix_split():
+    from domains.logistics import _split_transport_codes
+    assert _split_transport_codes("G213 / V5165") == [("train", "G213"), ("train", "V5165")]
+    assert _split_transport_codes("D8524 / K5165 / N18 / T2") == [("train", "D8524"), ("train", "K5165"), ("train", "N18")]
+    assert _split_transport_codes("G52681 / 3U8888 / CA1643") == [("flight", "G52681"), ("flight", "3U8888"), ("flight", "CA1643")]
