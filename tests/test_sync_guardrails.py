@@ -257,3 +257,58 @@ def test_human_edited_pending_schedule_can_be_filled():
     assert _trip_needs_schedule_fill({"trip_time": "15:42-19:01 / 待查", "route": "长沙南-铜仁 / 待查"}) is True
     assert _trip_needs_schedule_fill({"trip_time": "", "route": ""}) is True
     assert _trip_needs_schedule_fill({"trip_time": "20:20-06:51(+1)", "route": "哈尔滨-黑河"}) is False
+
+def test_mid_trip_hotel_switch_no_false_mismatch_and_exact_overcap():
+    from domains.logistics import LogisticsStore
+
+    guests = [
+        {
+            "guest_id": "g_fan",
+            "name": "范常锋",
+            "gender": "女",
+            "status": "active",
+            "attendance_status": "confirmed",
+            "assigned_hotel_id": "h_b",
+            "assigned_hotel_from": "2026-12-25",
+        }
+    ]
+    rooms = [
+        {"room_id": "r_a203", "hotel_id": "h_a", "hotel_name": "客户酒店", "room_no": "203", "capacity": 2},
+        {"room_id": "r_b101", "hotel_id": "h_b", "hotel_name": "测试酒店3", "room_no": "101", "capacity": 2},
+    ]
+    stays = [
+        {
+            "stay_id": "st_a",
+            "guest_id": "g_fan",
+            "room_id": "r_a203",
+            "check_in": "2026-12-23",
+            "check_out": "2026-12-25",
+            "switched_to": "测试酒店3",
+        }
+    ]
+    timeline_days = ["2026-12-23", "2026-12-24", "2026-12-25"]
+    windows = {"g_fan": {"check_in": "2026-12-23", "check_out": "2026-12-26", "nights": 3}}
+
+    # 1. No false hotel_mismatch on 12/23-12/24 in Hotel A after switching to Hotel B on 12/25
+    cfs = LogisticsStore._scan_stay_conflicts(rooms, stays, guests, timeline_days, trip_windows=windows)
+    assert [c for c in cfs if c["kind"] == "hotel_mismatch"] == []
+
+    # 2. Even legacy stays without assigned_hotel_from / switched_to are accepted when truncated < check_out
+    legacy_guests = [{**guests[0], "assigned_hotel_from": ""}]
+    legacy_stays = [{**stays[0], "switched_to": ""}]
+    cfs_legacy = LogisticsStore._scan_stay_conflicts(rooms, legacy_stays, legacy_guests, timeline_days, trip_windows=windows)
+    assert [c for c in cfs_legacy if c["kind"] == "hotel_mismatch"] == []
+
+    # 3. Genuine mismatch: whole-trip stay in Hotel A when guest belongs to Hotel B with no split -> STILL caught!
+    full_stays = [{**legacy_stays[0], "check_out": "2026-12-26"}]
+    cfs_real = LogisticsStore._scan_stay_conflicts(rooms, full_stays, legacy_guests, timeline_days, trip_windows=windows)
+    assert len([c for c in cfs_real if c["kind"] == "hotel_mismatch"]) == 1
+
+    # 4. Bed overcapacity counts 12/23-12/24 against Hotel A (not Hotel B) and 12/25 against Hotel B
+    tight_rooms = [
+        {"room_id": "r_a203", "hotel_id": "h_a", "hotel_name": "客户酒店", "room_no": "203", "capacity": 1},
+        {"room_id": "r_b101", "hotel_id": "h_b", "hotel_name": "测试酒店3", "room_no": "101", "capacity": 1},
+    ]
+    hotels_cfg = [{"id": "h_a", "name": "客户酒店"}, {"id": "h_b", "name": "测试酒店3"}]
+    oc = LogisticsStore._scan_hotel_capacity_conflicts(hotels_cfg, tight_rooms, guests, windows, timeline_days, stays=stays)
+    assert oc == []

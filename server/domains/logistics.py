@@ -2043,6 +2043,8 @@ class LogisticsStore:
             conn.execute("ALTER TABLE guests ADD COLUMN attendance_status TEXT DEFAULT 'confirmed'")
         if "assigned_hotel_id" not in guest_cols:
             conn.execute("ALTER TABLE guests ADD COLUMN assigned_hotel_id TEXT DEFAULT ''")
+        if "assigned_hotel_from" not in guest_cols:
+            conn.execute("ALTER TABLE guests ADD COLUMN assigned_hotel_from TEXT DEFAULT ''")
         if "inviter" not in guest_cols:
             conn.execute("ALTER TABLE guests ADD COLUMN inviter TEXT DEFAULT ''")
         if "inviter_phone" not in guest_cols:
@@ -3011,7 +3013,7 @@ class LogisticsStore:
             roomed_guests.add(st["guest_id"])
 
         gtw_sc, tl_days_sc = self._compute_guest_trip_windows(list(guests.values()), trips, raw_stays)
-        for hcf in self._scan_hotel_capacity_conflicts(hotels_cfg_sc, rooms, list(guests.values()), gtw_sc, tl_days_sc):
+        for hcf in self._scan_hotel_capacity_conflicts(hotels_cfg_sc, rooms, list(guests.values()), gtw_sc, tl_days_sc, stays=raw_stays):
             alerts.append({
                 "id": hcf["conflict_id"],
                 "module": "rooms",
@@ -4321,6 +4323,8 @@ class LogisticsStore:
         if inserted:
             stays = [dict(r) for r in conn.execute("SELECT * FROM room_stays ORDER BY check_in, rowid").fetchall()]
         # Auto-heal legacy consecutive same-room stays & dangling switched_from/switched_to labels
+        guest_map_heal = {g["guest_id"]: g for g in guests}
+        rm_map_heal = {r["room_id"]: r for r in rooms}
         by_guest_check: dict[str, list[dict[str, Any]]] = {}
         for s in stays:
             by_guest_check.setdefault(s["guest_id"], []).append(s)
@@ -4328,7 +4332,12 @@ class LogisticsStore:
         for gid_c, g_stays in by_guest_check.items():
             needs_heal = False
             if len(g_stays) == 1:
-                if (g_stays[0].get("switched_from") or "") or (g_stays[0].get("switched_to") or ""):
+                st0 = g_stays[0]
+                g0 = guest_map_heal.get(gid_c) or {}
+                rm0_hid = str((rm_map_heal.get(st0["room_id"]) or {}).get("hotel_id") or "").strip()
+                g0_hid = str(g0.get("assigned_hotel_id") or "").strip()
+                has_pending_hotel_switch = bool(st0.get("switched_to")) and bool(g0_hid) and bool(rm0_hid) and g0_hid != rm0_hid
+                if (st0.get("switched_from") or "") or ((st0.get("switched_to") or "") and not has_pending_hotel_switch):
                     needs_heal = True
             else:
                 g_sorted = sorted(g_stays, key=lambda x: (x["check_in"], x["check_out"]))
@@ -4434,8 +4443,10 @@ class LogisticsStore:
         guests: list[dict[str, Any]],
         guest_trip_windows: dict[str, dict[str, str]],
         timeline_days: list[str],
+        stays: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         """Detect when assigned guests in a hotel exceed total available beds (remind staff to book more rooms)."""
+        stays = list(stays or [])
         active_guests = [g for g in guests if g.get("attendance_status") != "cancelled"]
         hotels = list(hotels_config) if hotels_config else []
         if not hotels and rooms:
@@ -4458,8 +4469,10 @@ class LogisticsStore:
                 or (not str(r.get("hotel_id") or "").strip() and (r.get("hotel_name") or "主酒店") == hname)
             ]
             total_beds = sum(int(r.get("capacity") or 2) + int(r.get("extra_cap") or 0) for r in h_rooms)
+            h_room_ids = {r["room_id"] for r in h_rooms}
             h_guests = [g for g in active_guests if str(g.get("assigned_hotel_id") or "").strip() == hid]
-            if not h_guests:
+            h_stay_gids = {st["guest_id"] for st in stays if st.get("room_id") in h_room_ids}
+            if not h_guests and not h_stay_gids:
                 continue
 
             af = str(h.get("active_from") or "").strip()
@@ -4469,16 +4482,37 @@ class LogisticsStore:
                 if (not af or d >= af) and (not at or d <= at)
             ] or list(timeline_days)
 
+            active_gid_set = {g["guest_id"] for g in active_guests}
+            stays_by_g_oc: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for st_oc in stays:
+                if st_oc.get("guest_id") in active_gid_set:
+                    stays_by_g_oc[st_oc["guest_id"]].append(st_oc)
+
             peak_day = ""
             peak_count = 0
             overflow_days: list[str] = []
             if eval_days:
                 for day in eval_days:
-                    cnt = 0
+                    day_gids: set[str] = set()
+                    # 1. Guests with an active stay in this hotel on `day`
+                    for gid_s, g_st_list in stays_by_g_oc.items():
+                        if any(st["room_id"] in h_room_ids and st["check_in"] <= day < st["check_out"] for st in g_st_list):
+                            day_gids.add(gid_s)
+                    # 2. Guests assigned to this hotel (respecting assigned_hotel_from) who have NO stay anywhere on `day`
                     for g in h_guests:
-                        w = guest_trip_windows.get(g["guest_id"])
-                        if not w or (w.get("check_in", "") <= day < w.get("check_out", "")):
-                            cnt += 1
+                        gid_g = g["guest_id"]
+                        if gid_g in day_gids:
+                            continue
+                        g_from = str(g.get("assigned_hotel_from") or "").strip()
+                        if g_from and day < g_from:
+                            continue
+                        w = guest_trip_windows.get(gid_g)
+                        if w and not (w.get("check_in", "") <= day < w.get("check_out", "")):
+                            continue
+                        if any(st["check_in"] <= day < st["check_out"] for st in stays_by_g_oc.get(gid_g, [])):
+                            continue
+                        day_gids.add(gid_g)
+                    cnt = len(day_gids)
                     if cnt > peak_count:
                         peak_count = cnt
                         peak_day = day
@@ -4631,6 +4665,10 @@ class LogisticsStore:
                         "stay_ids": [st["stay_id"]],
                         "guest_ids": [gid],
                     })
+        stays_by_g_hm: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for st_x in stays:
+            stays_by_g_hm[st_x["guest_id"]].append(st_x)
+
         for st in stays:
             gid = st["guest_id"]
             g = guest_map.get(gid)
@@ -4638,9 +4676,31 @@ class LogisticsStore:
                 continue
             rm = rm_map.get(st["room_id"]) or {}
             g_hid = str(g.get("assigned_hotel_id") or "").strip()
+            g_from = str(g.get("assigned_hotel_from") or "").strip()
             rm_hid = str(rm.get("hotel_id") or "").strip()
             if g_hid and rm_hid and g_hid != rm_hid:
-                hit_days = [d for d in timeline_days if st["check_in"] <= d < st["check_out"]]
+                # 1. Explicitly marked as mid-trip hotel switch segment
+                if str(st.get("switched_to") or "").strip():
+                    continue
+                # 2. Clean non-overlapping multi-hotel timeline (guest also has a stay in g_hid on other dates)
+                peer_in_target = [
+                    os for os in stays_by_g_hm.get(gid, [])
+                    if os["stay_id"] != st["stay_id"]
+                    and str((rm_map.get(os["room_id"]) or {}).get("hotel_id") or "").strip() == g_hid
+                ]
+                if peer_in_target and all(os["check_in"] >= st["check_out"] or os["check_out"] <= st["check_in"] for os in peer_in_target):
+                    continue
+                # 3. Legacy pre-patch truncated stay: stay ends strictly before guest's trip check_out (split for mid-trip switch)
+                w_g = (trip_windows or {}).get(gid) or {}
+                w_out_g = str(w_g.get("check_out") or "").strip()
+                if not g_from and w_out_g and _parse_iso_ymd(w_out_g) and st["check_out"] < w_out_g:
+                    continue
+                # 4. Only flag nights on/after assigned_hotel_from (nights before switch date legitimately belong to prior hotel)
+                hit_days = [
+                    d for d in timeline_days
+                    if st["check_in"] <= d < st["check_out"]
+                    and (not g_from or d >= g_from)
+                ]
                 if hit_days:
                     conflicts.append({
                         "conflict_id": f"hmis_{st['stay_id']}",
@@ -5549,6 +5609,7 @@ class LogisticsStore:
                 all_rms = {r["room_id"]: dict(r) for r in conn.execute("SELECT room_id, hotel_id FROM rooms").fetchall()}
                 touched_rids: set[str] = set()
                 for gid_a in gids:
+                    kept_until = ""
                     for st_a in conn.execute("SELECT * FROM room_stays WHERE guest_id = ?", (gid_a,)).fetchall():
                         rm_a = all_rms.get(st_a["room_id"]) or {}
                         rm_hid = str(rm_a.get("hotel_id") or "").strip()
@@ -5560,13 +5621,16 @@ class LogisticsStore:
                             if not kept_c:
                                 conn.execute("DELETE FROM room_stays WHERE stay_id = ?", (st_a["stay_id"],))
                             else:
+                                next_d = _add_days_iso(kept_c[-1], 1)
+                                if not kept_until or next_d > kept_until:
+                                    kept_until = next_d
                                 conn.execute(
                                     "UPDATE room_stays SET check_out = ?, updated_at = ? WHERE stay_id = ?",
-                                    (_add_days_iso(kept_c[-1], 1), now, st_a["stay_id"]),
+                                    (next_d, now, st_a["stay_id"]),
                                 )
                     conn.execute(
-                        "UPDATE guests SET assigned_hotel_id = ?, updated_at = ? WHERE guest_id = ?",
-                        (hid, now, gid_a),
+                        "UPDATE guests SET assigned_hotel_id = ?, assigned_hotel_from = ?, updated_at = ? WHERE guest_id = ?",
+                        (hid, kept_until, now, gid_a),
                     )
                 for rid_t in touched_rids:
                     self._sync_room_slots_from_stays(conn, rid_t, now)
@@ -5628,6 +5692,12 @@ class LogisticsStore:
 
                 touched_rids: set[str] = set()
                 cut_count = 0
+                has_prior_other_stay = False
+                for st_p in g_stays:
+                    st_p_hid = str((rm_by_id.get(st_p["room_id"]) or {}).get("hotel_id") or "")
+                    if target_hid and st_p_hid != target_hid and eff_day and st_p["check_in"] < eff_day:
+                        has_prior_other_stay = True
+                        break
                 for st in affected_stays:
                     touched_rids.add(st["room_id"])
                     if eff_day and st["check_in"] < eff_day < st["check_out"]:
@@ -5647,9 +5717,10 @@ class LogisticsStore:
 
                 for rid_t in touched_rids:
                     self._sync_room_slots_from_stays(conn, rid_t, now)
+                switch_from_val = eff_day if (eff_day and has_prior_other_stay) else ""
                 conn.execute(
-                    "UPDATE guests SET assigned_hotel_id = ?, updated_at = ? WHERE guest_id = ?",
-                    (target_hid, now, gid_t),
+                    "UPDATE guests SET assigned_hotel_id = ?, assigned_hotel_from = ?, updated_at = ? WHERE guest_id = ?",
+                    (target_hid, switch_from_val, now, gid_t),
                 )
                 return {
                     "status": "ok",
@@ -5709,13 +5780,13 @@ class LogisticsStore:
                         continue
                     w = windows.get(gid) or {"check_in": date.today().isoformat(), "check_out": _add_days_iso(date.today().isoformat(), 1)}
                     g_stays = stays_by_guest.get(gid) or []
+                    g_from_r = str(g.get("assigned_hotel_from") or "").strip()
                     if day_filter and _parse_iso_ymd(day_filter):
                         if not (w["check_in"] <= day_filter < w["check_out"]):
                             continue
-                        if any(st["check_in"] <= day_filter < st["check_out"] for st in g_stays):
+                        if g_from_r and day_filter < g_from_r:
                             continue
-                    else:
-                        if g_stays:
+                        if any(st["check_in"] <= day_filter < st["check_out"] for st in g_stays):
                             continue
                     # Determine contiguous unclosed, uncovered segment (preferring from day_filter if earlier days are closed/covered)
                     trip_days = _iter_iso_dates(w["check_in"], w["check_out"])
@@ -5728,6 +5799,7 @@ class LogisticsStore:
                         d for d in trip_days
                         if d not in closed_set
                         and d not in covered_days
+                        and (not g_from_r or d >= g_from_r)
                         and (not h_active_from or d >= h_active_from)
                         and (not h_active_to or d <= h_active_to)
                     ]
@@ -7045,7 +7117,7 @@ class LogisticsStore:
             rooms, room_stays, guests, timeline_days, mixed_approvals=mixed_gender_approvals, trip_windows=guest_trip_windows
         )
         hotel_cap_conflicts = self._scan_hotel_capacity_conflicts(
-            hotels_config, rooms, guests, guest_trip_windows, timeline_days
+            hotels_config, rooms, guests, guest_trip_windows, timeline_days, stays=room_stays
         )
         closed_set = set(closed_days)
         hotel_night_stats: dict[str, dict[str, int]] = {}
