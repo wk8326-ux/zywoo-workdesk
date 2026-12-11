@@ -2069,8 +2069,8 @@ export function renderLogisticsSubView(project, activeTab) {
       const missingTrip = att !== 'cancelled' && (!tr || !tr.transport_no);
       const hasTf = Boolean(tf || assignedTfSet.has(g.guest_id));
       const missingTransfer = att !== 'cancelled' && !missingTrip && !hasTf;
-      const isDirty = Boolean(tr && tr.parse_status === 'dirty' && !tr.transport_no);
-      const isPendingTicket = Boolean(tr && tr.parse_status === 'pending_ticket' && !tr.transport_no);
+      const isDirty = att !== 'cancelled' && Boolean(tr && tr.parse_status === 'dirty' && !tr.transport_no);
+      const isPendingTicket = att !== 'cancelled' && Boolean(tr && tr.parse_status === 'pending_ticket' && !tr.transport_no);
       const isBlue = tr?.review_state === 'agent_pending';
       const cfMsgs = [
         ...(conflictsByTarget[g.guest_id] || []),
@@ -2135,7 +2135,7 @@ export function renderLogisticsSubView(project, activeTab) {
             <button type="button" class="lg-dir-btn ${dir === 'arrival' ? 'is-active' : ''}" data-action="set-logistics-dir" data-id="${esc(project.id)}" data-dir="arrival">去程</button>
             <button type="button" class="lg-dir-btn ${dir === 'departure' ? 'is-active' : ''}" data-action="set-logistics-dir" data-id="${esc(project.id)}" data-dir="departure">返程</button>
           </div>
-          <span class="meta-caption tabular">有效 ${rows.filter((x) => x.att !== 'cancelled').length} 人${rows.some((x) => x.att === 'cancelled') ? `（未成行 ${rows.filter((x) => x.att === 'cancelled').length}）` : ''} · 缺${dirLabel} ${rows.filter((x) => x.missingTrip).length}${counts.trips_conflicts > 0 ? ` · 异常 ${counts.trips_conflicts}` : ''}</span>
+          <span class="meta-caption tabular">有效 ${rows.filter((x) => x.att !== 'cancelled').length} 人${rows.some((x) => x.att === 'cancelled') ? `（未成行 ${rows.filter((x) => x.att === 'cancelled').length}）` : ''} · 缺${dirLabel} ${rows.filter((x) => x.missingTrip).length}${rows.some((x) => x.hasConflict) ? ` · 异常 ${rows.filter((x) => x.hasConflict).length}` : ''}</span>
         </div>
         <div class="lg-toolbar-actions lg-actions-v2">
           ${!canEditTrips ? `<span class="lan-ro-pill">只读模式</span><button type="button" class="lg-act-btn is-secondary" data-action="export-logistics-excel" data-id="${esc(project.id)}" data-kind="trips" data-tip="导出航班汇总表">${icon('external')}<span>导出</span></button>` : `

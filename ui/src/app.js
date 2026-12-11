@@ -2000,8 +2000,9 @@ document.addEventListener('click', async (ev) => {
         if (scF?.logistics_board) state.logisticsBoards[tid] = scF.logistics_board;
         const fr = scF?.template_result || {};
 
+        const effGuestCnt = sr.confirmed_guests ?? sr.master_count ?? sr.total_guests ?? 0;
         const summaryParts = [
-          `名单 ${sr.total_guests || 0} 人${sr.added ? `(+${sr.added})` : ''}`,
+          `有效名单 ${effGuestCnt} 人${sr.added ? `(+${sr.added})` : ''}`,
           `识别 ${tr.cleaned || 0} 条`,
           fr.updated_count ? `补齐时刻 ${fr.updated_count} 条` : '',
           tr.dirty ? `待清洗 ${tr.dirty}` : '',

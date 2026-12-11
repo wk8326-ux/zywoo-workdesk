@@ -143,3 +143,17 @@ def test_sync_trips_preserves_enriched_time_and_avoids_false_alarm(tmp_path: Pat
     arr_trip = [t for t in board["trips"] if t["direction"] == "arrival"][0]
     assert arr_trip["trip_time"] == "07:00-11:35"
     assert arr_trip["route"] == "北京大兴-黑河"
+
+
+def test_resolve_all_sync_alerts_clears_every_alert(tmp_path: Path):
+    store = LogisticsStore(tmp_path / "logistics")
+    tid = "task_resolve_all"
+    with store._connect(tid) as conn:
+        store._save_meta_json(conn, "master_sync_alerts", [
+            {"id": "a1", "kind": "master_trip_changed", "resolved": False},
+            {"id": "a2", "kind": "master_trip_changed", "resolved": False},
+            {"id": "a3", "kind": "master_removed", "resolved": False},
+        ])
+    store.resolve_sync_alert(tid, "__ALL__")
+    board = store.get_board(tid)
+    assert len(board["master_sync_alerts"]) == 0

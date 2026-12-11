@@ -3734,7 +3734,8 @@ class LogisticsStore:
                                     (new_rk, now, trp_row["trip_id"]),
                                 )
                     found = True
-                    break
+                    if aid != "__ALL__":
+                        break
             if not found:
                 raise ValueError("未找到对应的总表变更提醒")
             self._save_meta_json(conn, "master_sync_alerts", alerts)
